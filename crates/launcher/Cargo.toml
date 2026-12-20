@@ -10,3 +10,4 @@ launcher-core = { path = "../launcher-core" }
 gpui = "0.3"
 gpui-component = "1"
 gpui_platform = { version = "0.3", default-features = false }
+launcher-platform = { path = "../launcher-platform" }

@@ -1,21 +1,377 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod cover;
 
-use gpui::{Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
-use gpui_component::{ActiveTheme, Root, Theme, ThemeMode};
+use gpui::{
+    Bounds, Context, Entity, FontWeight, Window, WindowBounds, WindowOptions, div, prelude::*, px,
+    rgb, size,
+};
+use gpui_component::{
+    Disableable, Root, Theme, ThemeMode,
+    button::{Button, ButtonVariants},
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+use launcher_core::{Instance, Progress, metadata};
+use launcher_platform::Library;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
-struct HelloWorld;
+const BG: u32 = 0x101317;
+const PANEL: u32 = 0x191d23;
+const LINE: u32 = 0x2b323a;
+const MUTED: u32 = 0xa4aeb9;
+const MINT: u32 = 0x78e5b4;
 
-impl Render for HelloWorld {
+struct Form {
+    id: Option<i64>,
+    name: Entity<InputState>,
+    player: Entity<InputState>,
+}
+
+struct Launcher {
+    db: Option<Library>,
+    items: Vec<Instance>,
+    form: Option<Form>,
+    message: String,
+    job: Option<Arc<AtomicBool>>,
+    running: bool,
+    error: bool,
+}
+
+impl Launcher {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut app = Self {
+            db: None,
+            items: vec![],
+            form: None,
+            message: String::new(),
+            job: None,
+            running: false,
+            error: false,
+        };
+        let result = std::env::current_exe()
+            .map(|p| p.with_file_name("data"))
+            .map_err(|e| e.to_string())
+            .and_then(|path| Library::open(&path).map_err(|e| format!("{e:#}")));
+        match result {
+            Ok(db) => match db.list() {
+                Ok(items) => {
+                    app.db = Some(db);
+                    app.items = items;
+                    if app.items.is_empty() {
+                        app.edit(None, window, cx);
+                    }
+                }
+                Err(e) => app.fail(e.to_string()),
+            },
+            Err(e) => app.fail(e),
+        }
+        app
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.error = true;
+        self.message = reason;
+    }
+
+    fn edit(&mut self, item: Option<&Instance>, window: &mut Window, cx: &mut Context<Self>) {
+        let player = item
+            .or(self.items.first())
+            .map(|i| i.player.clone())
+            .unwrap_or_default();
+        let name = item.map(|i| i.name.clone()).unwrap_or_else(|| {
+            if self.items.is_empty() {
+                metadata::instance_label()
+            } else {
+                String::new()
+            }
+        });
+        self.form = Some(Form {
+            id: item.map(|i| i.id),
+            name: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("e.g. Survival")
+                    .default_value(name)
+            }),
+            player: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Your nickname")
+                    .default_value(player)
+            }),
+        });
+        self.message.clear();
+        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else { return };
+        let db = self.db.as_mut().unwrap();
+        let name = form.name.read(cx).value();
+        let player = form.player.read(cx).value();
+        match db.save(form.id, &name, &player).and_then(|_| db.list()) {
+            Ok(items) => {
+                self.items = items;
+                self.form = None;
+                self.message.clear();
+            }
+            Err(e) => self.fail(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn start(&mut self, item: Instance, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        let db = self.db.as_ref().unwrap();
+        if let Err(e) = db.select(item.id) {
+            self.fail(e.to_string());
+            cx.notify();
+            return;
+        }
+        self.items.sort_by_key(|i| i.id != item.id);
+        let root = db.root().to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(cancel.clone());
+        self.message = "Preparing files…".into();
+        self.error = false;
+        cx.notify();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = launcher_platform::play(&root, &item, &cancel, |p| {
+                let _ = tx.send(p);
+            });
+            let _ = tx.send(match result {
+                Ok(()) => Progress::Finished,
+                Err(_) if cancel.load(Ordering::Relaxed) => Progress::Canceled,
+                Err(e) => Progress::Failed(format!("{e:#}")),
+            });
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let last = match rx.try_recv() {
+                    Ok(p) => rx.try_iter().last().unwrap_or(p),
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(_) => Progress::Failed("Setup was interrupted.".into()),
+                };
+                let active = matches!(last, Progress::Preparing(..) | Progress::Running);
+                if this
+                    .update(cx, |app, cx| {
+                        app.running = matches!(last, Progress::Running);
+                        if !active {
+                            app.job = None;
+                        }
+                        match last {
+                            Progress::Preparing(label, n, total) => {
+                                app.message = format!("{label}   ·   {n} of {total}")
+                            }
+                            Progress::Running => app.message = "Minecraft is running".into(),
+                            Progress::Finished => app.message = "Game closed".into(),
+                            Progress::Canceled => {
+                                app.message = "Setup canceled. Click Play to resume.".into()
+                            }
+                            Progress::Failed(e) => app.fail(e),
+                        }
+                        cx.notify()
+                    })
+                    .is_err()
+                    || !active
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn editor(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = form.id.is_some();
+        let first = self.items.is_empty();
+        h_flex().flex_1().min_h_0().justify_center().child(
+            h_flex()
+                .w_full()
+                .max_w(px(840.))
+                .h(px(388.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded_xl()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(cover::landscape(0)),
+                )
+                .child(
+                    v_flex()
+                        .w(px(392.))
+                        .p_8()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(heading(if editing {
+                                    "Edit instance"
+                                } else if first {
+                                    "Your first instance"
+                                } else {
+                                    "New instance"
+                                }))
+                                .child(muted(format!(
+                                    "Minecraft Java  ·  {}  ·  {}",
+                                    metadata::GAME_VERSION,
+                                    metadata::LOADER
+                                ))),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child("Instance name")
+                                .child(Input::new(&form.name)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child("Local profile")
+                                .child(Input::new(&form.player))
+                                .child(muted("3–16 characters (A–Z, a–z, 0–9, _)")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .mt_2()
+                                .when(!first, |row| {
+                                    row.child(Button::new("cancel").label("Cancel").on_click(
+                                        cx.listener(|app, _, _, cx| {
+                                            app.form = None;
+                                            app.message.clear();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .child(
+                                    Button::new("save")
+                                        .primary()
+                                        .flex_1()
+                                        .label(if editing {
+                                            "Save changes"
+                                        } else {
+                                            "Create instance"
+                                        })
+                                        .on_click(cx.listener(|app, _, _, cx| app.save(cx))),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.job.is_some();
+        v_flex().gap_5().flex_1().min_h_0().pt_6()
+            .child(h_flex().justify_between().child(heading("My instances"))
+                .child(Button::new("add").primary().disabled(busy).label("+  New instance").on_click(cx.listener(|app,_,w,cx|app.edit(None,w,cx)))))
+            .child(div().id("cards").flex_1().overflow_y_scroll().child(
+                div().flex().flex_wrap().gap_4().children(self.items.iter().enumerate().map(|(index,item)|{
+                    let edit=item.clone();
+                    let launch=item.clone();
+                    v_flex().w(px(256.)).bg(rgb(PANEL)).rounded_xl().border_1().border_color(rgb(if index==0{0x386456}else{LINE})).overflow_hidden()
+                        .child(div().w_full().h(px(126.)).overflow_hidden().child(cover::landscape(item.id as usize-1)))
+                        .child(v_flex().p_4().gap_2()
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(17.)).child(item.name.clone()))
+                            .child(muted(format!("{}  ·  {}", metadata::instance_label(), item.player)))
+                            .child(h_flex().mt_2().gap_2()
+                                .child(Button::new(("play",index)).primary().flex_1().disabled(busy).label(if busy && index==0 {if self.running{"In game"}else{"Preparing…"}}else{"Play"}).on_click(cx.listener(move |app,_,_,cx|app.start(launch.clone(),cx))))
+                                .child(Button::new(("edit",index)).disabled(busy).label("Edit").on_click(cx.listener(move |app,_,w,cx|app.edit(Some(&edit),w,cx))))))
+                }))))
+            .child(muted("The first launch downloads about 1 GB. Use a licensed copy of Minecraft Java Edition."))
+    }
+}
+
+fn muted(text: impl Into<String>) -> impl IntoElement {
+    div()
+        .text_size(px(13.))
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}
+fn heading(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(23.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        v_flex()
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .text_size(px(32.))
-            .child("Hello, world!")
+            .bg(rgb(BG))
+            .text_color(rgb(0xf1f3f5))
+            .text_size(px(14.))
+            .px_8()
+            .pb_4()
+            .child(
+                h_flex()
+                    .h(px(64.))
+                    .flex_shrink_0()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .rounded_sm()
+                            .bg(rgb(MINT))
+                            .p_1()
+                            .child(div().size(px(9.)).bg(rgb(BG))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(metadata::NAME),
+                    )
+                    .child(div().flex_1())
+                    .child(muted(format!("v{}", metadata::VERSION))),
+            )
+            .when_some(self.form.as_ref(), |el, form| {
+                el.child(self.editor(form, cx))
+            })
+            .when(self.form.is_none() && self.db.is_some(), |el| {
+                el.child(self.library(cx))
+            })
+            .child(
+                h_flex()
+                    .min_h(px(48.))
+                    .gap_3()
+                    .pt_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
+                            .child(self.message.clone()),
+                    )
+                    .when(self.job.is_some() && !self.running, |el| {
+                        el.child(Button::new("stop").label("Cancel").on_click(cx.listener(
+                            |app, _, _, _| {
+                                if let Some(cancel) = &app.job {
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                            },
+                        )))
+                    }),
+            )
     }
 }
 
@@ -23,23 +379,47 @@ fn main() {
     gpui_platform::application().run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-
+        let theme = Theme::global_mut(cx);
+        theme.button_primary = rgb(MINT).into();
+        theme.button_primary_hover = rgb(0x99f3c8).into();
+        theme.button_primary_active = rgb(0x59c79e).into();
+        theme.button_primary_foreground = rgb(0x092a21).into();
+        theme.ring = rgb(MINT).into();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                cx.quit()
             }
         })
         .detach();
-
-        let bounds = Bounds::centered(None, size(px(520.), px(320.)), cx);
+        let bounds = Bounds::centered(None, size(px(952.), px(610.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(660.), px(565.))),
                 ..Default::default()
             },
             |window, cx| {
-                window.set_window_title(&format!("Launcher {}", launcher_core::VERSION));
-                let view = cx.new(|_| HelloWorld);
+                window.set_window_title(&metadata::window_title());
+                let view = cx.new(|cx| Launcher::new(window, cx));
+                let guard = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    guard
+                        .update(cx, |app, cx| {
+                            if app.job.is_some() {
+                                app.message = if app.running {
+                                    "Close Minecraft before quitting."
+                                } else {
+                                    "Cancel setup before quitting."
+                                }
+                                .into();
+                                cx.notify();
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap_or(true)
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )
