@@ -1,0 +1,17 @@
+name: Windows Rust
+description: Set up stable MSVC Rust and the Windows SDK shader compiler for GPUI
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component clippy,rustfmt
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
+        $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+        $fxc = Get-ChildItem "$sdk\10.*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+        if (!$fxc) { throw "Windows SDK shader compiler not found" }
+        "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        save-if: ${{ github.ref == 'refs/heads/master' }}

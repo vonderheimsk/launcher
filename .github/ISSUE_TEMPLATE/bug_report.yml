@@ -1,0 +1,27 @@
+name: Bug report
+description: Report a reproducible launcher problem.
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Launcher version or commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows version, Minecraft version and Java runtime
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include whether this was a fresh install or an existing instance.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual results
+      description: Remove tokens, usernames, private paths and server addresses from any excerpts.
+    validations:
+      required: true

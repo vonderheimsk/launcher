@@ -126,7 +126,7 @@ impl<'a> Installer<'a> {
                             }
                         }
                         let done = count.fetch_add(1, Relaxed) + 1;
-                        if done % 8 == 0 || done == len {
+                        if done.is_multiple_of(8) || done == len {
                             (self.report)(Progress::Preparing(label, done, len));
                         }
                     }
