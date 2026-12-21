@@ -1,0 +1,271 @@
+//! English launcher messages. Keep protocol values and persisted data outside this module.
+use crate::metadata::JAVA_MAJOR;
+use std::fmt::Display;
+
+pub const LOCALE: &str = "en";
+
+// Instance form and session
+pub const SEARCH_INSTANCES: &str = "Search instances or profiles";
+pub const NAME_EXAMPLE: &str = "e.g. Survival";
+pub const NICKNAME: &str = "Your nickname";
+pub const PREPARING_FILES: &str = "Preparing files…";
+pub const SETUP_INTERRUPTED: &str = "Setup was interrupted.";
+pub const GAME_RUNNING: &str = "Minecraft is running";
+pub const GAME_CLOSED: &str = "Game closed";
+pub const SETUP_CANCELED_RESUME: &str = "Setup canceled. Click Play to resume.";
+pub const VANILLA_HINT: &str = "Vanilla · Java 21 only";
+pub const CHOOSE_VERSION: &str = "Choose Minecraft version";
+pub const PLAN: &str = "Installation plan";
+pub const PACK_LOADER: &str = "NeoForge 21.1.172";
+pub const PACK_MOD: &str = "Waystones 21.1.15";
+pub const PACK_DEPENDENCY: &str = "Requires Balm 21.0.44 (selected)";
+pub const PACK_ORIGIN: &str = "CurseForge via Curse Maven. Play installs this pack.";
+pub const EDIT_INSTANCE: &str = "Edit instance";
+pub const FIRST_INSTANCE: &str = "Your first instance";
+pub const NEW_INSTANCE: &str = "New instance";
+pub const SWITCH_VANILLA: &str = "Switch to Vanilla";
+pub const USE_PACK: &str = "Use NeoForge + Waystones";
+pub const PACK_DEFAULT_NAME: &str = "Waystones 1.21.1";
+pub const INSTANCE_NAME: &str = "Instance name";
+pub const LOCAL_PROFILE: &str = "Local profile";
+pub const CANCEL: &str = "Cancel";
+pub const SAVE: &str = "Save changes";
+pub const CONFIRM_PACK: &str = "Confirm pack";
+pub const CREATE: &str = "Create instance";
+pub const CLOSE_GAME: &str = "Close Minecraft before quitting.";
+pub const CANCEL_BEFORE_QUITTING: &str = "Cancel setup before quitting.";
+pub fn progress(label: &str, n: usize, total: usize) -> String {
+    format!("{label}   ·   {n} of {total}")
+}
+pub fn instance_heading(config: impl Display) -> String {
+    format!("Minecraft Java  ·  {config}")
+}
+
+// Home
+pub const IN_GAME: &str = "In game";
+pub const PREPARING: &str = "Preparing";
+pub const IDLE: &str = "No instances running";
+pub const HOME: &str = "Home";
+pub const DISCOVER: &str = "Discover";
+pub const UNSUPPORTED: &str = "Unsupported";
+pub const PREPARING_ACTION: &str = "Preparing…";
+pub const PLAY: &str = "Play";
+pub const JUMP_IN: &str = "Jump in";
+pub const LIBRARY: &str = "Library";
+pub const GRID: &str = "Grid view";
+pub const LIST: &str = "List view";
+pub const NO_INSTANCES: &str = "No matches. Try another instance name or profile.";
+pub const LICENSE_NOTICE: &str =
+    "First launch downloads about 1 GB. A Minecraft Java license is required.";
+pub fn instance_details(config: impl Display, player: impl Display) -> String {
+    format!("{config}  ·  {player}")
+}
+
+// Discover
+pub const SEARCH_MODS: &str = "Search mods by name or keyword";
+pub const DISCOVER_MODS: &str = "Discover mods";
+pub const ALL_SOURCES: &str = "All sources";
+pub const ALL_VERSIONS: &str = "All versions";
+pub const ALL_LOADERS: &str = "All loaders";
+pub const ALL_CATEGORIES: &str = "All categories";
+pub const ADVENTURE: &str = "Adventure";
+pub const MAGIC: &str = "Magic";
+pub const STORAGE: &str = "Storage";
+pub const TECHNOLOGY: &str = "Technology";
+pub const RANK: &str = "Source rank";
+pub const DOWNLOADS: &str = "Downloads";
+pub const RETRY: &str = "Retry";
+pub const NO_MODS: &str = "No matches. Try a different keyword or fewer filters.";
+pub const PREVIOUS: &str = "Previous";
+pub const NEXT: &str = "Next";
+pub const SEARCH: &str = "Search";
+pub fn searching(name: impl Display) -> String {
+    format!("Searching {name}…")
+}
+pub fn page(page: impl Display) -> String {
+    format!("Page {page}")
+}
+pub fn project_count(count: usize) -> String {
+    match count {
+        1 => "1 project on this page".into(),
+        _ => format!("{count} projects on this page"),
+    }
+}
+pub fn download_count(count: u64) -> String {
+    match count {
+        1 => "1 download".into(),
+        _ => format!("{count} downloads"),
+    }
+}
+
+// Minecraft versions
+pub const SEARCH_VERSIONS: &str = "Search by version ID";
+pub const CACHED: &str = "Cached catalog";
+pub const LOADING_VERSIONS: &str = "Loading Minecraft versions…";
+pub const VERSIONS: &str = "Minecraft versions";
+pub const REFRESH: &str = "Refresh";
+pub const BACK: &str = "Back";
+pub const COMPATIBILITY_HINT: &str =
+    "Vanilla · Select a version to check compatibility with Java 21.";
+pub const ALL: &str = "All";
+pub const SELECTED: &str = "Selected";
+pub const SELECT: &str = "Select";
+pub fn checking(id: impl Display) -> String {
+    format!("Checking Minecraft {id}…")
+}
+pub fn version_count(origin: &str, count: usize) -> String {
+    match count {
+        0 => format!("{origin} · No matches. Try All or a different ID."),
+        1 => format!("{origin} · 1 version"),
+        _ => format!("{origin} · {count} versions"),
+    }
+}
+
+// Version types
+pub const RELEASE: &str = "Release";
+pub const SNAPSHOT: &str = "Snapshot";
+pub const PRE_RELEASE: &str = "Pre-release";
+pub const CANDIDATE: &str = "Release candidate";
+pub const ALPHA: &str = "Alpha";
+pub const BETA: &str = "Beta";
+pub const OTHER: &str = "Other";
+
+// Validation
+pub const INVALID_NAME: &str = "Enter an instance name with 1 to 40 characters.";
+pub const INVALID_NICKNAME: &str =
+    "Enter a nickname with 3 to 16 characters using only A–Z, a–z, 0–9 or _.";
+
+// Configuration
+pub const INVALID_IDENTIFIER: &str = "Invalid Minecraft or loader identifier.";
+pub const PRESET_REQUIRES: &str =
+    "The Waystones preset requires Minecraft 1.21.1 and NeoForge 21.1.172.";
+pub const INVALID_MEMORY: &str = "Invalid memory limits.";
+pub const INVALID_JAVA: &str = "Invalid Java settings.";
+pub fn vanilla(version: impl Display) -> String {
+    format!("Vanilla {version}")
+}
+pub fn with_loader(version: impl Display, family: impl Display, build: impl Display) -> String {
+    format!("{version} · {family} {build}")
+}
+
+// Library
+pub const LIBRARY_BUSY: &str = "The library is in use. Close the other launcher window.";
+pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
+pub const INSTANCE_MISSING: &str = "Instance not found.";
+
+// Library migration
+pub const UNKNOWN_LIBRARY: &str = "Unrecognized library. Expected an empty database.";
+pub const INVALID_BACKUP_PATH: &str = "Invalid backup path.";
+pub const BACKUP_FAILED: &str =
+    "Could not back up the library. Check disk space and folder permissions.";
+pub const BACKUP_FINALIZE_FAILED: &str = "Could not finalize the library backup.";
+pub const VALIDATION_FAILED: &str = "Library validation failed. Changes were rolled back.";
+pub const INVALID_SELECTION: &str = "Invalid instance selection.";
+pub const INVALID_ID: &str = "Invalid instance ID.";
+pub fn unsupported_schema(version: impl Display) -> String {
+    format!("Unsupported library schema {version}. Use a compatible launcher.")
+}
+pub fn invalid_whitespace(id: impl Display) -> String {
+    format!("Invalid whitespace in instance {id}.")
+}
+pub fn invalid_config(id: impl Display) -> String {
+    format!("Invalid configuration for instance {id}.")
+}
+
+// Mod sources
+pub const INVALID_RESPONSE: &str = "Unexpected catalog response. Try again later.";
+pub const MISSING_KEY: &str = "Set CURSEFORGE_API_KEY and restart to search this catalog.";
+pub const DENIED: &str = "Access denied. Check CURSEFORGE_API_KEY.";
+pub const RATE_LIMITED: &str = "Rate limited. Wait before retrying.";
+pub const UNREACHABLE: &str = "Could not reach the catalog. Check your connection and retry.";
+
+// Minecraft catalog
+pub const EMPTY_CATALOG: &str = "Empty Minecraft catalog.";
+pub const INVALID_ENTRY: &str = "Invalid Minecraft catalog entry.";
+pub const CATALOG_FAILED: &str =
+    "Could not load the Minecraft catalog. Check your connection and retry.";
+pub fn absent_version(id: impl Display) -> String {
+    format!("Minecraft {id} is absent from this catalog. Refresh Versions.")
+}
+pub fn metadata_unavailable(id: impl Display) -> String {
+    format!("Minecraft {id} metadata is unavailable.")
+}
+pub fn invalid_metadata(id: impl Display) -> String {
+    format!("Invalid metadata for Minecraft {id}.")
+}
+
+// Downloads
+pub const SETUP_CANCELED: &str = "Setup canceled.";
+pub const OFFLINE_METADATA: &str = "Metadata unavailable offline.";
+pub const INVALID_CACHE: &str = "Missing or invalid cached file.";
+pub const INVALID_FILE: &str = "The file is incomplete or invalid.";
+pub const INSTALLER_FAILED: &str = "The installer failed.";
+
+// Reference pack
+pub const UNEXPECTED_MODS: &str =
+    "Unexpected mods folder. Restore the approved pack before playing.";
+pub const PRIVATE_FILE: &str = "Expected a private mod file.";
+pub const NEOFORGE_INSTALLER: &str = "NeoForge installer";
+pub const NEOFORGE_FAILED: &str = "NeoForge setup failed. See neoforge-21.1.172/installer.log.";
+pub const PACK_FILES: &str = "Waystones and Balm";
+pub const NEOFORGE_INCOMPLETE: &str = "Incomplete NeoForge installation. Retry Play.";
+pub fn missing(path: impl Display) -> String {
+    format!("Missing {path}")
+}
+pub fn unexpected_content(path: impl Display) -> String {
+    format!("Unexpected content in {path}.")
+}
+
+// Minecraft preparation and launch
+pub const INVALID_DOWNLOAD: &str = "Invalid Minecraft download.";
+pub const REQUIRES_WINDOWS: &str = "This version requires 64-bit Windows on x86-64.";
+pub const MINECRAFT_METADATA: &str = "Minecraft metadata";
+pub const UNSUPPORTED_ENTRY: &str = "Unsupported Minecraft entry point.";
+pub const LEGACY_ARGUMENTS: &str = "Legacy arguments are not supported yet.";
+pub const UNSUPPORTED_INDEX: &str = "Unsupported asset index.";
+pub const JAVA_METADATA: &str = "Java metadata";
+pub const MISSING_LIBRARY: &str = "Missing library download.";
+pub const INVALID_FILENAME: &str = "Invalid library filename.";
+pub const MINECRAFT_LIBRARIES: &str = "Minecraft and libraries";
+pub const ASSET_INDEX: &str = "Asset index";
+pub const INVALID_ASSET: &str = "Invalid Minecraft asset.";
+pub const ASSETS: &str = "Assets";
+pub const UNSUPPORTED_CONFIG: &str = "This instance configuration is not supported in this build.";
+pub fn unsupported_metadata(id: impl Display) -> String {
+    format!("Unsupported or invalid metadata for Minecraft {id}.")
+}
+pub fn metadata_mismatch(id: impl Display) -> String {
+    format!("Minecraft metadata does not match {id}.")
+}
+pub fn legacy_java(id: impl Display, major: impl Display) -> String {
+    format!(
+        "Minecraft {id} needs Java {major} and legacy launch support. Choose a modern Java {JAVA_MAJOR} version such as 1.21.1."
+    )
+}
+pub fn requires_java(id: impl Display, major: impl Display) -> String {
+    format!("Minecraft {id} requires Java {major}. This build manages Java {JAVA_MAJOR} only.")
+}
+pub fn legacy_natives(id: impl Display, library: impl Display) -> String {
+    format!("Minecraft {id} requires legacy native extraction for {library}.")
+}
+pub fn missing_artifact(library: impl Display) -> String {
+    format!("Missing library download for {library}.")
+}
+pub fn game_exit(status: impl Display, instance: impl Display) -> String {
+    format!("Minecraft exited with {status}. See instances/{instance}/launcher.log")
+}
+pub fn prepare_failed(id: impl Display) -> String {
+    format!("Could not prepare Minecraft {id}")
+}
+pub fn java_failed() -> String {
+    format!("Could not start Java {JAVA_MAJOR}.")
+}
+pub fn java_label() -> String {
+    format!("Java {JAVA_MAJOR}")
+}
+
+// Launch arguments
+pub const WINDOWS_RULE: &str = "Unsupported Windows version rule.";
+pub const UNKNOWN_RULE: &str = "Unknown manifest rule.";
+pub const JVM_LAYOUT: &str = "Unsupported JVM argument layout.";
+pub const GAME_LAYOUT: &str = "Unsupported Minecraft argument layout.";

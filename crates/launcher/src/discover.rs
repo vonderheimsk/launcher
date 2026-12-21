@@ -40,8 +40,7 @@ pub(super) struct Discover {
 
 impl Discover {
     pub fn new(window: &mut Window, cx: &mut Context<Launcher>) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search mods by name or keyword"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_MODS));
         cx.subscribe_in(&input, window, |app, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && app.discover.open {
                 app.submit(cx);
@@ -173,17 +172,17 @@ impl Launcher {
             .child(
                 h_flex()
                     .gap_3()
-                    .child(heading("Discover mods"))
+                    .child(heading(i18n::DISCOVER_MODS))
                     .child(div().flex_1())
                     .children(
                         [
-                            (None, "All sources"),
+                            (None, i18n::ALL_SOURCES),
                             (Some(Source::Modrinth), "Modrinth"),
                             (Some(Source::CurseForge), "CurseForge"),
                         ]
                         .into_iter()
                         .map(|(source, name)| {
-                            Button::new(name)
+                            Button::new(source.map_or("all-sources", Source::name))
                                 .small()
                                 .when(source == d.source, |b| b.primary())
                                 .label(name)
@@ -203,7 +202,7 @@ impl Launcher {
                     .child(
                         Button::new("find-mods")
                             .primary()
-                            .label("Search")
+                            .label(i18n::SEARCH)
                             .on_click(cx.listener(|app, _, _, cx| app.submit(cx))),
                     ),
             )
@@ -215,7 +214,7 @@ impl Launcher {
                         "version",
                         q.version,
                         &[
-                            (None, "All versions"),
+                            (None, i18n::ALL_VERSIONS),
                             (Some("1.21.1"), "1.21.1"),
                             (Some("1.21"), "1.21"),
                             (Some("1.20.1"), "1.20.1"),
@@ -228,7 +227,7 @@ impl Launcher {
                         "loader",
                         q.loader,
                         &[
-                            (None, "All loaders"),
+                            (None, i18n::ALL_LOADERS),
                             (Some(Loader::NeoForge), "NeoForge"),
                             (Some(Loader::Fabric), "Fabric"),
                             (Some(Loader::Forge), "Forge"),
@@ -240,11 +239,11 @@ impl Launcher {
                         "category",
                         q.category,
                         &[
-                            (None, "All categories"),
-                            (Some(Category::Adventure), "Adventure"),
-                            (Some(Category::Magic), "Magic"),
-                            (Some(Category::Storage), "Storage"),
-                            (Some(Category::Technology), "Technology"),
+                            (None, i18n::ALL_CATEGORIES),
+                            (Some(Category::Adventure), i18n::ADVENTURE),
+                            (Some(Category::Magic), i18n::MAGIC),
+                            (Some(Category::Storage), i18n::STORAGE),
+                            (Some(Category::Technology), i18n::TECHNOLOGY),
                         ],
                         |q, v| q.category = v,
                         cx,
@@ -253,7 +252,7 @@ impl Launcher {
                     .child(self.filter(
                         "sort",
                         q.downloads,
-                        &[(false, "Source rank"), (true, "Downloads")],
+                        &[(false, i18n::RANK), (true, i18n::DOWNLOADS)],
                         |q, v| q.downloads = v,
                         cx,
                     )),
@@ -272,15 +271,18 @@ impl Launcher {
                                     .text_color(rgb(0xeac489))
                                     .child(format!("{name}  ·  {error}")),
                             )
-                            .child(Button::new(("retry", i)).small().label("Retry").on_click(
-                                cx.listener(move |app, _, _, cx| {
-                                    app.discover.feeds[i].result = None;
-                                    app.fetch_catalog(cx);
-                                }),
-                            )),
+                            .child(
+                                Button::new(("retry", i))
+                                    .small()
+                                    .label(i18n::RETRY)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.discover.feeds[i].result = None;
+                                        app.fetch_catalog(cx);
+                                    })),
+                            ),
                     )
                 }
-                None => body = body.child(muted(format!("Searching {name}…"))),
+                None => body = body.child(muted(i18n::searching(name))),
                 _ => {}
             }
         }
@@ -293,11 +295,7 @@ impl Launcher {
                 .gap_2()
                 .when(
                     !loading && rows.is_empty() && feeds().any(|(_, f)| f.page().is_some()),
-                    |el| {
-                        el.child(div().p_5().child(muted(
-                            "No matches. Try a different keyword or fewer filters.",
-                        )))
-                    },
+                    |el| el.child(div().p_5().child(muted(i18n::NO_MODS))),
                 )
                 .children(
                     rows.iter()
@@ -308,24 +306,24 @@ impl Launcher {
         .child(
             h_flex()
                 .gap_3()
-                .child(muted(format!("{} projects on this page", rows.len())))
+                .child(muted(i18n::project_count(rows.len())))
                 .child(div().flex_1())
                 .child(
                     Button::new("prev")
                         .small()
                         .disabled(q.page == 0)
-                        .label("Previous")
+                        .label(i18n::PREVIOUS)
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.discover.query.page = app.discover.query.page.saturating_sub(1);
                             app.refresh_catalog(cx);
                         })),
                 )
-                .child(format!("Page {}", q.page + 1))
+                .child(i18n::page(q.page + 1))
                 .child(
                     Button::new("next")
                         .small()
                         .disabled(loading || !more)
-                        .label("Next")
+                        .label(i18n::NEXT)
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.discover.query.page += 1;
                             app.refresh_catalog(cx);
@@ -398,7 +396,7 @@ fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
                     let url = listing.url();
                     h_flex()
                         .gap_2()
-                        .child(muted(format!("{} downloads", listing.downloads)))
+                        .child(muted(i18n::download_count(listing.downloads)))
                         .child(
                             Button::new(("project", index * 2 + j))
                                 .small()

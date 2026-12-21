@@ -1,5 +1,6 @@
 //! Domain types shared by the library and the Vanilla launcher.
 pub mod config;
+pub mod i18n;
 use config::Configuration;
 pub mod catalog;
 pub mod metadata;
@@ -20,14 +21,14 @@ impl Instance {
         let name = name.trim();
         let player = player.trim();
         if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-            return Err("Enter an instance name with 1 to 40 characters.");
+            return Err(i18n::INVALID_NAME);
         }
         if !(3..=16).contains(&player.len())
             || !player
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            return Err("Enter a nickname with 3 to 16 characters using only A–Z, a–z, 0–9 or _.");
+            return Err(i18n::INVALID_NICKNAME);
         }
         Ok(Self {
             id,

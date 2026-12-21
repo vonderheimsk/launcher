@@ -1,11 +1,12 @@
 use launcher_core::catalog::{Category, Listing, Loader, Page, Query, Source};
+use launcher_core::i18n;
 use serde::Deserialize;
 use std::time::Duration;
 
 pub(crate) const KEY: &str = "CURSEFORGE_API_KEY";
 const LIMIT: usize = 10;
-const INVALID: &str = "Unexpected catalog response. Try again later.";
-const MISSING: &str = "Set CURSEFORGE_API_KEY and restart to search this catalog.";
+const INVALID: &str = i18n::INVALID_RESPONSE;
+const MISSING: &str = i18n::MISSING_KEY;
 
 fn params(source: Source, q: &Query) -> Vec<(&'static str, String)> {
     let offset = (q.page * LIMIT).to_string();
@@ -237,11 +238,9 @@ pub fn search(source: Source, q: &Query) -> Result<Page, &'static str> {
         request = request.header("x-api-key", key.trim());
     }
     let mut response = request.call().map_err(|err| match err {
-        ureq::Error::StatusCode(401 | 403) if source == Source::CurseForge => {
-            "Access denied. Check CURSEFORGE_API_KEY."
-        }
-        ureq::Error::StatusCode(429) => "Rate limited. Wait before retrying.",
-        _ => "Could not reach the catalog. Check your connection and retry.",
+        ureq::Error::StatusCode(401 | 403) if source == Source::CurseForge => i18n::DENIED,
+        ureq::Error::StatusCode(429) => i18n::RATE_LIMITED,
+        _ => i18n::UNREACHABLE,
     })?;
     let bytes = response
         .body_mut()

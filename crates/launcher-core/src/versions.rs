@@ -1,3 +1,4 @@
+use crate::i18n;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Release,
@@ -37,13 +38,13 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Release => "Release",
-            Self::Snapshot => "Snapshot",
-            Self::PreRelease => "Pre-release",
-            Self::Candidate => "Release candidate",
-            Self::Alpha => "Alpha",
-            Self::Beta => "Beta",
-            Self::Other => "Other",
+            Self::Release => i18n::RELEASE,
+            Self::Snapshot => i18n::SNAPSHOT,
+            Self::PreRelease => i18n::PRE_RELEASE,
+            Self::Candidate => i18n::CANDIDATE,
+            Self::Alpha => i18n::ALPHA,
+            Self::Beta => i18n::BETA,
+            Self::Other => i18n::OTHER,
         }
     }
 }

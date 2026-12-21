@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use launcher_core::Progress;
+use launcher_core::i18n;
 use serde::Deserialize;
 use sha1_smol::Sha1;
 use std::{
@@ -47,13 +48,13 @@ impl<'a> Installer<'a> {
     }
 
     pub fn check(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Relaxed), "Setup canceled.");
+        ensure!(!self.cancel.load(Relaxed), i18n::SETUP_CANCELED);
         Ok(())
     }
 
     pub(crate) fn metadata(&self, url: &str) -> Result<Vec<u8>> {
         self.check()?;
-        ensure!(!self.offline, "Metadata unavailable offline.");
+        ensure!(!self.offline, i18n::OFFLINE_METADATA);
         let bytes = self
             .client
             .get(url)
@@ -90,7 +91,7 @@ impl<'a> Installer<'a> {
         if self.verified(path, spec)? {
             return Ok(());
         }
-        ensure!(!self.offline, "Missing or invalid cached file.");
+        ensure!(!self.offline, i18n::INVALID_CACHE);
         fs::create_dir_all(path.parent().unwrap())?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".part");
@@ -114,7 +115,7 @@ impl<'a> Installer<'a> {
         drop(out);
         ensure!(
             total == spec.size && hash.digest().to_string() == spec.sha1,
-            "The file is incomplete or invalid."
+            i18n::INVALID_FILE
         );
         fs::rename(tmp, path)?;
         Ok(())
@@ -163,7 +164,7 @@ impl<'a> Installer<'a> {
             for handle in handles {
                 handle
                     .join()
-                    .map_err(|_| anyhow::anyhow!("The installer failed."))??;
+                    .map_err(|_| anyhow::anyhow!(i18n::INSTALLER_FAILED))??;
             }
             self.check()
         })

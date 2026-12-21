@@ -24,7 +24,7 @@ impl Picker {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Launcher>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search by version ID"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_VERSIONS));
         cx.subscribe_in(&search, window, |app, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 app.versions.cancel_selection();
@@ -148,20 +148,18 @@ impl Launcher {
             .collect();
         let count = rows.len();
         let origin = if picker.catalog.as_ref().is_some_and(|c| c.cached) {
-            "Cached catalog"
+            i18n::CACHED
         } else {
             "Mojang"
         };
         let page = picker.page;
         let busy = picker.loading || picker.checking.is_some();
         let status = if let Some(id) = &picker.checking {
-            format!("Checking Minecraft {id}…")
+            i18n::checking(id)
         } else if picker.loading {
-            "Loading Minecraft versions…".to_string()
-        } else if count == 0 {
-            format!("{origin} · No matches. Try All or a different ID.")
+            i18n::LOADING_VERSIONS.to_string()
         } else {
-            format!("{origin} · {count} versions")
+            i18n::version_count(origin, count)
         };
         v_flex()
             .flex_1()
@@ -171,26 +169,27 @@ impl Launcher {
             .child(
                 h_flex()
                     .gap_3()
-                    .child(heading("Minecraft versions"))
+                    .child(heading(i18n::VERSIONS))
                     .child(div().flex_1())
                     .child(
                         Button::new("refresh-versions")
                             .small()
                             .disabled(busy)
-                            .label("Refresh")
+                            .label(i18n::REFRESH)
                             .on_click(cx.listener(|app, _, _, cx| app.load_versions(cx))),
                     )
-                    .child(Button::new("back-versions").small().label("Back").on_click(
-                        cx.listener(|app, _, _, cx| {
-                            app.versions.cancel_selection();
-                            app.versions.open = false;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        Button::new("back-versions")
+                            .small()
+                            .label(i18n::BACK)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.versions.cancel_selection();
+                                app.versions.open = false;
+                                cx.notify();
+                            })),
+                    ),
             )
-            .child(muted(
-                "Vanilla · Select a version to check compatibility with Java 21.",
-            ))
+            .child(muted(i18n::COMPATIBILITY_HINT))
             .when_some(picker.error.clone(), |el, message| {
                 el.child(div().text_color(rgb(0xff9f92)).child(message))
             })
@@ -212,7 +211,7 @@ impl Launcher {
                         Button::new(("version-kind", i))
                             .small()
                             .when(picker.kind == kind, |b| b.primary())
-                            .label(kind.map_or("All", Kind::label))
+                            .label(kind.map_or(i18n::ALL, Kind::label))
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.versions.cancel_selection();
                                 app.versions.kind = kind;
@@ -255,7 +254,11 @@ impl Launcher {
                                             .small()
                                             .disabled(busy)
                                             .when(selected, |b| b.primary())
-                                            .label(if selected { "Selected" } else { "Select" })
+                                            .label(if selected {
+                                                i18n::SELECTED
+                                            } else {
+                                                i18n::SELECT
+                                            })
                                             .on_click(cx.listener(move |app, _, w, cx| {
                                                 app.check_selection(id.clone(), w, cx)
                                             })),
@@ -271,7 +274,7 @@ impl Launcher {
                         Button::new("versions-prev")
                             .small()
                             .disabled(page == 0)
-                            .label("Previous")
+                            .label(i18n::PREVIOUS)
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.versions.cancel_selection();
                                 app.versions.page = app.versions.page.saturating_sub(1);
@@ -283,7 +286,7 @@ impl Launcher {
                         Button::new("versions-next")
                             .small()
                             .disabled((page + 1) * PAGE >= count)
-                            .label("Next")
+                            .label(i18n::NEXT)
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.versions.cancel_selection();
                                 app.versions.page += 1;

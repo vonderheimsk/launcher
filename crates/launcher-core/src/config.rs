@@ -1,3 +1,4 @@
+use crate::i18n;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +58,8 @@ impl Configuration {
 
     pub fn label(&self) -> String {
         match &self.loader {
-            Some(l) => format!("{} · {} {}", self.minecraft, l.family, l.build),
-            None => format!("Vanilla {}", self.minecraft),
+            Some(l) => i18n::with_loader(&self.minecraft, &l.family, &l.build),
+            None => i18n::vanilla(&self.minecraft),
         }
     }
 
@@ -74,14 +75,12 @@ impl Configuration {
                 !valid(&l.family) || !valid(&l.build) || l.family.eq_ignore_ascii_case("Vanilla")
             })
         {
-            return Err("Invalid Minecraft or loader identifier.");
+            return Err(i18n::INVALID_IDENTIFIER);
         }
         if self.preset.is_some() {
             let pinned = Self::reference(true);
             if self.minecraft != pinned.minecraft || self.loader != pinned.loader {
-                return Err(
-                    "The Waystones preset requires Minecraft 1.21.1 and NeoForge 21.1.172.",
-                );
+                return Err(i18n::PRESET_REQUIRES);
             }
         }
         let o = &self.overrides;
@@ -89,7 +88,7 @@ impl Configuration {
             .max_mib
             .unwrap_or(u32::from(crate::metadata::MAX_HEAP_GIB) * 1024);
         if max == 0 || o.min_mib.is_some_and(|m| m == 0 || m > max) {
-            return Err("Invalid memory limits.");
+            return Err(i18n::INVALID_MEMORY);
         }
         let java_ok = match &o.java {
             None | Some(Java::Automatic) => true,
@@ -101,7 +100,7 @@ impl Configuration {
                 .as_ref()
                 .is_some_and(|args| args.iter().any(|arg| !valid(arg)))
         {
-            return Err("Invalid Java settings.");
+            return Err(i18n::INVALID_JAVA);
         }
         Ok(())
     }

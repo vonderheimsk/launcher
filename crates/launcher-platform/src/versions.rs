@@ -1,5 +1,6 @@
 use crate::download::Installer;
 use anyhow::{Context, Result, ensure};
+use launcher_core::i18n;
 use launcher_core::versions::{Kind, Version};
 use serde::Deserialize;
 use sha1_smol::Sha1;
@@ -28,7 +29,7 @@ pub(super) fn digest(value: &str) -> bool {
 
 fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
     let manifest: Manifest = serde_json::from_slice(bytes)?;
-    ensure!(!manifest.versions.is_empty(), "Empty Minecraft catalog.");
+    ensure!(!manifest.versions.is_empty(), i18n::EMPTY_CATALOG);
     let mut seen = HashSet::new();
     for entry in &manifest.versions {
         ensure!(
@@ -40,7 +41,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
                     "https://piston-meta.mojang.com/v1/packages/{}/",
                     entry.sha1
                 )),
-            "Invalid Minecraft catalog entry."
+            i18n::INVALID_ENTRY
         );
     }
     Ok(manifest.versions)
@@ -79,11 +80,7 @@ fn load(root: &Path, install: &Installer) -> Result<Catalog> {
     let (entries, from_cache) = match refresh(root, install) {
         Ok(entries) => (entries, false),
         Err(err) => (
-            cached(root).map_err(|_| {
-                err.context(
-                    "Could not load the Minecraft catalog. Check your connection and retry.",
-                )
-            })?,
+            cached(root).map_err(|_| err.context(i18n::CATALOG_FAILED))?,
             true,
         ),
     };
@@ -103,9 +100,10 @@ fn load(root: &Path, install: &Installer) -> Result<Catalog> {
 // Only the validated digest is used as a cache key. Version IDs can contain spaces.
 pub(super) fn game(root: &Path, id: &str, install: &Installer) -> Result<Vec<u8>> {
     let entries = cached(root).or_else(|_| refresh(root, install))?;
-    let entry = entries.into_iter().find(|e| e.id == id).with_context(|| {
-        format!("Minecraft {id} is absent from this catalog. Refresh Versions.")
-    })?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.id == id)
+        .with_context(|| i18n::absent_version(id))?;
     let path = root
         .join("metadata/versions")
         .join(format!("{}.json", entry.sha1));
@@ -117,8 +115,8 @@ pub(super) fn game(root: &Path, id: &str, install: &Installer) -> Result<Vec<u8>
     }
     let bytes = install
         .metadata(&entry.url)
-        .with_context(|| format!("Minecraft {id} metadata is unavailable."))?;
-    ensure!(valid(&bytes), "Invalid metadata for Minecraft {id}.");
+        .with_context(|| i18n::metadata_unavailable(id))?;
+    ensure!(valid(&bytes), i18n::invalid_metadata(id));
     publish(&path, &bytes)?;
     Ok(bytes)
 }

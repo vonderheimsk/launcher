@@ -10,11 +10,10 @@ pub fn window_title() -> String {
 
 // Keep these values in sync with the pinned manifests in launcher-platform.
 pub const GAME_VERSION: &str = "1.21.1";
-pub const LOADER: &str = "Vanilla";
 pub const JAVA_MAJOR: u8 = 21;
 pub const ASSET_INDEX: &str = "17";
 pub const MAX_HEAP_GIB: u16 = 2;
 
 pub fn instance_label() -> String {
-    format!("{LOADER} {GAME_VERSION}")
+    crate::i18n::vanilla(GAME_VERSION)
 }

@@ -8,7 +8,7 @@ pub mod versions;
 pub use vanilla::{check_version, play};
 
 use anyhow::{Context, Result, ensure};
-use launcher_core::{Instance, config::Configuration};
+use launcher_core::{Instance, config::Configuration, i18n};
 use rusqlite::{Connection, params};
 use std::{
     fs::{self, File},
@@ -29,8 +29,7 @@ impl Library {
             .truncate(false)
             .write(true)
             .open(root.join("launcher.lock"))?;
-        lock.try_lock()
-            .context("The library is in use. Close the other launcher window.")?;
+        lock.try_lock().context(i18n::LIBRARY_BUSY)?;
         let mut db = Connection::open(root.join("library.sqlite3"))?;
         schema::initialize(&mut db, root)?;
         Ok(Self {
@@ -61,14 +60,14 @@ impl Library {
             params![item.name, item.id],
             |r| r.get(0),
         )?;
-        ensure!(!exists, "An instance with this name already exists.");
+        ensure!(!exists, i18n::DUPLICATE_NAME);
         let key = if let Some(key) = id {
             ensure!(
                 tx.execute(
                     "UPDATE instances SET name=?,player=?,config=? WHERE id=?",
                     params![item.name, item.player, encoded, key]
                 )? == 1,
-                "Instance not found."
+                i18n::INSTANCE_MISSING
             );
             key
         } else {

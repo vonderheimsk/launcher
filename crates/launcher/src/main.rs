@@ -15,7 +15,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     v_flex,
 };
-use launcher_core::{Instance, Progress, config::Configuration, metadata};
+use launcher_core::{Instance, Progress, config::Configuration, i18n, metadata};
 use launcher_platform::Library;
 use std::{
     sync::{
@@ -55,8 +55,7 @@ struct Launcher {
 
 impl Launcher {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search instances or profiles"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_INSTANCES));
         cx.subscribe_in(&search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -120,12 +119,12 @@ impl Launcher {
             id: item.map(|i| i.id),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("e.g. Survival")
+                    .placeholder(i18n::NAME_EXAMPLE)
                     .default_value(name)
             }),
             player: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Your nickname")
+                    .placeholder(i18n::NICKNAME)
                     .default_value(player)
             }),
         });
@@ -168,7 +167,7 @@ impl Launcher {
         let root = db.root().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some(cancel.clone());
-        self.message = "Preparing files…".into();
+        self.message = i18n::PREPARING_FILES.into();
         self.error = false;
         cx.notify();
         let (tx, rx) = mpsc::channel();
@@ -190,7 +189,7 @@ impl Launcher {
                 let last = match rx.try_recv() {
                     Ok(p) => rx.try_iter().last().unwrap_or(p),
                     Err(mpsc::TryRecvError::Empty) => continue,
-                    Err(_) => Progress::Failed("Setup was interrupted.".into()),
+                    Err(_) => Progress::Failed(i18n::SETUP_INTERRUPTED.into()),
                 };
                 let active = matches!(last, Progress::Preparing(..) | Progress::Running);
                 if this
@@ -201,13 +200,11 @@ impl Launcher {
                         }
                         match last {
                             Progress::Preparing(label, n, total) => {
-                                app.message = format!("{label}   ·   {n} of {total}")
+                                app.message = i18n::progress(label, n, total)
                             }
-                            Progress::Running => app.message = "Minecraft is running".into(),
-                            Progress::Finished => app.message = "Game closed".into(),
-                            Progress::Canceled => {
-                                app.message = "Setup canceled. Click Play to resume.".into()
-                            }
+                            Progress::Running => app.message = i18n::GAME_RUNNING.into(),
+                            Progress::Finished => app.message = i18n::GAME_CLOSED.into(),
+                            Progress::Canceled => app.message = i18n::SETUP_CANCELED_RESUME.into(),
                             Progress::Failed(e) => app.fail(e),
                         }
                         cx.notify()
@@ -253,10 +250,10 @@ impl Launcher {
                                 v_flex()
                                     .p_4()
                                     .gap_2()
-                                    .child(muted("Vanilla · Java 21 only"))
+                                    .child(muted(i18n::VANILLA_HINT))
                                     .child(
                                         Button::new("versions")
-                                            .label("Choose Minecraft version")
+                                            .label(i18n::CHOOSE_VERSION)
                                             .on_click(
                                                 cx.listener(|app, _, _, cx| app.open_versions(cx)),
                                             ),
@@ -268,13 +265,11 @@ impl Launcher {
                                 v_flex()
                                     .p_4()
                                     .gap_2()
-                                    .child("Installation plan")
-                                    .child(muted("NeoForge 21.1.172"))
-                                    .child("Waystones 21.1.15")
-                                    .child(muted("Requires Balm 21.0.44 (selected)"))
-                                    .child(muted(
-                                        "CurseForge via Curse Maven. Play installs this pack.",
-                                    )),
+                                    .child(i18n::PLAN)
+                                    .child(muted(i18n::PACK_LOADER))
+                                    .child(i18n::PACK_MOD)
+                                    .child(muted(i18n::PACK_DEPENDENCY))
+                                    .child(muted(i18n::PACK_ORIGIN)),
                             )
                         }),
                 )
@@ -287,16 +282,13 @@ impl Launcher {
                             v_flex()
                                 .gap_1()
                                 .child(heading(if editing {
-                                    "Edit instance"
+                                    i18n::EDIT_INSTANCE
                                 } else if first {
-                                    "Your first instance"
+                                    i18n::FIRST_INSTANCE
                                 } else {
-                                    "New instance"
+                                    i18n::NEW_INSTANCE
                                 }))
-                                .child(muted(format!(
-                                    "Minecraft Java  ·  {}",
-                                    form.config.label()
-                                ))),
+                                .child(muted(i18n::instance_heading(form.config.label()))),
                         )
                         .when(
                             !editing && form.config.minecraft == metadata::GAME_VERSION,
@@ -304,9 +296,9 @@ impl Launcher {
                                 el.child(
                                     Button::new("pack")
                                         .label(if form.config.preset.is_some() {
-                                            "Switch to Vanilla"
+                                            i18n::SWITCH_VANILLA
                                         } else {
-                                            "Use NeoForge + Waystones"
+                                            i18n::USE_PACK
                                         })
                                         .on_click(cx.listener(|app, _, w, cx| {
                                             if let Some(form) = app.form.as_mut() {
@@ -316,10 +308,10 @@ impl Launcher {
                                                 let name = form.name.read(cx).value();
                                                 if name.is_empty()
                                                     || name == metadata::instance_label()
-                                                    || name == "Waystones 1.21.1"
+                                                    || name == i18n::PACK_DEFAULT_NAME
                                                 {
                                                     let label = if form.config.preset.is_some() {
-                                                        "Waystones 1.21.1".to_string()
+                                                        i18n::PACK_DEFAULT_NAME.to_string()
                                                     } else {
                                                         metadata::instance_label()
                                                     };
@@ -336,13 +328,13 @@ impl Launcher {
                         .child(
                             v_flex()
                                 .gap_1()
-                                .child("Instance name")
+                                .child(i18n::INSTANCE_NAME)
                                 .child(Input::new(&form.name)),
                         )
                         .child(
                             v_flex()
                                 .gap_1()
-                                .child("Local profile")
+                                .child(i18n::LOCAL_PROFILE)
                                 .child(Input::new(&form.player))
                                 .child(muted("3–16 characters (A–Z, a–z, 0–9, _)")),
                         )
@@ -351,7 +343,7 @@ impl Launcher {
                                 .gap_2()
                                 .mt_2()
                                 .when(!first, |row| {
-                                    row.child(Button::new("cancel").label("Cancel").on_click(
+                                    row.child(Button::new("cancel").label(i18n::CANCEL).on_click(
                                         cx.listener(|app, _, _, cx| {
                                             app.form = None;
                                             app.message.clear();
@@ -364,11 +356,11 @@ impl Launcher {
                                         .primary()
                                         .flex_1()
                                         .label(if editing {
-                                            "Save changes"
+                                            i18n::SAVE
                                         } else if form.config.preset.is_some() {
-                                            "Confirm pack"
+                                            i18n::CONFIRM_PACK
                                         } else {
-                                            "Create instance"
+                                            i18n::CREATE
                                         })
                                         .on_click(cx.listener(|app, _, w, cx| app.save(w, cx))),
                                 ),
@@ -445,13 +437,15 @@ impl Render for Launcher {
                                 .child(self.message.clone()),
                         )
                         .when(self.job.is_some() && !self.running, |el| {
-                            el.child(Button::new("stop").label("Cancel").on_click(cx.listener(
-                                |app, _, _, _| {
-                                    if let Some(cancel) = &app.job {
-                                        cancel.store(true, Ordering::Relaxed);
-                                    }
-                                },
-                            )))
+                            el.child(
+                                Button::new("stop")
+                                    .label(i18n::CANCEL)
+                                    .on_click(cx.listener(|app, _, _, _| {
+                                        if let Some(cancel) = &app.job {
+                                            cancel.store(true, Ordering::Relaxed);
+                                        }
+                                    })),
+                            )
                         }),
                 )
             })
@@ -461,6 +455,7 @@ impl Render for Launcher {
 fn main() {
     gpui_platform::application().run(|cx| {
         gpui_component::init(cx);
+        gpui_component::set_locale(i18n::LOCALE);
         Theme::change(ThemeMode::Dark, None, cx);
         let theme = Theme::global_mut(cx);
         theme.button_primary = rgb(MINT).into();
@@ -490,9 +485,9 @@ fn main() {
                         .update(cx, |app, cx| {
                             if app.job.is_some() {
                                 app.message = if app.running {
-                                    "Close Minecraft before quitting."
+                                    i18n::CLOSE_GAME
                                 } else {
-                                    "Cancel setup before quitting."
+                                    i18n::CANCEL_BEFORE_QUITTING
                                 }
                                 .into();
                                 cx.notify();

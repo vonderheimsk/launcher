@@ -5,6 +5,7 @@ use crate::endpoints;
 use crate::versions::{self, digest};
 use anyhow::{Context, Result, ensure};
 use arguments::{Arguments, Layout, Rule, allowed};
+use launcher_core::i18n;
 use launcher_core::{
     Instance, Progress,
     metadata::{ASSET_INDEX, GAME_VERSION, JAVA_MAJOR, MAX_HEAP_GIB, NAME, VERSION},
@@ -19,7 +20,7 @@ use std::{
     sync::{LazyLock, atomic::AtomicBool},
 };
 
-static JAVA_LABEL: LazyLock<String> = LazyLock::new(|| format!("Java {JAVA_MAJOR}"));
+static JAVA_LABEL: LazyLock<String> = LazyLock::new(i18n::java_label);
 
 fn java_dir(root: &Path) -> PathBuf {
     root.join(format!("java{JAVA_MAJOR}"))
@@ -105,7 +106,7 @@ fn checked_spec(file: &FileSpec, origin: &str) -> Result<()> {
             && file.size > 0
             && file.size < 2_147_483_648
             && file.url.starts_with(origin),
-        "Invalid Minecraft download."
+        i18n::INVALID_DOWNLOAD
     );
     Ok(())
 }
@@ -118,14 +119,14 @@ pub fn check_version(root: &Path, id: &str) -> Result<()> {
 fn metadata(root: &Path, id: &str, install: &Installer) -> Result<(Game, Layout)> {
     ensure!(
         cfg!(all(windows, target_arch = "x86_64")),
-        "This version requires 64-bit Windows on x86-64."
+        i18n::REQUIRES_WINDOWS
     );
     install.check()?;
     let pinned = id == GAME_VERSION;
     let bytes = if pinned {
         let path = root.join(format!("metadata/{GAME_VERSION}.json"));
         install.batch(
-            "Minecraft metadata",
+            i18n::MINECRAFT_METADATA,
             &[(path.clone(), endpoints::vanilla_manifest())],
         )?;
         fs::read(path)?
@@ -136,35 +137,33 @@ fn metadata(root: &Path, id: &str, install: &Installer) -> Result<(Game, Layout)
 }
 
 fn parse_game(id: &str, bytes: &[u8]) -> Result<(Game, Layout)> {
-    let mut game: Game = serde_json::from_slice(bytes)
-        .with_context(|| format!("Unsupported or invalid metadata for Minecraft {id}."))?;
-    ensure!(game.id == id, "Minecraft metadata does not match {id}.");
+    let mut game: Game =
+        serde_json::from_slice(bytes).with_context(|| i18n::unsupported_metadata(id))?;
+    ensure!(game.id == id, i18n::metadata_mismatch(id));
     ensure!(
         game.arguments.is_some(),
-        "Minecraft {id} needs Java {} and legacy launch support. Choose a modern Java {JAVA_MAJOR} version such as 1.21.1.",
-        game.java_version.major
+        i18n::legacy_java(id, game.java_version.major)
     );
     ensure!(
         game.java_version.major == JAVA_MAJOR,
-        "Minecraft {id} requires Java {}. This build manages Java {JAVA_MAJOR} only.",
-        game.java_version.major
+        i18n::requires_java(id, game.java_version.major)
     );
     ensure!(
         game.main_class == "net.minecraft.client.main.Main"
             && matches!(game.channel.as_str(), "release" | "snapshot"),
-        "Unsupported Minecraft entry point."
+        i18n::UNSUPPORTED_ENTRY
     );
     let layout = game
         .arguments
         .take()
-        .context("Legacy arguments are not supported yet.")?
+        .context(i18n::LEGACY_ARGUMENTS)?
         .resolve()?;
     let index_id = &game.asset_index.id;
     ensure!(
         !index_id.is_empty()
             && index_id.bytes().all(|b| b.is_ascii_digit())
             && (id != GAME_VERSION || index_id == ASSET_INDEX),
-        "Unsupported asset index."
+        i18n::UNSUPPORTED_INDEX
     );
     checked_spec(
         &game.asset_index.file,
@@ -178,13 +177,11 @@ fn parse_game(id: &str, bytes: &[u8]) -> Result<(Game, Layout)> {
         if allowed(&lib.rules)? {
             ensure!(
                 lib.downloads.classifiers.is_empty(),
-                "Minecraft {id} requires legacy native extraction for {}.",
-                lib.name
+                i18n::legacy_natives(id, &lib.name)
             );
             ensure!(
                 lib.downloads.artifact.is_some(),
-                "Missing library download for {}.",
-                lib.name
+                i18n::missing_artifact(&lib.name)
             );
         }
     }
@@ -197,7 +194,7 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
     let index_id = game.asset_index.id;
     let runtime = root.join(format!("metadata/java{JAVA_MAJOR}.json"));
     install.batch(
-        "Java metadata",
+        i18n::JAVA_METADATA,
         &[(runtime.clone(), endpoints::java_manifest())],
     )?;
     let runtime: Runtime = serde_json::from_slice(&fs::read(runtime)?)?;
@@ -219,10 +216,7 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
         {
             continue;
         }
-        let artifact = lib
-            .downloads
-            .artifact
-            .context("Missing library download.")?;
+        let artifact = lib.downloads.artifact.context(i18n::MISSING_LIBRARY)?;
         checked_spec(&artifact, "https://libraries.minecraft.net/")?;
         let name = artifact.url.rsplit('/').next().unwrap();
         ensure!(
@@ -230,7 +224,7 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.-+".contains(&b)),
-            "Invalid library filename."
+            i18n::INVALID_FILENAME
         );
         let existing = root.join("libraries").join(name);
         let path = if pinned || install.verified(&existing, &artifact)? {
@@ -248,21 +242,21 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
         root.join(format!("client/{}.jar", game.downloads.client.sha1))
     };
     jars.push((client, game.downloads.client));
-    install.batch("Minecraft and libraries", &jars)?;
+    install.batch(i18n::MINECRAFT_LIBRARIES, &jars)?;
     let index = if pinned {
         index_id
     } else {
         format!("{index_id}-{}", game.asset_index.file.sha1)
     };
     let path = root.join(format!("assets/indexes/{index}.json"));
-    install.batch("Asset index", &[(path.clone(), game.asset_index.file)])?;
+    install.batch(i18n::ASSET_INDEX, &[(path.clone(), game.asset_index.file)])?;
     let assets: Assets = serde_json::from_slice(&fs::read(path)?)?;
     let mut seen = BTreeSet::new();
     let mut files = Vec::new();
     for asset in assets.objects.into_values() {
         ensure!(
             digest(&asset.hash) && asset.size < 2_147_483_648,
-            "Invalid Minecraft asset."
+            i18n::INVALID_ASSET
         );
         if seen.insert(asset.hash.clone()) {
             let key = format!("{}/{}", &asset.hash[..2], asset.hash);
@@ -276,7 +270,7 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
             ));
         }
     }
-    install.batch("Assets", &files)?;
+    install.batch(i18n::ASSETS, &files)?;
     Ok(Prepared {
         jars: jars.into_iter().map(|(path, _)| path).collect(),
         index,
@@ -296,17 +290,14 @@ pub fn play(
 }
 
 fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
-    ensure!(
-        item.config.playable(),
-        "This instance configuration is not supported in this build."
-    );
+    ensure!(item.config.playable(), i18n::UNSUPPORTED_CONFIG);
     let id = &item.config.minecraft;
     let Prepared {
         mut jars,
         index,
         channel,
         layout,
-    } = prepare(root, id, install).with_context(|| format!("Could not prepare Minecraft {id}"))?;
+    } = prepare(root, id, install).with_context(|| i18n::prepare_failed(id))?;
     let dir = root.join("instances").join(item.id.to_string());
     let natives = dir.join("natives");
     fs::create_dir_all(&natives)?;
@@ -387,16 +378,10 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
         cmd.args(profile.arguments.game);
     }
     install.check()?;
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Could not start Java {JAVA_MAJOR}."))?;
+    let mut child = cmd.spawn().with_context(i18n::java_failed)?;
     install.running();
     let status = child.wait()?;
-    ensure!(
-        status.success(),
-        "Minecraft exited with {status}. See instances/{}/launcher.log",
-        item.id
-    );
+    ensure!(status.success(), i18n::game_exit(status, item.id));
     Ok(())
 }
 

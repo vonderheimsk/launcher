@@ -18,11 +18,11 @@ fn art(item: &Instance) -> Div {
 impl Launcher {
     pub(super) fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = if self.running {
-            "In game"
+            i18n::IN_GAME
         } else if self.job.is_some() {
-            "Preparing"
+            i18n::PREPARING
         } else {
-            "No instances running"
+            i18n::IDLE
         };
         h_flex()
             .h(px(58.))
@@ -41,10 +41,10 @@ impl Launcher {
             )
             .child(icon("\u{e76c}").text_size(px(10.)).text_color(rgb(MUTED)))
             .children(
-                [(false, "Home"), (true, "Discover")]
+                [(false, i18n::HOME), (true, i18n::DISCOVER)]
                     .into_iter()
                     .map(|(open, label)| {
-                        Button::new(label)
+                        Button::new(if open { "discover" } else { "home" })
                             .ghost()
                             .child(
                                 div()
@@ -138,15 +138,15 @@ impl Launcher {
         let edit = item.clone();
         let id = item.id as usize;
         let label = if !item.config.playable() {
-            "Unsupported"
+            i18n::UNSUPPORTED
         } else if active {
             if self.running {
-                "In game"
+                i18n::IN_GAME
             } else {
-                "Preparing…"
+                i18n::PREPARING_ACTION
             }
         } else {
-            "Play"
+            i18n::PLAY
         };
         h_flex()
             .gap_2()
@@ -163,7 +163,7 @@ impl Launcher {
             .child(
                 Button::new((if featured { "customize" } else { "edit" }, id))
                     .disabled(busy)
-                    .tooltip("Edit instance")
+                    .tooltip(i18n::EDIT_INSTANCE)
                     .child(icon("\u{e70f}"))
                     .on_click(cx.listener(move |app, _, w, cx| app.edit(Some(&edit), w, cx))),
             )
@@ -205,7 +205,7 @@ impl Launcher {
                             .truncate()
                             .text_size(px(13.))
                             .text_color(rgb(MUTED))
-                            .child(format!("{}  ·  {}", item.config.label(), item.player)),
+                            .child(i18n::instance_details(item.config.label(), &item.player)),
                     ),
             )
             .child(self.actions(item, featured, cx))
@@ -224,25 +224,86 @@ impl Launcher {
             })
             .collect();
         let busy = self.job.is_some();
-        h_flex().flex_1().min_h_0().items_start()
-        .child(self.shortcuts(cx))
-        .child(v_flex().flex_1().min_w_0().h_full().px_6().pt_5().gap_3()
-            .child(heading("Jump in"))
-            .child(self.entry(&self.items[0],true,width,cx))
-            .child(h_flex().mt_2().gap_3().child(heading("Library"))
-                .child(muted(format!("{}",matches.len())))
-                .child(div().flex_1())
-                .child(Button::new("add").primary().disabled(busy).child(icon("\u{e710}")).child("New instance")
-                    .on_click(cx.listener(|app,_,w,cx|app.edit(None,w,cx)))))
-            .child(h_flex().gap_2()
-                .child(div().flex_1().min_w_0().child(Input::new(&self.search).prefix(icon("\u{e721}").text_color(rgb(MUTED)))))
-                .children([(false,"\u{e80a}","Grid view"),(true,"\u{e8fd}","List view")].into_iter().map(|(list,glyph,title)|{
-                    Button::new(title).tooltip(title).child(icon(glyph).text_color(rgb(if self.list_view==list{MINT}else{MUTED})))
-                    .on_click(cx.listener(move |app,_,_,cx|{app.list_view=list;cx.notify()}))
-                })))
-            .child(div().id("results").flex_1().min_h_0().overflow_y_scroll()
-                .when(matches.is_empty(),|d|d.child(div().py_8().text_center().child(muted("No matches. Try another instance name or profile."))))
-                .child(div().flex().flex_wrap().gap_4().pb_2().children(matches.into_iter().map(|i|self.entry(i,false,width,cx)))))
-            .child(h_flex().pb_3().gap_2().child(muted("First launch downloads about 1 GB. A Minecraft Java license is required.")).child(div().flex_1()).child(muted(format!("v{}",metadata::VERSION)))))
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .items_start()
+            .child(self.shortcuts(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px_6()
+                    .pt_5()
+                    .gap_3()
+                    .child(heading(i18n::JUMP_IN))
+                    .child(self.entry(&self.items[0], true, width, cx))
+                    .child(
+                        h_flex()
+                            .mt_2()
+                            .gap_3()
+                            .child(heading(i18n::LIBRARY))
+                            .child(muted(format!("{}", matches.len())))
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("add")
+                                    .primary()
+                                    .disabled(busy)
+                                    .child(icon("\u{e710}"))
+                                    .child(i18n::NEW_INSTANCE)
+                                    .on_click(cx.listener(|app, _, w, cx| app.edit(None, w, cx))),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search)
+                                        .prefix(icon("\u{e721}").text_color(rgb(MUTED))),
+                                ),
+                            )
+                            .children(
+                                [
+                                    (false, "\u{e80a}", i18n::GRID),
+                                    (true, "\u{e8fd}", i18n::LIST),
+                                ]
+                                .into_iter()
+                                .map(|(list, glyph, title)| {
+                                    Button::new(if list { "list-view" } else { "grid-view" })
+                                        .tooltip(title)
+                                        .child(icon(glyph).text_color(rgb(
+                                            if self.list_view == list { MINT } else { MUTED },
+                                        )))
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.list_view = list;
+                                            cx.notify()
+                                        }))
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("results")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .when(matches.is_empty(), |d| {
+                                d.child(div().py_8().text_center().child(muted(i18n::NO_INSTANCES)))
+                            })
+                            .child(div().flex().flex_wrap().gap_4().pb_2().children(
+                                matches.into_iter().map(|i| self.entry(i, false, width, cx)),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .pb_3()
+                            .gap_2()
+                            .child(muted(i18n::LICENSE_NOTICE))
+                            .child(div().flex_1())
+                            .child(muted(format!("v{}", metadata::VERSION))),
+                    ),
+            )
     }
 }

@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+use launcher_core::i18n;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -32,14 +33,14 @@ pub(super) fn allowed(rules: &[Rule]) -> Result<bool> {
             {
                 continue;
             }
-            ensure!(os.version.is_none(), "Unsupported Windows version rule.");
+            ensure!(os.version.is_none(), i18n::WINDOWS_RULE);
         }
         if rule.features.values().any(|enabled| *enabled) {
             continue;
         }
         ensure!(
             matches!(rule.action.as_str(), "allow" | "disallow"),
-            "Unknown manifest rule."
+            i18n::UNKNOWN_RULE
         );
         include = rule.action == "allow";
     }
@@ -113,7 +114,7 @@ impl Arguments {
                     "-cp",
                     "${classpath}"
                 ],
-            "Unsupported JVM argument layout."
+            i18n::JVM_LAYOUT
         );
         let game = flatten(self.game)?;
         let client_ids = game.iter().any(|s| s == "--clientId");
@@ -141,7 +142,7 @@ impl Arguments {
             expected.extend(["--userType", "${user_type}"]);
         }
         expected.extend(["--versionType", "${version_type}"]);
-        ensure!(game == expected, "Unsupported Minecraft argument layout.");
+        ensure!(game == expected, i18n::GAME_LAYOUT);
         Ok(Layout {
             heap_dump,
             user_type,

@@ -1,6 +1,7 @@
 //! Reference pack only. Every executable input is pinned to the reviewed plan.
 use crate::download::{FileSpec, Installer};
 use anyhow::{Context, Result, ensure};
+use launcher_core::i18n;
 use serde::Deserialize;
 use sha1_smol::Sha1;
 use std::{
@@ -49,11 +50,10 @@ fn mods() -> [(&'static str, FileSpec); 2] {
 }
 
 fn checked(path: &Path, sha1: &str) -> Result<Vec<u8>> {
-    let bytes = fs::read(path).with_context(|| format!("Missing {}", path.display()))?;
+    let bytes = fs::read(path).with_context(|| i18n::missing(path.display()))?;
     ensure!(
         Sha1::from(&bytes).digest().to_string() == sha1,
-        "Unexpected content in {}.",
-        path.display()
+        i18n::unexpected_content(path.display())
     );
     Ok(bytes)
 }
@@ -79,14 +79,11 @@ fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
     }
     ensure!(
         fs::symlink_metadata(&dest)?.is_dir() && fs::read_dir(&dest)?.count() == files.len(),
-        "Unexpected mods folder. Restore the approved pack before playing."
+        i18n::UNEXPECTED_MODS
     );
     for (src, spec) in files {
         let path = dest.join(src.file_name().unwrap());
-        ensure!(
-            fs::symlink_metadata(&path)?.is_file(),
-            "Expected a private mod file."
-        );
+        ensure!(fs::symlink_metadata(&path)?.is_file(), i18n::PRIVATE_FILE);
         checked(&path, &spec.sha1)?;
     }
     Ok(())
@@ -94,7 +91,7 @@ fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
 
 fn install_loader(root: &Path, base: &Path, java: &Path, install: &Installer) -> Result<()> {
     let jar = root.join("installers/neoforge-21.1.172-installer.jar");
-    install.batch("NeoForge installer",&[(jar.clone(),FileSpec{
+    install.batch(i18n::NEOFORGE_INSTALLER,&[(jar.clone(),FileSpec{
         url:"https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.172/neoforge-21.1.172-installer.jar".into(),
         sha1:"73e00b7131d35fd3e3352884a64527b156cdaad1".into(),size:6922832
     })])?;
@@ -125,10 +122,7 @@ fn install_loader(root: &Path, base: &Path, java: &Path, install: &Installer) ->
         .spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(
-                status.success(),
-                "NeoForge setup failed. See neoforge-21.1.172/installer.log."
-            );
+            ensure!(status.success(), i18n::NEOFORGE_FAILED);
             break;
         }
         if let Err(e) = install.check() {
@@ -149,7 +143,7 @@ pub(super) fn prepare(
     cmd: &mut Command,
 ) -> Result<Profile> {
     let files = mods().map(|(name, spec)| (root.join("store").join(&spec.sha1).join(name), spec));
-    install.batch("Waystones and Balm", &files)?;
+    install.batch(i18n::PACK_FILES, &files)?;
     let base = root.join("neoforge-21.1.172");
     let ready = base.join("ready");
     if !ready.is_file() {
@@ -179,7 +173,7 @@ fn configure(base: &Path, jars: &mut Vec<PathBuf>, cmd: &mut Command) -> Result<
                 "net/neoforged/neoforge/21.1.172/neoforge-21.1.172-{suffix}.jar"
             ))
             .is_file(),
-            "Incomplete NeoForge installation. Retry Play."
+            i18n::NEOFORGE_INCOMPLETE
         );
     }
     for lib in &profile.libraries {
