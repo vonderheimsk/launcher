@@ -5,8 +5,7 @@ use rusqlite::Connection;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 fn fixture(root: &Path, version: i64) -> Result<()> {
@@ -25,13 +24,16 @@ fn fixture(root: &Path, version: i64) -> Result<()> {
 }
 
 fn temp() -> Result<PathBuf> {
-    let root = std::env::temp_dir().join(format!(
-        "launcher-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    fs::create_dir(&root)?;
-    Ok(root)
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("launcher-state-{}-{id}", std::process::id()));
+        match fs::create_dir(&root) {
+            Ok(()) => return Ok(root),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 #[test]
