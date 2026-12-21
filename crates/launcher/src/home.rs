@@ -1,7 +1,7 @@
 use super::*;
 use gpui::Div;
 
-fn icon(code: &'static str) -> Div {
+pub(super) fn icon(code: &'static str) -> Div {
     div()
         .font_family("Segoe MDL2 Assets")
         .text_size(px(15.))
@@ -16,7 +16,7 @@ fn art(item: &Instance) -> Div {
 }
 
 impl Launcher {
-    pub(super) fn header(&self) -> impl IntoElement {
+    pub(super) fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = if self.running {
             "In game"
         } else if self.job.is_some() {
@@ -40,7 +40,24 @@ impl Launcher {
                     .child(metadata::NAME),
             )
             .child(icon("\u{e76c}").text_size(px(10.)).text_color(rgb(MUTED)))
-            .child(muted("Home"))
+            .children(
+                [(false, "Home"), (true, "Discover")]
+                    .into_iter()
+                    .map(|(open, label)| {
+                        Button::new(label)
+                            .ghost()
+                            .child(
+                                div()
+                                    .text_color(rgb(if self.discover.open == open {
+                                        MINT
+                                    } else {
+                                        MUTED
+                                    }))
+                                    .child(label),
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| app.show_catalog(open, cx)))
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 h_flex()

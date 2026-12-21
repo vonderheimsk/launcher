@@ -108,6 +108,7 @@ fn install_loader(root: &Path, base: &Path, java: &Path, install: &Installer) ->
     fs::write(base.join("launcher_profiles.json"), br#"{"profiles":{}}"#)?;
     let log = fs::File::create(base.join("installer.log"))?;
     let mut cmd = Command::new(java);
+    cmd.env_remove(crate::catalog::KEY);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -209,6 +210,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let java = root.join("java21/bin/java.exe");
         let mut cmd = Command::new(&java);
+        cmd.env_remove(crate::catalog::KEY);
         let mut jars = Vec::new();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let profile = prepare(

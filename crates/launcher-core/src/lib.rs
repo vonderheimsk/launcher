@@ -1,4 +1,5 @@
 //! Domain types shared by the library and the Vanilla launcher.
+pub mod catalog;
 pub mod metadata;
 
 pub use metadata::{GAME_VERSION as GAME, VERSION};

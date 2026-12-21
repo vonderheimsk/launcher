@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod cover;
+mod discover;
 mod home;
 
 use gpui::{
@@ -38,6 +39,7 @@ struct Form {
 }
 
 struct Launcher {
+    discover: discover::Discover,
     search: Entity<InputState>,
     list_view: bool,
     db: Option<Library>,
@@ -60,6 +62,7 @@ impl Launcher {
         })
         .detach();
         let mut app = Self {
+            discover: discover::Discover::new(window, cx),
             search,
             list_view: false,
             db: None,
@@ -375,20 +378,25 @@ impl Render for Launcher {
             .bg(rgb(BG))
             .text_color(rgb(0xf1f3f5))
             .text_size(px(14.))
-            .child(self.header())
-            .when_some(self.form.as_ref(), |el, form| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .px_6()
-                        .child(self.editor(form, cx)),
-                )
-            })
-            .when(self.form.is_none() && self.db.is_some(), |el| {
-                el.child(self.library(window, cx))
-            })
+            .child(self.header(cx))
+            .when(self.discover.open, |el| el.child(self.catalog(window, cx)))
+            .when_some(
+                self.form.as_ref().filter(|_| !self.discover.open),
+                |el, form| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .px_6()
+                            .child(self.editor(form, cx)),
+                    )
+                },
+            )
+            .when(
+                !self.discover.open && self.form.is_none() && self.db.is_some(),
+                |el| el.child(self.library(window, cx)),
+            )
             .when(!self.message.is_empty(), |el| {
                 el.child(
                     h_flex()

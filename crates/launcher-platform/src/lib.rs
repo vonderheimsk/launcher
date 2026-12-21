@@ -1,3 +1,4 @@
+pub mod catalog;
 mod download;
 mod endpoints;
 mod pack;

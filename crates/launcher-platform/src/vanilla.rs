@@ -181,6 +181,7 @@ pub fn play(
     let natives = dir.join("natives");
     fs::create_dir_all(&natives)?;
     let mut cmd = Command::new(java_executable(root));
+    cmd.env_remove(crate::catalog::KEY);
     let profile = if item.waystones {
         Some(crate::pack::prepare(
             root,
@@ -282,6 +283,7 @@ mod tests {
         assert!(jars.len() > 1);
         assert!(
             Command::new(java_executable(&root))
+                .env_remove(crate::catalog::KEY)
                 .arg("-version")
                 .status()?
                 .success()
