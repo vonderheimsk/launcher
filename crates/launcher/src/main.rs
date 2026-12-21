@@ -31,6 +31,7 @@ const MUTED: u32 = 0xa1a1aa;
 const MINT: u32 = 0x53e4a0;
 
 struct Form {
+    waystones: bool,
     id: Option<i64>,
     name: Entity<InputState>,
     player: Entity<InputState>,
@@ -107,6 +108,7 @@ impl Launcher {
             }
         });
         self.form = Some(Form {
+            waystones: item.is_some_and(|i| i.waystones),
             id: item.map(|i| i.id),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -128,7 +130,10 @@ impl Launcher {
         let db = self.db.as_mut().unwrap();
         let name = form.name.read(cx).value();
         let player = form.player.read(cx).value();
-        match db.save(form.id, &name, &player).and_then(|_| db.list()) {
+        match db
+            .save(form.id, &name, &player, form.waystones)
+            .and_then(|_| db.list())
+        {
             Ok(items) => {
                 self.items = items;
                 self.search
@@ -216,7 +221,7 @@ impl Launcher {
             h_flex()
                 .w_full()
                 .max_w(px(840.))
-                .h(px(388.))
+                .h(px(418.))
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(LINE))
@@ -227,7 +232,28 @@ impl Launcher {
                         .flex_1()
                         .h_full()
                         .overflow_hidden()
-                        .child(cover::landscape(form.id.unwrap_or(1) as usize - 1)),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(cover::landscape(form.id.unwrap_or(1) as usize - 1)),
+                        )
+                        .when(form.waystones, |el| {
+                            el.child(
+                                v_flex()
+                                    .p_4()
+                                    .gap_2()
+                                    .child("Installation plan")
+                                    .child(muted("NeoForge 21.1.172"))
+                                    .child("Waystones 21.1.15")
+                                    .child(muted("Requires Balm 21.0.44 (selected)"))
+                                    .child(muted(
+                                        "CurseForge via Curse Maven. Play installs this pack.",
+                                    )),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -247,9 +273,43 @@ impl Launcher {
                                 .child(muted(format!(
                                     "Minecraft Java  ·  {}  ·  {}",
                                     metadata::GAME_VERSION,
-                                    metadata::LOADER
+                                    if form.waystones {
+                                        "NeoForge"
+                                    } else {
+                                        metadata::LOADER
+                                    }
                                 ))),
                         )
+                        .when(!editing, |el| {
+                            el.child(
+                                Button::new("pack")
+                                    .label(if form.waystones {
+                                        "Switch to Vanilla"
+                                    } else {
+                                        "Use NeoForge + Waystones"
+                                    })
+                                    .on_click(cx.listener(|app, _, w, cx| {
+                                        if let Some(form) = app.form.as_mut() {
+                                            form.waystones = !form.waystones;
+                                            let name = form.name.read(cx).value();
+                                            if name.is_empty()
+                                                || name == metadata::instance_label()
+                                                || name == "Waystones 1.21.1"
+                                            {
+                                                let label = if form.waystones {
+                                                    "Waystones 1.21.1".to_string()
+                                                } else {
+                                                    metadata::instance_label()
+                                                };
+                                                form.name.update(cx, |input, cx| {
+                                                    input.set_value(label, w, cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             v_flex()
                                 .gap_1()
@@ -282,6 +342,8 @@ impl Launcher {
                                         .flex_1()
                                         .label(if editing {
                                             "Save changes"
+                                        } else if form.waystones {
+                                            "Confirm pack"
                                         } else {
                                             "Create instance"
                                         })

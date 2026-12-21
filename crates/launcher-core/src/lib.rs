@@ -8,6 +8,7 @@ pub struct Instance {
     pub id: i64,
     pub name: String,
     pub player: String,
+    pub waystones: bool,
 }
 
 impl Instance {
@@ -28,6 +29,7 @@ impl Instance {
             id,
             name: name.into(),
             player: player.into(),
+            waystones: false,
         })
     }
 }

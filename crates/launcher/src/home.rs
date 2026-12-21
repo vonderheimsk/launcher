@@ -188,7 +188,11 @@ impl Launcher {
                             .text_color(rgb(MUTED))
                             .child(format!(
                                 "{}  ·  {}",
-                                metadata::instance_label(),
+                                if item.waystones {
+                                    "NeoForge 1.21.1".into()
+                                } else {
+                                    metadata::instance_label()
+                                },
                                 item.player
                             )),
                     ),

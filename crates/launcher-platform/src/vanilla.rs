@@ -176,14 +176,26 @@ pub fn play(
     report: impl Fn(Progress) + Sync,
 ) -> Result<()> {
     let install = Installer::new(cancel, &report);
-    let jars = prepare(root, &install)?;
+    let mut jars = prepare(root, &install)?;
     let dir = root.join("instances").join(item.id.to_string());
     let natives = dir.join("natives");
     fs::create_dir_all(&natives)?;
+    let mut cmd = Command::new(java_executable(root));
+    let profile = if item.waystones {
+        Some(crate::pack::prepare(
+            root,
+            &dir,
+            &install,
+            &java_executable(root),
+            &mut jars,
+            &mut cmd,
+        )?)
+    } else {
+        None
+    };
     let log = fs::File::create(dir.join("launcher.log"))?;
     let hash = Md5::digest(format!("OfflinePlayer:{}", item.player));
     let uuid = uuid::Builder::from_md5_bytes(hash.into()).into_uuid();
-    let mut cmd = Command::new(java_executable(root));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -210,7 +222,9 @@ pub fn play(
     cmd.arg("-cp")
         .arg(std::env::join_paths(jars)?)
         .args([
-            "net.minecraft.client.main.Main",
+            profile
+                .as_ref()
+                .map_or("net.minecraft.client.main.Main", |p| p.main_class.as_str()),
             "--username",
             &item.player,
             "--version",
@@ -232,6 +246,9 @@ pub fn play(
             "--versionType",
             "release",
         ]);
+    if let Some(profile) = profile {
+        cmd.args(profile.arguments.game);
+    }
     install.check()?;
     let mut child = cmd
         .spawn()
