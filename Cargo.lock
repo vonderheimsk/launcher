@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.9"
 dependencies = [
  "gpui",
  "gpui-component",
@@ -2982,11 +2982,14 @@ dependencies = [
 
 [[package]]
 name = "launcher-core"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.9"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "launcher-platform"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
  "launcher-core",

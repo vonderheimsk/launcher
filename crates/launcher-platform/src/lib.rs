@@ -2,11 +2,13 @@ pub mod catalog;
 mod download;
 mod endpoints;
 mod pack;
+mod schema;
 mod vanilla;
-pub use vanilla::play;
+pub mod versions;
+pub use vanilla::{check_version, play};
 
 use anyhow::{Context, Result, ensure};
-use launcher_core::Instance;
+use launcher_core::{Instance, config::Configuration};
 use rusqlite::{Connection, params};
 use std::{
     fs::{self, File},
@@ -29,25 +31,8 @@ impl Library {
             .open(root.join("launcher.lock"))?;
         lock.try_lock()
             .context("The library is in use. Close the other launcher window.")?;
-        let db = Connection::open(root.join("library.sqlite3"))?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            version <= 2,
-            "A newer version of the launcher created this library."
-        );
-        if version == 0 {
-            db.execute_batch("BEGIN;
-                CREATE TABLE instances(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, player TEXT NOT NULL);
-                CREATE TABLE selection(slot INTEGER PRIMARY KEY CHECK(slot=1), instance INTEGER NOT NULL REFERENCES instances(id));
-                PRAGMA user_version=1;
-                COMMIT;")?;
-        }
-        if version < 2 {
-            db.execute_batch("BEGIN;
-                ALTER TABLE instances ADD COLUMN waystones INTEGER NOT NULL DEFAULT 0 CHECK(waystones IN (0,1));
-                PRAGMA user_version=2;
-                COMMIT;")?;
-        }
+        let mut db = Connection::open(root.join("library.sqlite3"))?;
+        schema::initialize(&mut db, root)?;
         Ok(Self {
             root: root.into(),
             db,
@@ -56,22 +41,7 @@ impl Library {
     }
 
     pub fn list(&self) -> Result<Vec<Instance>> {
-        let mut query=self.db.prepare("SELECT id,name,player,waystones FROM instances ORDER BY id=(SELECT instance FROM selection) DESC,id DESC")?;
-        let rows = query.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, bool>(3)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (id, name, player, waystones) = row?;
-            let mut item = Instance::validated(id, &name, &player).map_err(anyhow::Error::msg)?;
-            item.waystones = waystones;
-            Ok(item)
-        })
-        .collect()
+        schema::list(&self.db)
     }
 
     pub fn save(
@@ -79,10 +49,12 @@ impl Library {
         id: Option<i64>,
         name: &str,
         player: &str,
-        waystones: bool,
+        config: &Configuration,
     ) -> Result<()> {
         let item = Instance::validated(id.unwrap_or_default(), name, player)
             .map_err(anyhow::Error::msg)?;
+        config.validate().map_err(anyhow::Error::msg)?;
+        let encoded = serde_json::to_string(config)?;
         let tx = self.db.transaction()?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM instances WHERE name=? AND id<>?)",
@@ -93,16 +65,16 @@ impl Library {
         let key = if let Some(key) = id {
             ensure!(
                 tx.execute(
-                    "UPDATE instances SET name=?,player=? WHERE id=?",
-                    params![item.name, item.player, key]
+                    "UPDATE instances SET name=?,player=?,config=? WHERE id=?",
+                    params![item.name, item.player, encoded, key]
                 )? == 1,
                 "Instance not found."
             );
             key
         } else {
             tx.execute(
-                "INSERT INTO instances(name,player,waystones) VALUES (?,?,?)",
-                params![item.name, item.player, waystones],
+                "INSERT INTO instances(name,player,config) VALUES (?,?,?)",
+                params![item.name, item.player, encoded],
             )?;
             tx.last_insert_rowid()
         };
@@ -138,14 +110,17 @@ mod tests {
         ));
         let mut db = Library::open(&dir)?;
         assert!(Library::open(&dir).is_err());
-        db.save(None, "World", "Player", false)?;
-        db.save(None, "Sky", "Player", true)?;
-        db.save(Some(1), "Forest", "Alex", false)?;
-        assert!(db.save(Some(1), "sky", "Steve", false).is_err());
+        db.save(None, "World", "Player", &Configuration::reference(false))?;
+        db.save(None, "Sky", "Player", &Configuration::reference(true))?;
+        db.save(Some(1), "Forest", "Alex", &Configuration::reference(false))?;
+        assert!(
+            db.save(Some(1), "sky", "Steve", &Configuration::reference(false))
+                .is_err()
+        );
         drop(db);
         let items = Library::open(&dir)?.list()?;
         assert_eq!(items.len(), 2);
-        assert!(items[1].waystones);
+        assert!(items[1].config.preset.is_some());
         assert_eq!(items[0], Instance::validated(1, "Forest", "Alex").unwrap());
         fs::remove_dir_all(dir)?;
         Ok(())

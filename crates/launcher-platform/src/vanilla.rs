@@ -1,7 +1,10 @@
-//! Pinned Vanilla metadata for Windows x64. No arbitrary launch arguments.
+//! Windows x64 launch preparation for reviewed modern Vanilla templates.
+mod arguments;
 use crate::download::{FileSpec, Installer};
 use crate::endpoints;
+use crate::versions::{self, digest};
 use anyhow::{Context, Result, ensure};
+use arguments::{Arguments, Layout, Rule, allowed};
 use launcher_core::{
     Instance, Progress,
     metadata::{ASSET_INDEX, GAME_VERSION, JAVA_MAJOR, MAX_HEAP_GIB, NAME, VERSION},
@@ -42,6 +45,10 @@ struct RuntimeDownload {
 #[serde(rename_all = "camelCase")]
 struct Game {
     id: String,
+    main_class: String,
+    #[serde(rename = "type")]
+    channel: String,
+    arguments: Option<Arguments>,
     java_version: JavaVersion,
     downloads: Client,
     asset_index: AssetIndex,
@@ -71,16 +78,9 @@ struct Library {
 }
 #[derive(Deserialize)]
 struct LibraryDownload {
-    artifact: FileSpec,
-}
-#[derive(Deserialize)]
-struct Rule {
-    action: String,
-    os: Os,
-}
-#[derive(Deserialize)]
-struct Os {
-    name: String,
+    artifact: Option<FileSpec>,
+    #[serde(default)]
+    classifiers: BTreeMap<String, FileSpec>,
 }
 #[derive(Deserialize)]
 struct Assets {
@@ -92,27 +92,114 @@ struct Asset {
     size: u64,
 }
 
-fn prepare(root: &Path, install: &Installer) -> Result<Vec<PathBuf>> {
+struct Prepared {
+    jars: Vec<PathBuf>,
+    index: String,
+    channel: String,
+    layout: Layout,
+}
+
+fn checked_spec(file: &FileSpec, origin: &str) -> Result<()> {
+    ensure!(
+        digest(&file.sha1)
+            && file.size > 0
+            && file.size < 2_147_483_648
+            && file.url.starts_with(origin),
+        "Invalid Minecraft download."
+    );
+    Ok(())
+}
+
+pub fn check_version(root: &Path, id: &str) -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    metadata(root, id, &Installer::new(&cancel, &|_| {})).map(|_| ())
+}
+
+fn metadata(root: &Path, id: &str, install: &Installer) -> Result<(Game, Layout)> {
     ensure!(
         cfg!(all(windows, target_arch = "x86_64")),
         "This version requires 64-bit Windows on x86-64."
     );
-    let game = root.join(format!("metadata/{GAME_VERSION}.json"));
+    install.check()?;
+    let pinned = id == GAME_VERSION;
+    let bytes = if pinned {
+        let path = root.join(format!("metadata/{GAME_VERSION}.json"));
+        install.batch(
+            "Minecraft metadata",
+            &[(path.clone(), endpoints::vanilla_manifest())],
+        )?;
+        fs::read(path)?
+    } else {
+        versions::game(root, id, install)?
+    };
+    parse_game(id, &bytes)
+}
+
+fn parse_game(id: &str, bytes: &[u8]) -> Result<(Game, Layout)> {
+    let mut game: Game = serde_json::from_slice(bytes)
+        .with_context(|| format!("Unsupported or invalid metadata for Minecraft {id}."))?;
+    ensure!(game.id == id, "Minecraft metadata does not match {id}.");
+    ensure!(
+        game.arguments.is_some(),
+        "Minecraft {id} needs Java {} and legacy launch support. Choose a modern Java {JAVA_MAJOR} version such as 1.21.1.",
+        game.java_version.major
+    );
+    ensure!(
+        game.java_version.major == JAVA_MAJOR,
+        "Minecraft {id} requires Java {}. This build manages Java {JAVA_MAJOR} only.",
+        game.java_version.major
+    );
+    ensure!(
+        game.main_class == "net.minecraft.client.main.Main"
+            && matches!(game.channel.as_str(), "release" | "snapshot"),
+        "Unsupported Minecraft entry point."
+    );
+    let layout = game
+        .arguments
+        .take()
+        .context("Legacy arguments are not supported yet.")?
+        .resolve()?;
+    let index_id = &game.asset_index.id;
+    ensure!(
+        !index_id.is_empty()
+            && index_id.bytes().all(|b| b.is_ascii_digit())
+            && (id != GAME_VERSION || index_id == ASSET_INDEX),
+        "Unsupported asset index."
+    );
+    checked_spec(
+        &game.asset_index.file,
+        "https://piston-meta.mojang.com/v1/packages/",
+    )?;
+    checked_spec(
+        &game.downloads.client,
+        "https://piston-data.mojang.com/v1/objects/",
+    )?;
+    for lib in &game.libraries {
+        if allowed(&lib.rules)? {
+            ensure!(
+                lib.downloads.classifiers.is_empty(),
+                "Minecraft {id} requires legacy native extraction for {}.",
+                lib.name
+            );
+            ensure!(
+                lib.downloads.artifact.is_some(),
+                "Missing library download for {}.",
+                lib.name
+            );
+        }
+    }
+    Ok((game, layout))
+}
+
+fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
+    let (game, layout) = metadata(root, id, install)?;
+    let pinned = id == GAME_VERSION;
+    let index_id = game.asset_index.id;
     let runtime = root.join(format!("metadata/java{JAVA_MAJOR}.json"));
     install.batch(
-        "Manifests",
-        &[
-            (game.clone(), endpoints::vanilla_manifest()),
-            (runtime.clone(), endpoints::java_manifest()),
-        ],
+        "Java metadata",
+        &[(runtime.clone(), endpoints::java_manifest())],
     )?;
-    let game: Game = serde_json::from_slice(&fs::read(game)?)?;
-    ensure!(
-        game.id == GAME_VERSION
-            && game.java_version.major == JAVA_MAJOR
-            && game.asset_index.id == ASSET_INDEX,
-        "The pinned manifest does not match Minecraft {GAME_VERSION}, Java {JAVA_MAJOR} and asset index {ASSET_INDEX}."
-    );
     let runtime: Runtime = serde_json::from_slice(&fs::read(runtime)?)?;
     let mut java = Vec::new();
     let java_root = java_dir(root);
@@ -127,32 +214,56 @@ fn prepare(root: &Path, install: &Installer) -> Result<Vec<PathBuf>> {
     install.batch(&JAVA_LABEL, &java)?;
     let mut jars = Vec::new();
     for lib in game.libraries {
-        if !lib.rules.is_empty()
-            && !lib
-                .rules
-                .iter()
-                .any(|r| r.action == "allow" && r.os.name == "windows")
+        if !allowed(&lib.rules)?
+            || (lib.name.contains(":natives-") && !lib.name.ends_with(":natives-windows"))
         {
             continue;
         }
-        if lib.name.contains(":natives-") && !lib.name.ends_with(":natives-windows") {
-            continue;
-        }
-        let artifact = lib.downloads.artifact;
+        let artifact = lib
+            .downloads
+            .artifact
+            .context("Missing library download.")?;
+        checked_spec(&artifact, "https://libraries.minecraft.net/")?;
         let name = artifact.url.rsplit('/').next().unwrap();
-        jars.push((root.join("libraries").join(name), artifact));
+        ensure!(
+            name.ends_with(".jar")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-+".contains(&b)),
+            "Invalid library filename."
+        );
+        let existing = root.join("libraries").join(name);
+        let path = if pinned || install.verified(&existing, &artifact)? {
+            existing
+        } else {
+            root.join("libraries/by-hash")
+                .join(&artifact.sha1)
+                .join(name)
+        };
+        jars.push((path, artifact));
     }
-    jars.push((
-        root.join(format!("client/{GAME_VERSION}.jar")),
-        game.downloads.client,
-    ));
+    let client = if pinned {
+        root.join(format!("client/{GAME_VERSION}.jar"))
+    } else {
+        root.join(format!("client/{}.jar", game.downloads.client.sha1))
+    };
+    jars.push((client, game.downloads.client));
     install.batch("Minecraft and libraries", &jars)?;
-    let index = root.join(format!("assets/indexes/{ASSET_INDEX}.json"));
-    install.batch("Asset index", &[(index.clone(), game.asset_index.file)])?;
-    let assets: Assets = serde_json::from_slice(&fs::read(index)?)?;
+    let index = if pinned {
+        index_id
+    } else {
+        format!("{index_id}-{}", game.asset_index.file.sha1)
+    };
+    let path = root.join(format!("assets/indexes/{index}.json"));
+    install.batch("Asset index", &[(path.clone(), game.asset_index.file)])?;
+    let assets: Assets = serde_json::from_slice(&fs::read(path)?)?;
     let mut seen = BTreeSet::new();
     let mut files = Vec::new();
     for asset in assets.objects.into_values() {
+        ensure!(
+            digest(&asset.hash) && asset.size < 2_147_483_648,
+            "Invalid Minecraft asset."
+        );
         if seen.insert(asset.hash.clone()) {
             let key = format!("{}/{}", &asset.hash[..2], asset.hash);
             files.push((
@@ -166,7 +277,12 @@ fn prepare(root: &Path, install: &Installer) -> Result<Vec<PathBuf>> {
         }
     }
     install.batch("Assets", &files)?;
-    Ok(jars.into_iter().map(|(path, _)| path).collect())
+    Ok(Prepared {
+        jars: jars.into_iter().map(|(path, _)| path).collect(),
+        index,
+        channel: game.channel,
+        layout,
+    })
 }
 
 pub fn play(
@@ -176,17 +292,33 @@ pub fn play(
     report: impl Fn(Progress) + Sync,
 ) -> Result<()> {
     let install = Installer::new(cancel, &report);
-    let mut jars = prepare(root, &install)?;
+    launch(root, item, &install)
+}
+
+fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
+    ensure!(
+        item.config.playable(),
+        "This instance configuration is not supported in this build."
+    );
+    let id = &item.config.minecraft;
+    let Prepared {
+        mut jars,
+        index,
+        channel,
+        layout,
+    } = prepare(root, id, install).with_context(|| format!("Could not prepare Minecraft {id}"))?;
     let dir = root.join("instances").join(item.id.to_string());
     let natives = dir.join("natives");
     fs::create_dir_all(&natives)?;
     let mut cmd = Command::new(java_executable(root));
     cmd.env_remove(crate::catalog::KEY);
-    let profile = if item.waystones {
+    #[cfg(test)]
+    cmd.arg("--dry-run");
+    let profile = if item.config.preset.is_some() {
         Some(crate::pack::prepare(
             root,
             &dir,
-            &install,
+            install,
             &java_executable(root),
             &mut jars,
             &mut cmd,
@@ -207,6 +339,7 @@ pub fn play(
         .stderr(log)
         .stdin(Stdio::null())
         .arg(format!("-Xmx{MAX_HEAP_GIB}G"))
+        .args(layout.heap_option())
         .arg(format!(
             "-Dminecraft.launcher.brand={}",
             NAME.to_ascii_lowercase()
@@ -229,7 +362,7 @@ pub fn play(
             "--username",
             &item.player,
             "--version",
-            GAME_VERSION,
+            id,
             "--gameDir",
         ])
         .arg(&dir)
@@ -237,16 +370,19 @@ pub fn play(
         .arg(root.join("assets"))
         .args([
             "--assetIndex",
-            ASSET_INDEX,
+            &index,
             "--uuid",
             &uuid.simple().to_string(),
             "--accessToken",
             "0",
-            "--userType",
-            "legacy",
-            "--versionType",
-            "release",
         ]);
+    if layout.client_ids {
+        cmd.args(["--clientId", "", "--xuid", ""]);
+    }
+    if layout.user_type {
+        cmd.args(["--userType", "legacy"]);
+    }
+    cmd.args(["--versionType", &channel]);
     if let Some(profile) = profile {
         cmd.args(profile.arguments.game);
     }
@@ -254,7 +390,7 @@ pub fn play(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Could not start Java {JAVA_MAJOR}."))?;
-    report(Progress::Running);
+    install.running();
     let status = child.wait()?;
     ensure!(
         status.success(),
@@ -267,6 +403,85 @@ pub fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires the official 1.0 manifest in M322_LEGACY"]
+    fn legacy_manifest() -> Result<()> {
+        let bytes = fs::read(std::env::var("M322_LEGACY")?)?;
+        let game: Game = serde_json::from_slice(&bytes)?;
+        assert!(
+            game.libraries
+                .iter()
+                .any(|lib| lib.downloads.artifact.is_none()
+                    && lib.downloads.classifiers.contains_key("natives-windows"))
+        );
+        let err = parse_game("1.0", &bytes)
+            .err()
+            .context("Expected a legacy version")?;
+        assert!(err.to_string().contains("Java 8 and legacy launch support"));
+        println!("{err}");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "Requires a disposable reference cache and catalog in M322_TEST_ROOT"]
+    fn two_releases() -> Result<()> {
+        let root = PathBuf::from(std::env::var("M322_TEST_ROOT")?);
+        let cancel = AtomicBool::new(false);
+        let mut install = Installer::new(&cancel, &|_| {});
+        let mut db = crate::Library::open(&root)?;
+        for (id, version) in [(321, "1.20.6"), (322, "1.21.1")] {
+            let mut item = Instance::validated(id, version, "Player").unwrap();
+            item.config.minecraft = version.into();
+            if !db.list()?.iter().any(|saved| saved.name == version) {
+                db.save(None, version, "Player", &item.config)?;
+            }
+            let saved = db.list()?.into_iter().find(|i| i.name == version).unwrap();
+            assert_eq!(saved.config, item.config);
+            launch(&root, &saved, &install)?;
+            println!("{version} prepared and Java dry run passed");
+        }
+        drop(db);
+        install.offline = true;
+        let reopened = crate::Library::open(&root)?;
+        let items = reopened.list()?;
+        for version in ["1.21.1", "1.20.6"] {
+            let item = items.iter().find(|i| i.name == version).unwrap();
+            launch(&root, item, &install)?;
+            println!("{version} verified offline");
+        }
+        let client = root.join("client/05b6f1c6b46a29d6ea82b4e0d42190e42402030f.jar");
+        let hold = client.with_extension("hold");
+        ensure!(!hold.exists(), "Prior test file still present.");
+        fs::rename(&client, &hold)?;
+        let result = prepare(&root, "1.20.6", &install);
+        fs::rename(&hold, &client)?;
+        let error = result.err().context("Unexpected version substitution")?;
+        println!("{error:#}");
+        assert!(format!("{error:#}").contains("05b6f1c6b46a29d6ea82b4e0d42190e42402030f.jar"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires an isolated populated cache in M321_TEST_ROOT"]
+    fn migrated_profiles() -> Result<()> {
+        let root = PathBuf::from(std::env::var("M321_TEST_ROOT")?);
+        let path = root.join("library.sqlite3");
+        fs::File::create_new(&path)?;
+        rusqlite::Connection::open(path)?.execute_batch("
+            CREATE TABLE instances(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, player TEXT NOT NULL, waystones INTEGER NOT NULL DEFAULT 0 CHECK(waystones IN (0,1)));
+            CREATE TABLE selection(slot INTEGER PRIMARY KEY CHECK(slot=1), instance INTEGER NOT NULL REFERENCES instances(id));
+            INSERT INTO instances VALUES(1,'Forest','Alex',0),(2,'Sky','Steve',1);
+            INSERT INTO selection VALUES(1,1);
+            PRAGMA user_version=2;")?;
+        let library = crate::Library::open(&root)?;
+        let items = library.list()?;
+        assert_eq!(items.len(), 2);
+        for item in items {
+            play(&root, &item, &AtomicBool::new(false), |_| {})?;
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Downloads the reference installation to a disposable directory"]
     fn prepare_reference() -> Result<()> {
@@ -279,7 +494,7 @@ mod tests {
                 println!("{label} {n}/{total}")
             }
         };
-        let jars = prepare(&root, &Installer::new(&cancel, &progress))?;
+        let jars = prepare(&root, GAME_VERSION, &Installer::new(&cancel, &progress))?.jars;
         assert!(jars.len() > 1);
         assert!(
             Command::new(java_executable(&root))

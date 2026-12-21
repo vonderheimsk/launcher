@@ -19,6 +19,7 @@ pub struct FileSpec {
 
 pub struct Installer<'a> {
     client: ureq::Agent,
+    pub(crate) offline: bool,
     cancel: &'a AtomicBool,
     report: &'a (dyn Fn(Progress) + Sync),
 }
@@ -35,9 +36,14 @@ impl<'a> Installer<'a> {
             .into();
         Self {
             client,
+            offline: false,
             cancel,
             report,
         }
+    }
+
+    pub fn running(&self) {
+        (self.report)(Progress::Running);
     }
 
     pub fn check(&self) -> Result<()> {
@@ -45,7 +51,22 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    fn fetch(&self, path: &Path, spec: &FileSpec) -> Result<()> {
+    pub(crate) fn metadata(&self, url: &str) -> Result<Vec<u8>> {
+        self.check()?;
+        ensure!(!self.offline, "Metadata unavailable offline.");
+        let bytes = self
+            .client
+            .get(url)
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(8 * 1024 * 1024)
+            .read_to_vec()?;
+        self.check()?;
+        Ok(bytes)
+    }
+
+    pub fn verified(&self, path: &Path, spec: &FileSpec) -> Result<bool> {
         self.check()?;
         if let Ok(mut file) = File::open(path)
             && file.metadata()?.len() == spec.size
@@ -60,10 +81,16 @@ impl<'a> Installer<'a> {
                 }
                 hash.update(&buf[..n]);
             }
-            if hash.digest().to_string() == spec.sha1 {
-                return Ok(());
-            }
+            return Ok(hash.digest().to_string() == spec.sha1);
         }
+        Ok(false)
+    }
+
+    fn fetch(&self, path: &Path, spec: &FileSpec) -> Result<()> {
+        if self.verified(path, spec)? {
+            return Ok(());
+        }
+        ensure!(!self.offline, "Missing or invalid cached file.");
         fs::create_dir_all(path.parent().unwrap())?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".part");
@@ -110,7 +137,7 @@ impl<'a> Installer<'a> {
                         }
                         for attempt in 0..3 {
                             if let Err(err) = self.fetch(path, spec) {
-                                if attempt == 2 || self.cancel.load(Relaxed) {
+                                if self.offline || attempt == 2 || self.cancel.load(Relaxed) {
                                     stopped.store(true, Relaxed);
                                     return Err(err).with_context(|| {
                                         format!(

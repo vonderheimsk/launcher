@@ -137,7 +137,9 @@ impl Launcher {
         let launch = item.clone();
         let edit = item.clone();
         let id = item.id as usize;
-        let label = if active {
+        let label = if !item.config.playable() {
+            "Unsupported"
+        } else if active {
             if self.running {
                 "In game"
             } else {
@@ -151,7 +153,7 @@ impl Launcher {
             .child(
                 Button::new((if featured { "jump" } else { "play" }, id))
                     .primary()
-                    .disabled(busy)
+                    .disabled(busy || !item.config.playable())
                     .when(!featured && !self.list_view, |b| b.flex_1())
                     .when(featured, |b| b.min_w(px(100.)))
                     .child(icon("\u{e768}").text_size(px(13.)))
@@ -203,15 +205,7 @@ impl Launcher {
                             .truncate()
                             .text_size(px(13.))
                             .text_color(rgb(MUTED))
-                            .child(format!(
-                                "{}  ·  {}",
-                                if item.waystones {
-                                    "NeoForge 1.21.1".into()
-                                } else {
-                                    metadata::instance_label()
-                                },
-                                item.player
-                            )),
+                            .child(format!("{}  ·  {}", item.config.label(), item.player)),
                     ),
             )
             .child(self.actions(item, featured, cx))

@@ -1,6 +1,9 @@
 //! Domain types shared by the library and the Vanilla launcher.
+pub mod config;
+use config::Configuration;
 pub mod catalog;
 pub mod metadata;
+pub mod versions;
 
 pub use metadata::{GAME_VERSION as GAME, VERSION};
 
@@ -9,7 +12,7 @@ pub struct Instance {
     pub id: i64,
     pub name: String,
     pub player: String,
-    pub waystones: bool,
+    pub config: Configuration,
 }
 
 impl Instance {
@@ -30,7 +33,7 @@ impl Instance {
             id,
             name: name.into(),
             player: player.into(),
-            waystones: false,
+            config: Configuration::reference(false),
         })
     }
 }
