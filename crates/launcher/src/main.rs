@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod cover;
+mod home;
 
 use gpui::{
     Bounds, Context, Entity, FontWeight, Window, WindowBounds, WindowOptions, div, prelude::*, px,
@@ -9,7 +10,7 @@ use gpui_component::{
     Disableable, Root, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     v_flex,
 };
 use launcher_core::{Instance, Progress, metadata};
@@ -23,11 +24,11 @@ use std::{
     time::Duration,
 };
 
-const BG: u32 = 0x101317;
-const PANEL: u32 = 0x191d23;
-const LINE: u32 = 0x2b323a;
-const MUTED: u32 = 0xa4aeb9;
-const MINT: u32 = 0x78e5b4;
+const BG: u32 = 0x0c0c0f;
+const PANEL: u32 = 0x18181b;
+const LINE: u32 = 0x2c2c31;
+const MUTED: u32 = 0xa1a1aa;
+const MINT: u32 = 0x53e4a0;
 
 struct Form {
     id: Option<i64>,
@@ -36,6 +37,8 @@ struct Form {
 }
 
 struct Launcher {
+    search: Entity<InputState>,
+    list_view: bool,
     db: Option<Library>,
     items: Vec<Instance>,
     form: Option<Form>,
@@ -47,7 +50,17 @@ struct Launcher {
 
 impl Launcher {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search instances or profiles"));
+        cx.subscribe_in(&search, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut app = Self {
+            search,
+            list_view: false,
             db: None,
             items: vec![],
             form: None,
@@ -110,7 +123,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         let db = self.db.as_mut().unwrap();
         let name = form.name.read(cx).value();
@@ -118,6 +131,8 @@ impl Launcher {
         match db.save(form.id, &name, &player).and_then(|_| db.list()) {
             Ok(items) => {
                 self.items = items;
+                self.search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 self.form = None;
                 self.message.clear();
             }
@@ -212,7 +227,7 @@ impl Launcher {
                         .flex_1()
                         .h_full()
                         .overflow_hidden()
-                        .child(cover::landscape(0)),
+                        .child(cover::landscape(form.id.unwrap_or(1) as usize - 1)),
                 )
                 .child(
                     v_flex()
@@ -270,32 +285,11 @@ impl Launcher {
                                         } else {
                                             "Create instance"
                                         })
-                                        .on_click(cx.listener(|app, _, _, cx| app.save(cx))),
+                                        .on_click(cx.listener(|app, _, w, cx| app.save(w, cx))),
                                 ),
                         ),
                 ),
         )
-    }
-
-    fn library(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.job.is_some();
-        v_flex().gap_5().flex_1().min_h_0().pt_6()
-            .child(h_flex().justify_between().child(heading("My instances"))
-                .child(Button::new("add").primary().disabled(busy).label("+  New instance").on_click(cx.listener(|app,_,w,cx|app.edit(None,w,cx)))))
-            .child(div().id("cards").flex_1().overflow_y_scroll().child(
-                div().flex().flex_wrap().gap_4().children(self.items.iter().enumerate().map(|(index,item)|{
-                    let edit=item.clone();
-                    let launch=item.clone();
-                    v_flex().w(px(256.)).bg(rgb(PANEL)).rounded_xl().border_1().border_color(rgb(if index==0{0x386456}else{LINE})).overflow_hidden()
-                        .child(div().w_full().h(px(126.)).overflow_hidden().child(cover::landscape(item.id as usize-1)))
-                        .child(v_flex().p_4().gap_2()
-                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(17.)).child(item.name.clone()))
-                            .child(muted(format!("{}  ·  {}", metadata::instance_label(), item.player)))
-                            .child(h_flex().mt_2().gap_2()
-                                .child(Button::new(("play",index)).primary().flex_1().disabled(busy).label(if busy && index==0 {if self.running{"In game"}else{"Preparing…"}}else{"Play"}).on_click(cx.listener(move |app,_,_,cx|app.start(launch.clone(),cx))))
-                                .child(Button::new(("edit",index)).disabled(busy).label("Edit").on_click(cx.listener(move |app,_,w,cx|app.edit(Some(&edit),w,cx))))))
-                }))))
-            .child(muted("The first launch downloads about 1 GB. Use a licensed copy of Minecraft Java Edition."))
     }
 }
 
@@ -313,65 +307,53 @@ fn heading(text: &'static str) -> impl IntoElement {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(0xf1f3f5))
             .text_size(px(14.))
-            .px_8()
-            .pb_4()
-            .child(
-                h_flex()
-                    .h(px(64.))
-                    .flex_shrink_0()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .rounded_sm()
-                            .bg(rgb(MINT))
-                            .p_1()
-                            .child(div().size(px(9.)).bg(rgb(BG))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(metadata::NAME),
-                    )
-                    .child(div().flex_1())
-                    .child(muted(format!("v{}", metadata::VERSION))),
-            )
+            .child(self.header())
             .when_some(self.form.as_ref(), |el, form| {
-                el.child(self.editor(form, cx))
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .px_6()
+                        .child(self.editor(form, cx)),
+                )
             })
             .when(self.form.is_none() && self.db.is_some(), |el| {
-                el.child(self.library(cx))
+                el.child(self.library(window, cx))
             })
-            .child(
-                h_flex()
-                    .min_h(px(48.))
-                    .gap_3()
-                    .pt_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
-                            .child(self.message.clone()),
-                    )
-                    .when(self.job.is_some() && !self.running, |el| {
-                        el.child(Button::new("stop").label("Cancel").on_click(cx.listener(
-                            |app, _, _, _| {
-                                if let Some(cancel) = &app.job {
-                                    cancel.store(true, Ordering::Relaxed);
-                                }
-                            },
-                        )))
-                    }),
-            )
+            .when(!self.message.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .px_6()
+                        .pb_2()
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .min_h(px(48.))
+                        .gap_3()
+                        .pt_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
+                                .child(self.message.clone()),
+                        )
+                        .when(self.job.is_some() && !self.running, |el| {
+                            el.child(Button::new("stop").label("Cancel").on_click(cx.listener(
+                                |app, _, _, _| {
+                                    if let Some(cancel) = &app.job {
+                                        cancel.store(true, Ordering::Relaxed);
+                                    }
+                                },
+                            )))
+                        }),
+                )
+            })
     }
 }
 
@@ -391,7 +373,7 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(952.), px(610.)), cx);
+        let bounds = Bounds::centered(None, size(px(1060.), px(700.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
