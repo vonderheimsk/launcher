@@ -1,5 +1,6 @@
 pub mod config;
 pub mod i18n;
+pub mod library;
 use config::Configuration;
 pub mod catalog;
 pub mod coordinator;

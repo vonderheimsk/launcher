@@ -416,7 +416,12 @@ mod tests {
             let mut item = Instance::validated(id, version, "Player").unwrap();
             item.config.minecraft = version.into();
             if !db.list()?.iter().any(|saved| saved.name == version) {
-                db.save(None, version, "Player", &item.config)?;
+                let draft = launcher_core::library::Draft {
+                    name: version.into(),
+                    player: "Player".into(),
+                    config: item.config.clone(),
+                };
+                db.create(&draft, true)?;
             }
             let saved = db.list()?.into_iter().find(|i| i.name == version).unwrap();
             assert_eq!(saved.config, item.config);

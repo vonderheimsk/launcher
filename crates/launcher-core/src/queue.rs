@@ -25,10 +25,28 @@ pub enum Priority {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
     Failed(String),
+    /// The target changed after the caller read it.
+    Stale,
     Canceled,
 }
 
-pub(crate) type Run<T> = Box<dyn FnOnce(&AtomicBool) -> Result<T, String> + Send>;
+impl Stop {
+    pub fn message(self) -> String {
+        match self {
+            Self::Failed(reason) => reason,
+            Self::Stale => i18n::STALE_INSTANCE.into(),
+            Self::Canceled => i18n::TASK_CANCELED.into(),
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+pub(crate) type Run<T> = Box<dyn FnOnce(&AtomicBool) -> Result<T, Stop> + Send>;
 type Notify<T> = Box<dyn FnOnce(Tracked, Result<T, Stop>) + Send>;
 
 pub(crate) struct Subscriber<T> {
@@ -215,7 +233,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
         true
     }
 
-    fn finish(&self, id: u64, result: Result<T, String>) {
+    fn finish(&self, id: u64, result: Result<T, Stop>) {
         let mut jobs = self.0.jobs.lock().unwrap();
         let mut ended = vec![];
         if let Some(job) = jobs.take(id) {
@@ -231,8 +249,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
         drop(jobs);
         // Notify first, so the list never exceeds the slot limit.
         for subscriber in ended {
-            let result = result.clone().map_err(Stop::Failed);
-            (subscriber.notify)(subscriber.task, result);
+            (subscriber.notify)(subscriber.task, result.clone());
         }
         let mut jobs = self.0.jobs.lock().unwrap();
         jobs.running -= 1;
@@ -361,7 +378,7 @@ struct Slot<T: Clone + Send + 'static> {
 }
 
 impl<T: Clone + Send + 'static> Slot<T> {
-    fn finish(mut self, result: Result<T, String>) {
+    fn finish(mut self, result: Result<T, Stop>) {
         if let Some(queue) = self.queue.take() {
             queue.finish(self.id, result);
         }
@@ -371,7 +388,7 @@ impl<T: Clone + Send + 'static> Slot<T> {
 impl<T: Clone + Send + 'static> Drop for Slot<T> {
     fn drop(&mut self) {
         if let Some(queue) = self.queue.take() {
-            queue.finish(self.id, Err(i18n::TASK_INTERRUPTED.into()));
+            queue.finish(self.id, Err(Stop::Failed(i18n::TASK_INTERRUPTED.into())));
         }
     }
 }

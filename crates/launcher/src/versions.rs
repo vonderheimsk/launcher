@@ -73,7 +73,7 @@ impl Launcher {
     }
 
     pub(super) fn load_versions(&mut self, priority: Priority, cx: &mut Context<Self>) {
-        if self.db.is_none() || !self.versions.can_load() {
+        if !self.ready() || !self.versions.can_load() {
             return;
         }
         cx.notify();
@@ -97,9 +97,9 @@ impl Launcher {
                         picker.catalog = Some(catalog);
                         picker.page = 0;
                     }
-                    Err(Stop::Failed(message)) => picker.error = Some(message),
                     Err(Stop::Canceled) if picker.catalog.is_some() => {}
                     Err(Stop::Canceled) => picker.error = Some(i18n::LOAD_CANCELED.into()),
+                    Err(stop) => picker.error = Some(stop.message()),
                 }
                 cx.notify();
             });
@@ -109,7 +109,7 @@ impl Launcher {
 
     pub(super) fn check_selection(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         let current = self.versions.checking.as_ref();
-        if self.db.is_none() || current.is_some_and(|check| check.id == id) {
+        if !self.ready() || current.is_some_and(|check| check.id == id) {
             return;
         }
         self.cancel_check();
@@ -138,8 +138,8 @@ impl Launcher {
                 picker.checking = None;
                 match result {
                     Ok(()) => app.choose(&id, w, cx),
-                    Err(Stop::Failed(error)) => picker.error = Some(error),
                     Err(Stop::Canceled) => {}
+                    Err(stop) => picker.error = Some(stop.message()),
                 }
                 cx.notify();
             });
@@ -151,7 +151,7 @@ impl Launcher {
         let Some(form) = self.form.as_mut() else {
             return;
         };
-        if form.id.is_some() || form.config.loader.is_some() {
+        if form.target.is_some() || form.config.loader.is_some() {
             return;
         }
         let name = form.name.read(cx).value();

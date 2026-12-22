@@ -46,10 +46,14 @@ impl Versions for Gate {
     }
 }
 
-fn client(versions: Gate) -> Client {
+fn coordinator(versions: Gate, root: Result<PathBuf, String>) -> Coordinator {
     let spawn = Box::new(|job| drop(std::thread::spawn(job)));
-    Coordinator::new(NoProviders, versions, NoProjectReader, LIMITS, spawn)
-        .client("window", Grants::owner())
+    let store = LibraryStore::new(root);
+    Coordinator::new(NoProviders, versions, NoProjectReader, store, LIMITS, spawn)
+}
+
+fn client(versions: Gate) -> Client {
+    coordinator(versions, Err("no library".into())).client("window", Grants::owner())
 }
 
 fn play(started: bool, cancel: bool, result: Result<(), String>) -> (Vec<(Work, State)>, Progress) {
@@ -125,6 +129,108 @@ fn focus_in(window: AnyWindowHandle, context: &str, cx: &mut AsyncApp) -> bool {
             window.context_stack().iter().any(|c| c.contains(context))
         })
         .unwrap()
+}
+
+async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mut AsyncApp) {
+    fn act(
+        window: AnyWindowHandle,
+        view: &Entity<Launcher>,
+        cx: &mut AsyncApp,
+        run: impl FnOnce(&mut Launcher, &mut Window, &mut Context<Launcher>),
+    ) {
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| run(app, window, cx))
+            })
+            .unwrap()
+    }
+    let ids = |app: &Launcher| app.items.iter().map(|i| i.id).collect::<Vec<_>>();
+    let draft = |name: &str| Draft {
+        name: name.into(),
+        player: "Player".into(),
+        config: Configuration::reference(false),
+    };
+
+    act(window, view, cx, |app, window, cx| {
+        app.client = client(Gate::default());
+        app.items.clear();
+        app.form = None;
+        app.load_library(window, cx);
+        assert!(matches!(app.library, LibraryState::Loading));
+    });
+    settle(window, cx).await;
+    view.read_with(cx, |app, _| {
+        assert!(matches!(&app.library, LibraryState::Failed(e) if e == "no library"));
+        assert!(app.form.is_none());
+        assert!(app.can_retry(&app.client.tasks()[0].work));
+    });
+
+    let root = std::env::temp_dir().join(format!("launcher-window-{}", std::process::id()));
+    let shared = coordinator(Gate::default(), Ok(root.clone()));
+    let other = shared.client("other", Grants::owner());
+    act(window, view, cx, |app, window, cx| {
+        app.client = shared.client("window", Grants::owner());
+        app.load_library(window, cx);
+    });
+    settle(window, cx).await;
+    view.read_with(cx, |app, _| assert!(app.ready() && app.form.is_some()));
+    for name in ["A", "B"] {
+        act(window, view, cx, |app, window, cx| {
+            app.edit(None, window, cx);
+            let form = app.form.as_ref().unwrap();
+            for (input, value) in [(&form.name, name), (&form.player, "Player")] {
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            app.save(window, cx);
+            assert!(app.form.as_ref().unwrap().saving);
+            app.save(window, cx);
+        });
+        settle(window, cx).await;
+    }
+    view.read_with(cx, |app, _| {
+        assert_eq!(ids(app), [2, 1]);
+        assert!(app.form.is_none());
+    });
+
+    // Another client saves A while its form is open here.
+    let seen = other.library().unwrap()[1].clone();
+    act(window, view, cx, |app, window, cx| {
+        app.edit(Some(&seen), window, cx);
+        let name = app.form.as_ref().unwrap().name.clone();
+        name.update(cx, |input, cx| input.set_value("Mine", window, cx));
+    });
+    let theirs = other.edit_instance(seen.target(), draft("Theirs")).unwrap();
+    theirs.reply.wait().unwrap();
+    act(window, view, cx, |app, window, cx| app.save(window, cx));
+    settle(window, cx).await;
+    view.read_with(cx, |app, cx| {
+        let form = app.form.as_ref().unwrap();
+        assert!(form.stale && !form.saving);
+        assert_eq!(form.name.read(cx).value(), "Mine");
+        assert_eq!(app.items[1].name, "Theirs");
+    });
+    act(window, view, cx, |app, window, cx| {
+        app.reload_form(window, cx);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.name.read(cx).value(), "Theirs");
+        let name = form.name.clone();
+        name.update(cx, |input, cx| input.set_value("Mine", window, cx));
+        app.save(window, cx);
+    });
+    settle(window, cx).await;
+    view.read_with(cx, |app, _| {
+        assert_eq!((ids(app), app.items[1].name.as_str()), (vec![2, 1], "Mine"));
+        assert!(app.form.is_none());
+    });
+    act(window, view, cx, |app, _, cx| app.select(1, cx));
+    settle(window, cx).await;
+    view.read_with(cx, |app, _| assert_eq!(ids(app), [1, 2]));
+
+    act(window, view, cx, |app, _, _| {
+        app.client = client(Gate::default())
+    });
+    drop((other, shared));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mut AsyncApp) {
@@ -206,6 +312,7 @@ fn keyboard_and_retry_guards() {
         };
         let window = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| Launcher::new(window, cx));
+            assert!(matches!(view.read(cx).library, LibraryState::Loading));
             *created.borrow_mut() = Some(view.clone());
             cx.new(|cx| Root::new(view, window, cx))
         });
@@ -218,9 +325,17 @@ fn keyboard_and_retry_guards() {
             };
 
             window
+                .update(cx, |_, window, _| {
+                    // A hidden window has no area until it is resized.
+                    window.resize(size(px(1060.), px(700.)))
+                })
+                .unwrap();
+            settle(window, cx).await;
+            check_library(window, &view, cx).await;
+            window
                 .update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
-                        assert!(app.db.is_some(), "{}", app.message);
+                        assert!(app.ready());
                         app.items = vec![Instance::validated(1, "A", "Player").unwrap()];
                         app.edit(None, window, cx);
                         assert!(!app.can_retry(&retry));

@@ -284,7 +284,9 @@ mod tests {
         let versions = crate::versions::MojangVersions {
             root: "unused".into(),
         };
-        Coordinator::new(providers, versions, NoRead, limits, Box::new(|job| job()))
+        let store = crate::LibraryStore::new(Err("unused".into()));
+        let spawn = Box::new(|job: Box<dyn FnOnce() + Send>| job());
+        Coordinator::new(providers, versions, NoRead, store, limits, spawn)
     }
 
     #[test]

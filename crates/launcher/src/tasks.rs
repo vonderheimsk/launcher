@@ -67,13 +67,22 @@ pub(super) fn track_play(
     });
 }
 
-fn title(work: &Work) -> String {
+fn title(work: &Work, items: &[Instance]) -> String {
+    let name = |id: &i64| match items.iter().find(|i| i.id == *id) {
+        Some(item) => item.name.clone(),
+        None => i18n::unnamed_instance(id),
+    };
     match work {
         Work::Search { source, query, .. } => {
             i18n::task_search(source.name(), &query.text, query.page + 1)
         }
         Work::LoadVersions => i18n::TASK_LOAD_VERSIONS.into(),
         Work::CheckVersion(id) => i18n::task_check(id),
+        Work::LoadLibrary(_) => i18n::TASK_LOAD_LIBRARY.into(),
+        Work::CreateInstance => i18n::TASK_CREATE.into(),
+        Work::EditInstance(id) => i18n::task_edit(name(id)),
+        Work::SelectInstance(id) => i18n::task_select(name(id)),
+        Work::ResolveInstance(id) => i18n::task_resolve(name(id)),
         Work::Prepare { name, .. } => i18n::task_prepare(name),
         Work::Game { name, .. } => i18n::task_game(name),
     }
@@ -209,7 +218,13 @@ impl Launcher {
             .child(
                 h_flex()
                     .gap_3()
-                    .child(div().flex_1().min_w_0().truncate().child(title(&task.work)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(title(&task.work, &self.items)),
+                    )
                     .child(div().text_color(rgb(color)).child(label))
                     .when(task.cancelable, |row| {
                         row.child(
@@ -248,6 +263,12 @@ impl Launcher {
             Work::Search { .. } => self.discover.can_retry(work),
             Work::LoadVersions => self.versions.can_load(),
             Work::CheckVersion(_) => self.form.is_some() && self.versions.can_check(),
+            Work::LoadLibrary(_) => matches!(self.library, LibraryState::Failed(_)),
+            // Repeating these needs the current contents, so the user starts them again.
+            Work::CreateInstance
+            | Work::EditInstance(_)
+            | Work::SelectInstance(_)
+            | Work::ResolveInstance(_) => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.job.is_none()
                     && self.form.is_none()
@@ -266,6 +287,11 @@ impl Launcher {
         match work {
             Work::Search { .. } => self.retry_search(&work, cx),
             Work::LoadVersions => self.load_versions(Priority::Explicit, cx),
+            Work::LoadLibrary(_) => self.load_library(window, cx),
+            Work::CreateInstance
+            | Work::EditInstance(_)
+            | Work::SelectInstance(_)
+            | Work::ResolveInstance(_) => {}
             Work::CheckVersion(id) => {
                 self.discover.open = false;
                 self.check_selection(id, window, cx);

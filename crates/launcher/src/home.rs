@@ -120,13 +120,7 @@ impl Launcher {
                             .when(!selected && self.job.is_none(), |el| {
                                 el.cursor_pointer()
                                     .hover(|el| el.border_color(rgb(MUTED)))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        match app.db.as_ref().unwrap().select(id) {
-                                            Ok(()) => app.items.sort_by_key(|it| it.id != id),
-                                            Err(e) => app.fail(e.to_string()),
-                                        }
-                                        cx.notify()
-                                    }))
+                                    .on_click(cx.listener(move |app, _, _, cx| app.select(id, cx)))
                             })
                     })),
             )
@@ -134,7 +128,7 @@ impl Launcher {
 
     fn actions(&self, item: &Instance, featured: bool, cx: &mut Context<Self>) -> Div {
         let busy = self.job.is_some();
-        let active = busy && self.items[0].id == item.id;
+        let active = self.playing == Some(item.id);
         let launch = item.clone();
         let edit = item.clone();
         let id = item.id as usize;

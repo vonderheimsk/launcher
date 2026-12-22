@@ -8,15 +8,19 @@ pub mod versions;
 pub use vanilla::play;
 
 use anyhow::{Context, Result, ensure};
-use launcher_core::{Instance, config::Configuration, i18n};
+use launcher_core::{
+    Instance, i18n,
+    library::{Draft, Store, Target},
+    queue::Stop,
+};
 use rusqlite::{Connection, params};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 pub struct Library {
-    root: PathBuf,
     db: Connection,
     _lock: File,
 }
@@ -32,72 +36,167 @@ impl Library {
         lock.try_lock().context(i18n::LIBRARY_BUSY)?;
         let mut db = Connection::open(root.join("library.sqlite3"))?;
         schema::initialize(&mut db, root)?;
-        Ok(Self {
-            root: root.into(),
-            db,
-            _lock: lock,
-        })
+        Ok(Self { db, _lock: lock })
     }
 
     pub fn list(&self) -> Result<Vec<Instance>> {
         schema::list(&self.db)
     }
 
-    pub fn save(
-        &mut self,
-        id: Option<i64>,
-        name: &str,
-        player: &str,
-        config: &Configuration,
-    ) -> Result<()> {
-        let item = Instance::validated(id.unwrap_or_default(), name, player)
-            .map_err(anyhow::Error::msg)?;
-        config.validate().map_err(anyhow::Error::msg)?;
-        let encoded = serde_json::to_string(config)?;
+    pub fn create(&mut self, draft: &Draft, selected: bool) -> Result<Instance> {
+        let mut item = draft.validated(0).map_err(anyhow::Error::msg)?;
         let tx = self.db.transaction()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM instances WHERE name=? AND id<>?)",
-            params![item.name, item.id],
-            |r| r.get(0),
+        unique(&tx, &item)?;
+        tx.execute(
+            "INSERT INTO instances(name,player,config) VALUES (?,?,?)",
+            params![item.name, item.player, serde_json::to_string(&item.config)?],
         )?;
-        ensure!(!exists, i18n::DUPLICATE_NAME);
-        let key = if let Some(key) = id {
-            ensure!(
-                tx.execute(
-                    "UPDATE instances SET name=?,player=?,config=? WHERE id=?",
-                    params![item.name, item.player, encoded, key]
-                )? == 1,
-                i18n::INSTANCE_MISSING
-            );
-            key
-        } else {
-            tx.execute(
-                "INSERT INTO instances(name,player,config) VALUES (?,?,?)",
-                params![item.name, item.player, encoded],
-            )?;
-            tx.last_insert_rowid()
-        };
-        select(&tx, key)?;
+        item.id = tx.last_insert_rowid();
+        if selected {
+            select(&tx, item.id)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(item)
+    }
+
+    pub fn edit(&mut self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
+        let item = draft
+            .validated(target.instance)
+            .map_err(|e| Stop::Failed(e.into()))?;
+        let tx = self.db.transaction().map_err(stop)?;
+        current(&tx, target)?;
+        let write = || -> Result<()> {
+            unique(&tx, &item)?;
+            let config = serde_json::to_string(&item.config)?;
+            tx.execute(
+                "UPDATE instances SET name=?,player=?,config=? WHERE id=?",
+                params![item.name, item.player, config, item.id],
+            )?;
+            Ok(())
+        };
+        write().map_err(stop)?;
+        tx.commit().map_err(stop)?;
+        Ok(item)
+    }
+
+    pub fn resolve(&mut self, target: Target, selected: bool) -> Result<Instance, Stop> {
+        let tx = self.db.transaction().map_err(stop)?;
+        let item = current(&tx, target)?;
+        if selected {
+            select(&tx, item.id).map_err(stop)?;
+        }
+        tx.commit().map_err(stop)?;
+        Ok(item)
     }
 
     pub fn select(&self, id: i64) -> Result<()> {
         select(&self.db, id)
     }
-    pub fn root(&self) -> &Path {
-        &self.root
+}
+
+fn unique(db: &Connection, item: &Instance) -> Result<()> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM instances WHERE name=? AND id<>?)",
+        params![item.name, item.id],
+        |r| r.get(0),
+    )?;
+    ensure!(!exists, i18n::DUPLICATE_NAME);
+    Ok(())
+}
+
+fn current(db: &Connection, target: Target) -> Result<Instance, Stop> {
+    let item = schema::get(db, target.instance)
+        .map_err(stop)?
+        .ok_or_else(|| Stop::Failed(i18n::INSTANCE_MISSING.into()))?;
+    if item.revision() != target.revision {
+        return Err(Stop::Stale);
     }
+    Ok(item)
 }
 
 fn select(db: &Connection, id: i64) -> Result<()> {
-    db.execute("INSERT OR REPLACE INTO selection VALUES(1,?)", [id])?;
+    let changed = db.execute(
+        "INSERT OR REPLACE INTO selection SELECT 1,id FROM instances WHERE id=?",
+        [id],
+    )?;
+    ensure!(changed == 1, i18n::INSTANCE_MISSING);
     Ok(())
+}
+
+fn text(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn stop(error: impl Into<anyhow::Error>) -> Stop {
+    Stop::Failed(text(error.into()))
+}
+
+/// Opens the library on the first load and keeps it locked.
+pub struct LibraryStore {
+    root: Result<PathBuf, String>,
+    library: Mutex<Option<Library>>,
+}
+
+impl LibraryStore {
+    pub fn new(root: Result<PathBuf, String>) -> Self {
+        Self {
+            root,
+            library: Mutex::default(),
+        }
+    }
+
+    fn with<T, E: From<String>>(
+        &self,
+        run: impl FnOnce(&mut Library) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut library = self.library.lock().unwrap();
+        let library = library
+            .as_mut()
+            .ok_or_else(|| i18n::LIBRARY_CLOSED.to_string())?;
+        run(library)
+    }
+}
+
+impl Store for LibraryStore {
+    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+        let mut library = self.library.lock().unwrap();
+        if library.is_none() {
+            let root = self.root.as_ref().map_err(Clone::clone)?;
+            *library = Some(Library::open(root).map_err(text)?);
+        }
+        let library = library.as_ref().unwrap();
+        match only {
+            None => library.list(),
+            Some(ids) => ids
+                .iter()
+                .filter_map(|&id| schema::get(&library.db, id).transpose())
+                .collect(),
+        }
+        .map_err(text)
+    }
+
+    fn create(&self, draft: &Draft, select: bool) -> Result<Instance, String> {
+        self.with(|library| library.create(draft, select).map_err(text))
+    }
+
+    fn edit(&self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
+        self.with(|library| library.edit(target, draft))
+    }
+
+    fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop> {
+        self.with(|library| library.resolve(target, select))
+    }
+
+    fn select(&self, instance: i64) -> Result<(), String> {
+        self.with(|library| library.select(instance).map_err(text))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launcher_core::config::Configuration;
+
     #[test]
     fn reopen_and_reject_duplicate() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
@@ -107,20 +206,24 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         ));
+        let draft = |name: &str, player: &str, pack| Draft {
+            name: name.into(),
+            player: player.into(),
+            config: Configuration::reference(pack),
+        };
         let mut db = Library::open(&dir)?;
         assert!(Library::open(&dir).is_err());
-        db.save(None, "World", "Player", &Configuration::reference(false))?;
-        db.save(None, "Sky", "Player", &Configuration::reference(true))?;
-        db.save(Some(1), "Forest", "Alex", &Configuration::reference(false))?;
-        assert!(
-            db.save(Some(1), "sky", "Steve", &Configuration::reference(false))
-                .is_err()
-        );
+        let world = db.create(&draft("World", "Player", false), true)?;
+        db.create(&draft("Sky", "Player", true), true)?;
+        let forest = db.edit(world.target(), &draft(" Forest ", "Alex", false));
+        let forest = forest.unwrap();
+        let taken = db.edit(forest.target(), &draft("sky", "Steve", false));
+        assert_eq!(taken, Err(Stop::Failed(i18n::DUPLICATE_NAME.into())));
         drop(db);
         let items = Library::open(&dir)?.list()?;
         assert_eq!(items.len(), 2);
-        assert!(items[1].config.preset.is_some());
-        assert_eq!(items[0], Instance::validated(1, "Forest", "Alex").unwrap());
+        assert!(items[0].config.preset.is_some());
+        assert_eq!(items[1], Instance::validated(1, "Forest", "Alex").unwrap());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

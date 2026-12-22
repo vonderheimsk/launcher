@@ -1,5 +1,5 @@
 use crate::catalog::{Query, Source};
-use crate::coordinator::{AttemptId, Scope};
+use crate::coordinator::{AttemptId, Instances, Scope};
 use crate::i18n;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool};
@@ -25,6 +25,11 @@ pub enum Work {
     },
     LoadVersions,
     CheckVersion(String),
+    LoadLibrary(Instances),
+    CreateInstance,
+    EditInstance(i64),
+    SelectInstance(i64),
+    ResolveInstance(i64),
     Prepare {
         instance: i64,
         name: String,
@@ -33,6 +38,19 @@ pub enum Work {
         instance: i64,
         name: String,
     },
+}
+
+impl Work {
+    pub(crate) fn library(&self) -> bool {
+        matches!(
+            self,
+            Self::LoadLibrary(_)
+                | Self::CreateInstance
+                | Self::EditInstance(_)
+                | Self::SelectInstance(_)
+                | Self::ResolveInstance(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

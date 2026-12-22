@@ -144,6 +144,15 @@ pub fn with_loader(version: impl Display, family: impl Display, build: impl Disp
 pub const LIBRARY_BUSY: &str = "The library is in use. Close the other launcher window.";
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
+pub const STALE_INSTANCE: &str =
+    "This instance changed since you opened it. Review the current version and try again.";
+pub const LIBRARY_CLOSED: &str = "The library is not loaded yet.";
+pub const REUSED_REQUEST: &str = "This creation request was already used with other details.";
+pub const LOADING_LIBRARY: &str = "Loading library…";
+pub const LIBRARY_FAILED: &str = "Could not load the library";
+pub const RELOAD: &str = "Reload";
+pub const SAVING: &str = "Saving…";
+pub const SAVE_BEFORE_QUITTING: &str = "Saving. Close the window again in a moment.";
 
 pub const UNKNOWN_LIBRARY: &str = "Unrecognized library. Expected an empty database.";
 pub const INVALID_BACKUP_PATH: &str = "Invalid backup path.";
@@ -209,6 +218,20 @@ pub fn task_search(source: impl Display, text: &str, page: usize) -> String {
 }
 pub fn task_check(id: impl Display) -> String {
     format!("Check Minecraft {id}")
+}
+pub const TASK_LOAD_LIBRARY: &str = "Load library";
+pub const TASK_CREATE: &str = "Create instance";
+pub fn task_edit(name: impl Display) -> String {
+    format!("Save {name}")
+}
+pub fn task_select(name: impl Display) -> String {
+    format!("Select {name}")
+}
+pub fn task_resolve(name: impl Display) -> String {
+    format!("Open {name}")
+}
+pub fn unnamed_instance(id: impl Display) -> String {
+    format!("instance {id}")
 }
 pub fn task_prepare(name: impl Display) -> String {
     format!("Prepare {name}")

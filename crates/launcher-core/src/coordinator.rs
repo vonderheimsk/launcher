@@ -1,8 +1,12 @@
+use crate::Instance;
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
+use crate::library::{Draft, Store, Target};
 use crate::queue::{Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply};
 use crate::tasks::{Board, Control, State, Task, TaskId, Tracked, Work};
 use crate::versions::Catalog;
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,10 +35,16 @@ pub struct Grants {
     pub search: bool,
     pub versions: bool,
     pub play: bool,
+    pub read: bool,
+    pub edit: bool,
+    /// Does not extend access to the created instance.
+    pub create: bool,
+    /// Lets Play and creation move the window's selection too.
+    pub select: bool,
     pub instances: Instances,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Instances {
     All,
     Only(Vec<i64>),
@@ -52,6 +62,10 @@ impl Grants {
             search: true,
             versions: true,
             play: true,
+            read: true,
+            edit: true,
+            create: true,
+            select: true,
             instances: Instances::All,
         }
     }
@@ -75,6 +89,17 @@ impl Grants {
         match work {
             Work::Search { scope, .. } => self.allows(*scope),
             Work::LoadVersions | Work::CheckVersion(_) => self.versions,
+            Work::LoadLibrary(scope) => {
+                self.read
+                    && match scope {
+                        Instances::All => self.instances == Instances::All,
+                        Instances::Only(ids) => ids.iter().all(|id| self.instance(*id)),
+                    }
+            }
+            Work::CreateInstance => self.create,
+            Work::EditInstance(id) => self.edit && self.instance(*id),
+            Work::SelectInstance(id) => self.select && self.instance(*id),
+            Work::ResolveInstance(id) => self.play && self.instance(*id),
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.play && self.instance(*instance)
             }
@@ -154,14 +179,32 @@ pub struct Report {
 enum Value {
     Search(SourceResult),
     Versions(Arc<Catalog>),
-    Checked,
+    Instances(Vec<Instance>),
+    Instance(Instance),
+    Created(i64),
+    Done,
+}
+
+impl Value {
+    fn instance(self) -> Option<Instance> {
+        match self {
+            Self::Instance(item) => Some(item),
+            _ => None,
+        }
+    }
 }
 
 struct Inner {
     providers: Arc<dyn Providers>,
     versions: Arc<dyn Versions>,
     projects: Box<dyn Projects>,
+    store: Box<dyn Store>,
     queue: Queue<Value>,
+    /// One slot of its own, so slow network work never delays a save.
+    library: Queue<Value>,
+    /// Current contents. The library file is locked, so nothing else can change it.
+    loaded: Mutex<Option<Vec<Instance>>>,
+    created: Mutex<HashMap<(String, String), (Draft, i64)>>,
     attempts: AtomicU64,
     board: Board,
 }
@@ -174,14 +217,27 @@ impl Coordinator {
         providers: impl Providers + 'static,
         versions: impl Versions + 'static,
         projects: impl Projects + 'static,
+        store: impl Store + 'static,
         limits: Limits,
         spawn: Spawn,
     ) -> Self {
+        let spawn = Arc::new(spawn);
+        let lane = |running| {
+            let spawn = spawn.clone();
+            Queue::new(
+                Limits { running, ..limits },
+                Box::new(move |job| spawn(job)),
+            )
+        };
         Self(Arc::new(Inner {
             providers: Arc::new(providers),
             versions: Arc::new(versions),
             projects: Box::new(projects),
-            queue: Queue::new(limits, spawn),
+            store: Box::new(store),
+            queue: lane(limits.running),
+            library: lane(1),
+            loaded: Mutex::default(),
+            created: Mutex::default(),
             attempts: AtomicU64::new(0),
             board: Board::default(),
         }))
@@ -193,6 +249,19 @@ impl Coordinator {
             caller: caller.into(),
             grants,
         }
+    }
+}
+
+impl Inner {
+    fn change<T>(&self, change: impl FnOnce(&mut Vec<Instance>) -> T) -> Result<T, Stop> {
+        match &mut *self.loaded.lock().unwrap() {
+            Some(items) => Ok(change(items)),
+            None => Err(Stop::Failed(i18n::LIBRARY_CLOSED.into())),
+        }
+    }
+
+    fn select_loaded(&self, id: i64) -> Result<(), Stop> {
+        self.change(|items| items.sort_by_key(|item| (item.id != id, Reverse(item.id))))
     }
 }
 
@@ -298,8 +367,11 @@ impl Client {
         let (mut check, reply) = self.request(
             work,
             priority,
-            Box::new(move |cancel| versions.check(&id, cancel).map(|()| Value::Checked)),
-            |value| matches!(value, Value::Checked).then_some(()),
+            Box::new(move |cancel| {
+                versions.check(&id, cancel)?;
+                Ok(Value::Done)
+            }),
+            |value| matches!(value, Value::Done).then_some(()),
         );
         check.after = (0..batch.len()).collect();
         batch.push(check);
@@ -315,7 +387,7 @@ impl Client {
         self.request(
             Work::LoadVersions,
             priority,
-            Box::new(move |cancel| versions.load(cancel).map(|c| Value::Versions(Arc::new(c)))),
+            Box::new(move |cancel| Ok(Value::Versions(Arc::new(versions.load(cancel)?)))),
             pick,
         )
     }
@@ -329,6 +401,11 @@ impl Client {
     ) -> (Request<Value>, Reply<Result<T, Stop>>) {
         let (answer, reply) = reply();
         let (inner, caller) = (self.inner.clone(), self.caller.clone());
+        let control = if work.library() {
+            Control::None
+        } else {
+            Control::Queue
+        };
         let request = Request {
             key: Some(work.clone()),
             support: false,
@@ -338,15 +415,15 @@ impl Client {
             subscribe: Box::new(move || Subscriber {
                 task: inner
                     .board
-                    .start(&caller, work, None, State::Queued, Control::Queue),
+                    .start(&caller, work, None, State::Queued, control),
                 notify: Box::new(move |task, value| {
                     let result = value.and_then(|value| {
                         pick(value).ok_or_else(|| Stop::Failed(i18n::TASK_INTERRUPTED.into()))
                     });
                     task.finish(match &result {
                         Ok(_) => State::Succeeded,
-                        Err(Stop::Failed(reason)) => State::Failed(reason.clone()),
                         Err(Stop::Canceled) => State::Canceled,
+                        Err(stop) => State::Failed(stop.clone().message()),
                     });
                     answer.send(result);
                 }),
@@ -364,13 +441,143 @@ impl Client {
         if !batch.iter().all(covered) {
             return Err(Refusal::Denied);
         }
-        let tasks = self.inner.queue.submit(batch, None)?;
-        let task = tasks
-            .last()
-            .copied()
-            .flatten()
-            .expect("the request has a task");
-        Ok(Pending { task, reply })
+        submit(&self.inner.queue, batch, reply)
+    }
+
+    /// Reads only the instances this client may read.
+    pub fn load_library(&self) -> Result<Pending<Vec<Instance>>, Refusal> {
+        let scope = self.grants.instances.clone();
+        self.library_work(
+            Work::LoadLibrary(scope.clone()),
+            move |inner| {
+                let items = match scope {
+                    Instances::All => {
+                        let items = inner.store.load(None)?;
+                        *inner.loaded.lock().unwrap() = Some(items.clone());
+                        items
+                    }
+                    Instances::Only(ids) => {
+                        inner.change(|_| ())?;
+                        inner.store.load(Some(&ids))?
+                    }
+                };
+                Ok(Value::Instances(items))
+            },
+            |value| match value {
+                Value::Instances(items) => Some(items),
+                _ => None,
+            },
+        )
+    }
+
+    /// The loaded library, without a database read. Only for clients that may read all of it.
+    pub fn library(&self) -> Option<Vec<Instance>> {
+        if !self.grants.covers(&Work::LoadLibrary(Instances::All)) {
+            return None;
+        }
+        self.inner.loaded.lock().unwrap().clone()
+    }
+
+    /// Repeating a request with the same key returns the first instance.
+    pub fn create_instance(&self, key: &str, draft: Draft) -> Result<Pending<i64>, Refusal> {
+        let key = (self.caller.clone(), key.to_owned());
+        let select = self.grants.select;
+        self.library_work(
+            Work::CreateInstance,
+            move |inner| {
+                inner.change(|_| ())?;
+                let mut created = inner.created.lock().unwrap();
+                if let Some((first, id)) = created.get(&key) {
+                    if *first != draft {
+                        return Err(Stop::Failed(i18n::REUSED_REQUEST.into()));
+                    }
+                    return Ok(Value::Created(*id));
+                }
+                let item = inner.store.create(&draft, select)?;
+                let id = item.id;
+                created.insert(key, (draft, id));
+                inner.change(|items| {
+                    let at = items.len().min(1);
+                    items.insert(at, item);
+                })?;
+                if select {
+                    inner.select_loaded(id)?;
+                }
+                Ok(Value::Created(id))
+            },
+            |value| match value {
+                Value::Created(id) => Some(id),
+                _ => None,
+            },
+        )
+    }
+
+    /// Never changes the selection.
+    pub fn edit_instance(
+        &self,
+        target: Target,
+        draft: Draft,
+    ) -> Result<Pending<Instance>, Refusal> {
+        self.library_work(
+            Work::EditInstance(target.instance),
+            move |inner| {
+                inner.change(|_| ())?;
+                let item = inner.store.edit(target, &draft)?;
+                inner.change(|items| {
+                    if let Some(old) = items.iter_mut().find(|old| old.id == item.id) {
+                        *old = item.clone();
+                    }
+                })?;
+                Ok(Value::Instance(item))
+            },
+            Value::instance,
+        )
+    }
+
+    pub fn select_instance(&self, id: i64) -> Result<Pending<()>, Refusal> {
+        self.library_work(
+            Work::SelectInstance(id),
+            move |inner| {
+                inner.change(|_| ())?;
+                inner.store.select(id)?;
+                inner.select_loaded(id)?;
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
+    }
+
+    /// Returns the exact instance to play, or fails if it changed.
+    pub fn resolve_instance(&self, target: Target) -> Result<Pending<Instance>, Refusal> {
+        let select = self.grants.select;
+        self.library_work(
+            Work::ResolveInstance(target.instance),
+            move |inner| {
+                inner.change(|_| ())?;
+                let item = inner.store.resolve(target, select)?;
+                if select {
+                    inner.select_loaded(item.id)?;
+                }
+                Ok(Value::Instance(item))
+            },
+            Value::instance,
+        )
+    }
+
+    fn library_work<T: Send + 'static>(
+        &self,
+        work: Work,
+        run: impl FnOnce(&Inner) -> Result<Value, Stop> + Send + 'static,
+        pick: fn(Value) -> Option<T>,
+    ) -> Result<Pending<T>, Refusal> {
+        if !self.grants.covers(&work) {
+            return Err(Refusal::Denied);
+        }
+        let inner = self.inner.clone();
+        let run = Box::new(move |_: &AtomicBool| run(&inner));
+        let (mut request, reply) = self.request(work, Priority::Explicit, run, pick);
+        request.key = None;
+        submit(&self.inner.library, vec![request], reply)
     }
 
     /// Search and version work must go through the queue.
@@ -408,6 +615,20 @@ impl Client {
             Control::Queue => self.inner.queue.cancel(task),
         }
     }
+}
+
+fn submit<T>(
+    queue: &Queue<Value>,
+    batch: Vec<Request<Value>>,
+    reply: Reply<Result<T, Stop>>,
+) -> Result<Pending<T>, Refusal> {
+    let tasks = queue.submit(batch, None)?;
+    let task = tasks
+        .last()
+        .copied()
+        .flatten()
+        .expect("the request has a task");
+    Ok(Pending { task, reply })
 }
 
 pub struct Pending<T> {
@@ -492,6 +713,49 @@ mod tests {
         ran: Arc<Mutex<Vec<String>>>,
         unlisted: Arc<AtomicBool>,
         offline: Arc<AtomicBool>,
+        items: Arc<Mutex<Vec<Instance>>>,
+    }
+
+    impl Store for Spy {
+        fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+            self.ran.lock().unwrap().push(format!("load {only:?}"));
+            if self.offline.load(Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+            let items = self.items.lock().unwrap();
+            let wanted = |i: &&Instance| only.is_none_or(|ids| ids.contains(&i.id));
+            Ok(items.iter().filter(wanted).cloned().collect())
+        }
+        fn create(&self, draft: &Draft, select: bool) -> Result<Instance, String> {
+            let entry = format!("create {} {select}", draft.name);
+            self.ran.lock().unwrap().push(entry);
+            let mut items = self.items.lock().unwrap();
+            let item = draft.validated(items.len() as i64 + 1)?;
+            items.push(item.clone());
+            Ok(item)
+        }
+        fn edit(&self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
+            let item = self.resolve(target, false)?;
+            let new = draft.validated(item.id).map_err(str::to_string)?;
+            self.ran.lock().unwrap().push(format!("edit {}", item.id));
+            let mut items = self.items.lock().unwrap();
+            *items.iter_mut().find(|i| i.id == item.id).unwrap() = new.clone();
+            Ok(new)
+        }
+        fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop> {
+            let entry = format!("resolve {} {select}", target.instance);
+            self.ran.lock().unwrap().push(entry);
+            let items = self.items.lock().unwrap();
+            let item = items.iter().find(|i| i.id == target.instance).unwrap();
+            if item.revision() != target.revision {
+                return Err(Stop::Stale);
+            }
+            Ok(item.clone())
+        }
+        fn select(&self, instance: i64) -> Result<(), String> {
+            self.ran.lock().unwrap().push(format!("select {instance}"));
+            Ok(())
+        }
     }
 
     impl Providers for Spy {
@@ -550,7 +814,14 @@ mod tests {
                 passes: 4,
             };
             let spawn = Box::new(move |job| jobs.lock().unwrap().push_back(job));
-            Coordinator::new(self.clone(), self.clone(), self.clone(), limits, spawn)
+            Coordinator::new(
+                self.clone(),
+                self.clone(),
+                self.clone(),
+                self.clone(),
+                limits,
+                spawn,
+            )
         }
         fn counts(&self) -> (usize, usize) {
             (
@@ -590,8 +861,159 @@ mod tests {
             search: true,
             versions: false,
             play: true,
+            read: true,
+            edit: true,
             instances: Instances::Only(ids.to_vec()),
+            ..Grants::default()
         }
+    }
+
+    fn draft(name: &str) -> Draft {
+        Draft {
+            name: name.into(),
+            player: "Player".into(),
+            config: crate::config::Configuration::reference(false),
+        }
+    }
+
+    /// A is 1, B is 2 and C is 3. A is selected.
+    fn library(spy: &Spy) -> Coordinator {
+        let items = ["A", "B", "C"].iter().zip(1..);
+        *spy.items.lock().unwrap() = items
+            .map(|(name, id)| draft(name).validated(id).unwrap())
+            .collect();
+        spy.coordinator(1, 16)
+    }
+
+    fn ids(client: &Client) -> Vec<i64> {
+        client.library().unwrap().iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn library_denials_leave_no_trace() {
+        let spy = Spy::default();
+        let coordinator = library(&spy);
+        let window = coordinator.client("window", Grants::owner());
+        window.load_library().unwrap();
+        spy.run_all();
+        spy.ran();
+        let (tasks, items) = (window.tasks().len(), window.library().unwrap());
+        let b_only = coordinator.client("test", only(&[2]));
+        let none = coordinator.client("test", Grants::default());
+        let c = items[2].target();
+        let denied = Some(Refusal::Denied);
+        assert_eq!(b_only.edit_instance(c, draft("X")).err(), denied);
+        assert_eq!(b_only.resolve_instance(c).err(), denied);
+        assert_eq!(b_only.select_instance(2).err(), denied);
+        assert_eq!(b_only.create_instance("k", draft("X")).err(), denied);
+        assert_eq!(none.load_library().err(), denied);
+        assert!(b_only.library().is_none() && none.library().is_none());
+        assert!(spy.ran().is_empty() && spy.started() == 0);
+        assert_eq!(window.tasks().len(), tasks);
+        assert!(b_only.tasks().is_empty());
+    }
+
+    #[test]
+    fn a_client_for_b_edits_b_alone() {
+        let spy = Spy::default();
+        let coordinator = library(&spy);
+        let window = coordinator.client("window", Grants::owner());
+        let b_only = coordinator.client("test", only(&[2]));
+        let early = b_only.load_library().unwrap();
+        spy.run_all();
+        let closed = Stop::Failed(i18n::LIBRARY_CLOSED.into());
+        assert_eq!(early.reply.wait(), Err(closed));
+        assert!(spy.ran().is_empty());
+
+        window.load_library().unwrap();
+        let seen = b_only.load_library().unwrap();
+        spy.run_all();
+        let seen = seen.reply.wait().unwrap();
+        assert_eq!(seen.iter().map(|i| i.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(spy.ran(), ["load None", "load Some([2])"]);
+
+        let edit = b_only.edit_instance(seen[0].target(), draft("B2")).unwrap();
+        spy.run_all();
+        assert_eq!(edit.reply.wait().unwrap().name, "B2");
+        assert_eq!(ids(&window), [1, 2, 3]);
+        assert_eq!(window.library().unwrap()[1].name, "B2");
+        assert_eq!(spy.ran(), ["resolve 2 false", "edit 2"]);
+
+        let old = window.edit_instance(seen[0].target(), draft("B3")).unwrap();
+        let play = window.resolve_instance(seen[0].target()).unwrap();
+        spy.run_all();
+        assert_eq!(old.reply.wait(), Err(Stop::Stale));
+        assert_eq!(play.reply.wait(), Err(Stop::Stale));
+        assert_eq!(ids(&window), [1, 2, 3]);
+        assert_eq!(window.library().unwrap()[1].name, "B2");
+        let failed = State::Failed(i18n::STALE_INSTANCE.into());
+        assert_eq!(window.tasks().pop().unwrap().state, failed);
+    }
+
+    #[test]
+    fn a_repeated_creation_keeps_one_instance() {
+        let spy = Spy::default();
+        let coordinator = library(&spy);
+        let window = coordinator.client("window", Grants::owner());
+        let maker = Grants {
+            create: true,
+            ..only(&[2])
+        };
+        let maker = coordinator.client("maker", maker);
+        window.load_library().unwrap();
+        let first = window.create_instance("k", draft("D")).unwrap();
+        let again = window.create_instance("k", draft("D")).unwrap();
+        let other = window.create_instance("k", draft("E")).unwrap();
+        let theirs = maker.create_instance("k", draft("E")).unwrap();
+        spy.run_all();
+        assert_eq!((first.reply.wait(), again.reply.wait()), (Ok(4), Ok(4)));
+        let reused = Stop::Failed(i18n::REUSED_REQUEST.into());
+        assert_eq!(other.reply.wait(), Err(reused));
+        assert_eq!(theirs.reply.wait(), Ok(5));
+        assert_eq!(spy.ran(), ["load None", "create D true", "create E false"]);
+        assert_eq!(ids(&window), [4, 5, 3, 2, 1]);
+        let new = window.library().unwrap()[1].target();
+        let refused = maker.edit_instance(new, draft("F")).err();
+        assert_eq!(refused, Some(Refusal::Denied));
+
+        let invalid = window.create_instance("retry", draft(" ")).unwrap();
+        let fixed = window.create_instance("retry", draft("G")).unwrap();
+        spy.run_all();
+        assert!(invalid.reply.wait().is_err());
+        assert_eq!(fixed.reply.wait(), Ok(6));
+    }
+
+    #[test]
+    fn slow_searches_do_not_delay_the_library() {
+        let spy = Spy::default();
+        let window = library(&spy).client("window", Grants::owner());
+        window.check_version("slow", Explicit).unwrap();
+        window.check_version("queued", Explicit).unwrap();
+        let slow = spy.jobs.lock().unwrap().pop_front().unwrap();
+        window.load_library().unwrap();
+        window.select_instance(3).unwrap();
+        assert_eq!(spy.started(), 1);
+        spy.run_all();
+        assert_eq!(spy.ran(), ["load None", "select 3"]);
+        assert_eq!(ids(&window), [3, 2, 1]);
+        slow();
+        spy.run_all();
+        assert_eq!(spy.ran(), ["slow", "queued"]);
+    }
+
+    #[test]
+    fn a_failed_load_is_not_an_empty_library() {
+        let spy = Spy::default();
+        spy.offline.store(true, Ordering::SeqCst);
+        let window = spy.coordinator(1, 16).client("window", Grants::owner());
+        let failed = window.load_library().unwrap();
+        spy.run_all();
+        assert_eq!(failed.reply.wait(), Err(Stop::Failed("offline".into())));
+        assert!(window.library().is_none());
+        spy.offline.store(false, Ordering::SeqCst);
+        window.load_library().unwrap();
+        spy.run_all();
+        assert_eq!(window.library(), Some(vec![]));
     }
 
     fn states(client: &Client) -> Vec<State> {
@@ -853,8 +1275,14 @@ mod tests {
             passes: 4,
         };
         let spawn: Spawn = Box::new(|job| drop(std::thread::spawn(job)));
-        let coordinator =
-            Coordinator::new(Spy::default(), busy.clone(), Spy::default(), limits, spawn);
+        let coordinator = Coordinator::new(
+            Spy::default(),
+            busy.clone(),
+            Spy::default(),
+            Spy::default(),
+            limits,
+            spawn,
+        );
         std::thread::scope(|scope| {
             for thread in 0..4 {
                 let client = coordinator.client("test", Grants::owner());

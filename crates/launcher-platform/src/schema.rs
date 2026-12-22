@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use launcher_core::i18n;
 use launcher_core::{Instance, config::Configuration};
-use rusqlite::Connection;
+use rusqlite::{Connection, Row};
 use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -71,23 +71,35 @@ pub(super) fn list(db: &Connection) -> Result<Vec<Instance>> {
         "SELECT EXISTS(SELECT 1 FROM selection s LEFT JOIN instances i ON s.instance=i.id WHERE i.id IS NULL OR s.slot<>1)",
         [], |r| r.get(0))?;
     ensure!(!invalid, i18n::INVALID_SELECTION);
-    let mut query = db.prepare("SELECT id,name,player,config FROM instances ORDER BY id=(SELECT instance FROM selection) DESC,id DESC")?;
+    let mut query = db.prepare(
+        "SELECT id,name,player,config FROM instances ORDER BY id=(SELECT instance FROM selection) DESC,id DESC",
+    )?;
     let mut rows = query.query([])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        ensure!(id > 0, i18n::INVALID_ID);
-        let name: String = row.get(1)?;
-        let player: String = row.get(2)?;
-        let mut item = Instance::validated(id, &name, &player).map_err(anyhow::Error::msg)?;
-        ensure!(
-            item.name == name && item.player == player,
-            i18n::invalid_whitespace(id)
-        );
-        item.config = serde_json::from_str(&row.get::<_, String>(3)?)
-            .with_context(|| i18n::invalid_config(id))?;
-        item.config.validate().map_err(anyhow::Error::msg)?;
-        items.push(item);
+        items.push(instance(row)?);
     }
     Ok(items)
+}
+
+pub(super) fn get(db: &Connection, id: i64) -> Result<Option<Instance>> {
+    let mut query = db.prepare("SELECT id,name,player,config FROM instances WHERE id=?")?;
+    let mut rows = query.query([id])?;
+    rows.next()?.map(instance).transpose()
+}
+
+fn instance(row: &Row) -> Result<Instance> {
+    let id: i64 = row.get(0)?;
+    ensure!(id > 0, i18n::INVALID_ID);
+    let name: String = row.get(1)?;
+    let player: String = row.get(2)?;
+    let mut item = Instance::validated(id, &name, &player).map_err(anyhow::Error::msg)?;
+    ensure!(
+        item.name == name && item.player == player,
+        i18n::invalid_whitespace(id)
+    );
+    item.config = serde_json::from_str(&row.get::<_, String>(3)?)
+        .with_context(|| i18n::invalid_config(id))?;
+    item.config.validate().map_err(anyhow::Error::msg)?;
+    Ok(item)
 }

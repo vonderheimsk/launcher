@@ -19,13 +19,16 @@ use gpui_component::{
 use launcher_core::{
     Instance, Progress,
     config::Configuration,
-    coordinator::{Client, Coordinator, Grants, ProjectContext, Projects},
-    i18n, metadata,
-    queue::{Limits, Priority},
-    tasks::{State, TaskId, Work},
+    coordinator::{Client, Coordinator, Grants, Pending, ProjectContext, Projects},
+    i18n,
+    library::{Draft, Target},
+    metadata,
+    queue::{Limits, Priority, Stop},
+    tasks::{TaskId, Work},
 };
-use launcher_platform::{Library, catalog::PublicCatalogs, versions::MojangVersions};
+use launcher_platform::{LibraryStore, catalog::PublicCatalogs, versions::MojangVersions};
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -53,9 +56,25 @@ impl Projects for NoProjectReader {
     }
 }
 
+enum Saving {
+    Edit(Pending<Instance>),
+    Create(Pending<i64>),
+}
+
+enum LibraryState {
+    Loading,
+    Failed(String),
+    Ready,
+}
+
 struct Form {
     config: Configuration,
-    id: Option<i64>,
+    /// `None` creates an instance.
+    target: Option<Target>,
+    /// Identifies the creation request, so repeating it cannot create two.
+    key: String,
+    saving: bool,
+    stale: bool,
     name: Entity<InputState>,
     player: Entity<InputState>,
 }
@@ -70,11 +89,14 @@ struct Launcher {
     discover: discover::Discover,
     search: Entity<InputState>,
     list_view: bool,
-    db: Option<Library>,
+    root: PathBuf,
+    library: LibraryState,
+    forms: usize,
     items: Vec<Instance>,
     form: Option<Form>,
     message: String,
     job: Option<TaskId>,
+    playing: Option<i64>,
     running: bool,
     error: bool,
 }
@@ -98,6 +120,7 @@ impl Launcher {
                 root: data.clone().unwrap_or_default(),
             },
             NoProjectReader,
+            LibraryStore::new(data.clone()),
             LIMITS,
             Box::new(move |job| executor.spawn(async move { job() }).detach()),
         );
@@ -111,11 +134,14 @@ impl Launcher {
             discover: discover::Discover::new(window, cx),
             search,
             list_view: false,
-            db: None,
+            root: data.unwrap_or_default(),
+            library: LibraryState::Loading,
+            forms: 0,
             items: vec![],
             form: None,
             message: String::new(),
             job: None,
+            playing: None,
             running: false,
             error: false,
         };
@@ -135,7 +161,11 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             loop {
                 changes.next().await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let shown = this.update(cx, |app, cx| {
+                    app.sync();
+                    cx.notify()
+                });
+                if shown.is_err() {
                     break;
                 }
                 cx.background_executor()
@@ -144,20 +174,7 @@ impl Launcher {
             }
         })
         .detach();
-        let result = data.and_then(|path| Library::open(&path).map_err(|e| format!("{e:#}")));
-        match result {
-            Ok(db) => match db.list() {
-                Ok(items) => {
-                    app.db = Some(db);
-                    app.items = items;
-                    if app.items.is_empty() {
-                        app.edit(None, window, cx);
-                    }
-                }
-                Err(e) => app.fail(e.to_string()),
-            },
-            Err(e) => app.fail(e),
-        }
+        app.load_library(window, cx);
         app
     }
 
@@ -178,11 +195,15 @@ impl Launcher {
                 String::new()
             }
         });
+        self.forms += 1;
         self.form = Some(Form {
+            key: format!("form-{}", self.forms),
+            saving: false,
+            stale: false,
             config: item
                 .map(|i| i.config.clone())
                 .unwrap_or_else(|| Configuration::reference(false)),
-            id: item.map(|i| i.id),
+            target: item.map(Instance::target),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(i18n::NAME_EXAMPLE)
@@ -199,24 +220,148 @@ impl Launcher {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = &self.form else { return };
-        let db = self.db.as_mut().unwrap();
-        let name = form.name.read(cx).value();
-        let player = form.player.read(cx).value();
-        match db
-            .save(form.id, &name, &player, &form.config)
-            .and_then(|_| db.list())
-        {
-            Ok(items) => {
-                self.items = items;
-                self.search
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.form = None;
-                self.message.clear();
-            }
-            Err(e) => self.fail(e.to_string()),
+        let Some(form) = self.form.as_mut().filter(|f| !f.saving && !f.stale) else {
+            return;
+        };
+        let draft = Draft {
+            name: form.name.read(cx).value().to_string(),
+            player: form.player.read(cx).value().to_string(),
+            config: form.config.clone(),
+        };
+        let request = match form.target {
+            Some(target) => self.client.edit_instance(target, draft).map(Saving::Edit),
+            None => self
+                .client
+                .create_instance(&form.key, draft)
+                .map(Saving::Create),
+        };
+        cx.notify();
+        let reply = match request {
+            Ok(reply) => reply,
+            Err(refusal) => return self.fail(refusal.message().into()),
+        };
+        form.saving = true;
+        self.message.clear();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match reply {
+                Saving::Edit(pending) => pending.reply.await.map(drop),
+                Saving::Create(pending) => pending.reply.await.map(drop),
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.sync();
+                match result {
+                    Ok(()) => {
+                        app.search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        app.form = None;
+                        app.message.clear();
+                    }
+                    Err(stop) => {
+                        if let Some(form) = &mut app.form {
+                            form.saving = false;
+                            form.stale = stop == Stop::Stale;
+                        }
+                        app.fail(stop.message());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync();
+        let id = self
+            .form
+            .as_ref()
+            .and_then(|f| f.target)
+            .map(|t| t.instance);
+        match self.items.iter().find(|i| Some(i.id) == id).cloned() {
+            Some(item) => self.edit(Some(&item), window, cx),
+            None => self.fail(i18n::INSTANCE_MISSING.into()),
         }
         cx.notify();
+    }
+
+    fn select(&mut self, id: i64, cx: &mut Context<Self>) {
+        cx.notify();
+        let pending = match self.client.select_instance(id) {
+            Ok(pending) => pending,
+            Err(refusal) => return self.fail(refusal.message().into()),
+        };
+        cx.spawn(async move |this, cx| {
+            let result = pending.reply.await;
+            let _ = this.update(cx, |app, cx| {
+                app.sync();
+                if let Err(stop) = result {
+                    app.fail(stop.message());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_library(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let pending = match self.client.load_library() {
+            Ok(pending) => pending,
+            Err(refusal) => {
+                self.library = LibraryState::Failed(refusal.message().into());
+                return;
+            }
+        };
+        self.library = LibraryState::Loading;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = pending.reply.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                match result {
+                    Ok(_) => {
+                        app.library = LibraryState::Ready;
+                        app.sync();
+                        if app.items.is_empty() {
+                            app.edit(None, window, cx);
+                        }
+                    }
+                    Err(stop) => app.library = LibraryState::Failed(stop.message()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self.library, LibraryState::Ready)
+    }
+
+    /// Shows changes made by any client.
+    fn sync(&mut self) {
+        if let Some(items) = self.client.library() {
+            self.items = items;
+        }
+    }
+
+    fn library_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_6();
+        match &self.library {
+            LibraryState::Failed(reason) => body
+                .child(heading(i18n::LIBRARY_FAILED))
+                .child(div().text_color(rgb(0xff9f92)).child(reason.clone()))
+                .child(
+                    Button::new("library-retry")
+                        .primary()
+                        .label(i18n::RETRY)
+                        .on_click(cx.listener(|app, _, window, cx| app.load_library(window, cx))),
+                ),
+            _ => body.child(muted(i18n::LOADING_LIBRARY)),
+        }
     }
 
     fn start(&mut self, item: Instance, cx: &mut Context<Self>) {
@@ -240,16 +385,9 @@ impl Launcher {
                 return;
             }
         };
-        let db = self.db.as_ref().unwrap();
-        if let Err(e) = db.select(item.id) {
-            setup.finish(State::Failed(e.to_string()));
-            self.fail(e.to_string());
-            cx.notify();
-            return;
-        }
-        self.items.sort_by_key(|i| i.id != item.id);
-        let root = db.root().to_owned();
+        let root = self.root.clone();
         self.job = Some(setup.id());
+        self.playing = Some(item.id);
         let client = self.client.clone();
         self.message = i18n::PREPARING_FILES.into();
         self.error = false;
@@ -260,6 +398,10 @@ impl Launcher {
                 let _ = tx.try_send(p);
             };
             tasks::track_play(&client, game, setup, &cancel, send, |report| {
+                let pending = client
+                    .resolve_instance(item.target())
+                    .map_err(|refusal| refusal.message().to_string())?;
+                let item = pending.reply.wait().map_err(Stop::message)?;
                 launcher_platform::play(&root, &item, &cancel, report).map_err(|e| format!("{e:#}"))
             });
         });
@@ -278,6 +420,7 @@ impl Launcher {
                         app.running = matches!(last, Progress::Running);
                         if !active {
                             app.job = None;
+                            app.playing = None;
                         }
                         match last {
                             Progress::Preparing(label, n, total) => {
@@ -304,7 +447,8 @@ impl Launcher {
     }
 
     fn editor(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing = form.id.is_some();
+        let editing = form.target.is_some();
+        let id = form.target.map_or(1, |t| t.instance);
         let first = self.items.is_empty();
         h_flex().flex_1().min_h_0().justify_center().child(
             h_flex()
@@ -327,7 +471,7 @@ impl Launcher {
                             div()
                                 .flex_1()
                                 .overflow_hidden()
-                                .child(cover::landscape(form.id.unwrap_or(1) as usize - 1)),
+                                .child(cover::landscape(id as usize - 1)),
                         )
                         .when(!editing && form.config.loader.is_none(), |el| {
                             el.child(
@@ -338,6 +482,7 @@ impl Launcher {
                                     .child(
                                         Button::new("versions")
                                             .label(i18n::CHOOSE_VERSION)
+                                            .disabled(form.saving)
                                             .on_click(
                                                 cx.listener(|app, _, _, cx| app.open_versions(cx)),
                                             ),
@@ -379,6 +524,7 @@ impl Launcher {
                             |el| {
                                 el.child(
                                     Button::new("pack")
+                                        .disabled(form.saving)
                                         .label(if form.config.preset.is_some() {
                                             i18n::SWITCH_VANILLA
                                         } else {
@@ -413,13 +559,13 @@ impl Launcher {
                             v_flex()
                                 .gap_1()
                                 .child(i18n::INSTANCE_NAME)
-                                .child(Input::new(&form.name)),
+                                .child(Input::new(&form.name).disabled(form.saving)),
                         )
                         .child(
                             v_flex()
                                 .gap_1()
                                 .child(i18n::LOCAL_PROFILE)
-                                .child(Input::new(&form.player))
+                                .child(Input::new(&form.player).disabled(form.saving))
                                 .child(muted("3–16 characters (A–Z, a–z, 0–9, _)")),
                         )
                         .child(
@@ -427,19 +573,30 @@ impl Launcher {
                                 .gap_2()
                                 .mt_2()
                                 .when(!first, |row| {
-                                    row.child(Button::new("cancel").label(i18n::CANCEL).on_click(
-                                        cx.listener(|app, _, _, cx| {
-                                            app.form = None;
-                                            app.message.clear();
-                                            cx.notify();
-                                        }),
+                                    row.child(
+                                        Button::new("cancel")
+                                            .label(i18n::CANCEL)
+                                            .disabled(form.saving)
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                app.form = None;
+                                                app.message.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(form.stale, |row| {
+                                    row.child(Button::new("reload").label(i18n::RELOAD).on_click(
+                                        cx.listener(|app, _, w, cx| app.reload_form(w, cx)),
                                     ))
                                 })
                                 .child(
                                     Button::new("save")
                                         .primary()
                                         .flex_1()
-                                        .label(if editing {
+                                        .disabled(form.saving || form.stale)
+                                        .label(if form.saving {
+                                            i18n::SAVING
+                                        } else if editing {
                                             i18n::SAVE
                                         } else if form.config.preset.is_some() {
                                             i18n::CONFIRM_PACK
@@ -499,9 +656,12 @@ impl Render for Launcher {
                 },
             )
             .when(
-                !self.discover.open && self.form.is_none() && self.db.is_some(),
+                !self.discover.open && self.form.is_none() && !self.items.is_empty(),
                 |el| el.child(self.library(window, cx)),
-            );
+            )
+            .when(!self.discover.open && !self.ready(), |el| {
+                el.child(self.library_status(cx))
+            });
         if self.tasks_open {
             screen = screen.child(self.task_panel(cx));
         }
@@ -588,7 +748,11 @@ fn main() {
                 window.on_window_should_close(cx, move |_, cx| {
                     guard
                         .update(cx, |app, cx| {
-                            if app.job.is_some() {
+                            if app.form.as_ref().is_some_and(|f| f.saving) {
+                                app.message = i18n::SAVE_BEFORE_QUITTING.into();
+                                cx.notify();
+                                false
+                            } else if app.job.is_some() {
                                 app.message = if app.running {
                                     i18n::CLOSE_GAME
                                 } else {
