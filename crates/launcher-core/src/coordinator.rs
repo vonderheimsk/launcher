@@ -4,6 +4,8 @@
 //! The host also runs the returned [`Part`]s on whatever executor it has.
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
+use crate::tasks::{Board, State, Task, TaskId, Tracked, Work};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub trait Providers: Send + Sync {
@@ -23,6 +25,8 @@ pub struct ProjectContext {
 #[derive(Clone, Debug, Default)]
 pub struct Grants {
     pub search: bool,
+    pub versions: bool,
+    pub play: bool,
     pub instances: Instances,
 }
 
@@ -43,16 +47,36 @@ impl Grants {
     pub fn owner() -> Self {
         Self {
             search: true,
+            versions: true,
+            play: true,
             instances: Instances::All,
         }
     }
 
     fn allows(&self, scope: Scope) -> bool {
         self.search
-            && match (scope, &self.instances) {
-                (Scope::Global, _) | (_, Instances::All) => true,
-                (Scope::Instance(id), Instances::Only(ids)) => ids.contains(&id),
+            && match scope {
+                Scope::Global => true,
+                Scope::Instance(id) => self.instance(id),
             }
+    }
+
+    fn instance(&self, id: i64) -> bool {
+        match &self.instances {
+            Instances::All => true,
+            Instances::Only(ids) => ids.contains(&id),
+        }
+    }
+
+    /// Whether this caller may start, see and cancel the work.
+    fn covers(&self, work: &Work) -> bool {
+        match work {
+            Work::Search { scope, .. } => self.allows(*scope),
+            Work::LoadVersions | Work::CheckVersion(_) => self.versions,
+            Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
+                self.play && self.instance(*instance)
+            }
+        }
     }
 }
 
@@ -77,6 +101,10 @@ impl Sources {
     }
 }
 
+/// One admitted request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptId(u64);
+
 /// Input of the `catalog.search` action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Search {
@@ -96,7 +124,7 @@ pub enum Refusal {
 impl Refusal {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Denied => i18n::SEARCH_DENIED,
+            Self::Denied => i18n::ACTION_DENIED,
             Self::Busy => i18n::TOO_MANY_SEARCHES,
             Self::MissingProject => i18n::INSTANCE_MISSING,
         }
@@ -114,7 +142,7 @@ pub type SourceResult = Result<Page, SourceError>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Report {
-    pub attempt: u64,
+    pub attempt: AttemptId,
     pub caller: String,
     /// The request as executed, with contextual filters applied.
     pub search: Search,
@@ -133,6 +161,7 @@ struct Inner {
     projects: Box<dyn Projects>,
     capacity: usize,
     load: Mutex<Load>,
+    board: Board,
 }
 
 #[derive(Clone)]
@@ -150,6 +179,7 @@ impl Coordinator {
             projects: Box::new(projects),
             capacity,
             load: Mutex::default(),
+            board: Board::default(),
         }))
     }
 
@@ -162,6 +192,7 @@ impl Coordinator {
     }
 }
 
+#[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
     caller: String,
@@ -182,7 +213,7 @@ impl Client {
             }
             load.calls += sources.len();
             load.attempts += 1;
-            load.attempts
+            AttemptId(load.attempts)
         };
         if let Scope::Instance(instance) = search.scope {
             let Some(context) = self.inner.projects.search_context(instance) else {
@@ -203,20 +234,74 @@ impl Client {
         let parts = sources
             .into_iter()
             .enumerate()
-            .map(|(slot, source)| Part {
-                shared: shared.clone(),
-                slot,
-                source,
-                finished: false,
+            .map(|(slot, source)| {
+                let work = Work::Search {
+                    source,
+                    query: shared.search.query.clone(),
+                    scope: shared.search.scope,
+                };
+                Part {
+                    shared: shared.clone(),
+                    slot,
+                    source,
+                    task: Some(self.inner.board.start(&self.caller, work, Some(id), None)),
+                }
             })
             .collect();
         Ok((Attempt(shared), parts))
+    }
+
+    /// Authorizes and lists work run by the host, such as version checks and
+    /// game setup. The host starts nothing on a refusal. A search is refused
+    /// here because only [`Client::submit`] bounds it.
+    pub fn track(&self, work: Work, cancel: Option<Arc<AtomicBool>>) -> Result<Tracked, Refusal> {
+        if matches!(work, Work::Search { .. }) || !self.grants.covers(&work) {
+            return Err(Refusal::Denied);
+        }
+        Ok(self.inner.board.start(&self.caller, work, None, cancel))
+    }
+
+    /// A snapshot of the work this caller may see, oldest first.
+    pub fn tasks(&self) -> Vec<Task> {
+        self.inner.board.snapshot(|work| self.grants.covers(work))
+    }
+
+    /// Follows changes to the work this caller may see.
+    pub fn changes(&self) -> Changes {
+        Changes {
+            client: self.clone(),
+            seen: 0,
+        }
+    }
+
+    /// Asks a cancelable task to stop. It ends when its producer does.
+    pub fn cancel(&self, task: TaskId) -> bool {
+        self.inner
+            .board
+            .cancel(task, |work| self.grants.covers(work))
+    }
+}
+
+/// Tells a reader when to take a new [`Client::tasks`] snapshot.
+pub struct Changes {
+    client: Client,
+    seen: u64,
+}
+
+impl Changes {
+    /// Waits without polling. Changes missed since the last call resolve it at once.
+    pub async fn next(&mut self) {
+        let Client { inner, grants, .. } = &self.client;
+        inner
+            .board
+            .changed(&mut self.seen, |work| grants.covers(work))
+            .await
     }
 }
 
 struct Shared {
     inner: Arc<Inner>,
-    id: u64,
+    id: AttemptId,
     caller: String,
     search: Search,
     results: Mutex<Vec<Option<(Source, SourceResult)>>>,
@@ -226,7 +311,7 @@ struct Shared {
 pub struct Attempt(Arc<Shared>);
 
 impl Attempt {
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> AttemptId {
         self.0.id
     }
 
@@ -241,7 +326,8 @@ pub struct Part {
     shared: Arc<Shared>,
     slot: usize,
     source: Source,
-    finished: bool,
+    /// Taken when the part ends.
+    task: Option<Tracked>,
 }
 
 impl Part {
@@ -261,7 +347,12 @@ impl Part {
     }
 
     fn finish(&mut self, result: SourceResult) {
-        self.finished = true;
+        if let Some(task) = self.task.take() {
+            task.finish(match &result {
+                Ok(_) => State::Succeeded,
+                Err(e) => State::Failed(e.message().into()),
+            });
+        }
         let shared = &self.shared;
         shared.inner.load.lock().unwrap().calls -= 1;
         let mut slots = shared.results.lock().unwrap();
@@ -288,7 +379,7 @@ impl Part {
 
 impl Drop for Part {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.task.is_some() {
             self.finish(Err(SourceError::Interrupted));
         }
     }
@@ -351,6 +442,8 @@ mod tests {
     fn only(ids: &[i64]) -> Grants {
         Grants {
             search: true,
+            versions: false,
+            play: true,
             instances: Instances::Only(ids.to_vec()),
         }
     }
@@ -407,6 +500,71 @@ mod tests {
         assert_eq!(first.report().unwrap().outcome, Outcome::Succeeded);
         let (second, _parts) = client.submit(search(Sources::All, Scope::Global)).unwrap();
         assert_ne!(first.id(), second.id());
+    }
+
+    #[test]
+    fn tasks_show_only_covered_work() {
+        let spy = Spy::default();
+        let coordinator = spy.coordinator(2);
+        let window = coordinator.client("window", Grants::owner());
+        let b_only = coordinator.client("test", only(&[2]));
+        let none = coordinator.client("test", Grants::default());
+        let prepare = |instance| Work::Prepare {
+            instance,
+            name: "x".into(),
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let a = window.track(prepare(1), Some(flag.clone())).unwrap();
+        let _b = window.track(prepare(2), None).unwrap();
+        assert_eq!(b_only.track(prepare(1), None).err(), Some(Refusal::Denied));
+        let (attempt, parts) = window.submit(search(Sources::All, Scope::Global)).unwrap();
+        parts.into_iter().for_each(|p| drop(p.run()));
+        let linked = |t: &Task| t.attempt == Some(attempt.id());
+        assert_eq!(window.tasks().iter().filter(|t| linked(t)).count(), 2);
+        let bypass = window.tasks().pop().unwrap().work;
+        assert_eq!(window.track(bypass, None).err(), Some(Refusal::Denied));
+
+        assert_eq!(window.tasks().len(), 4);
+        assert_eq!(b_only.tasks().len(), 3);
+        assert!(none.tasks().is_empty());
+        assert!(!b_only.cancel(a.id()) && !flag.load(Ordering::SeqCst));
+        let states: Vec<_> = window.tasks().into_iter().map(|t| t.state).collect();
+        assert_eq!(states[2], State::Succeeded);
+        assert_eq!(states[3], State::Failed(i18n::MISSING_KEY.into()));
+    }
+
+    #[test]
+    fn changes_wake_only_for_covered_work() {
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let coordinator = Spy::default().coordinator(1);
+        let window = coordinator.client("window", Grants::owner());
+        let mut changes = coordinator.client("test", only(&[2])).changes();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = count.clone().into();
+        let mut ready = || {
+            let mut cx = std::task::Context::from_waker(&waker);
+            std::pin::pin!(changes.next()).poll(&mut cx).is_ready()
+        };
+        assert!(!ready());
+        let hidden = window.track(Work::LoadVersions, None).unwrap();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(!ready());
+        hidden.finish(State::Succeeded);
+        let prepare = Work::Prepare {
+            instance: 2,
+            name: "x".into(),
+        };
+        // Changes made while nobody waits still arrive, once.
+        let task = window.track(prepare, None).unwrap();
+        task.progress("Assets", 1, 2);
+        assert!(ready() && !ready());
+        task.finish(State::Succeeded);
+        assert!(ready() && !ready());
     }
 
     #[test]

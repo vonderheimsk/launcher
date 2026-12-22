@@ -8,6 +8,7 @@ use gpui_component::{
 use launcher_core::{
     catalog::{Category, Listing, Loader, Page, Query, Source, projects},
     coordinator::{Scope, Search, SourceResult, Sources},
+    tasks::Work,
 };
 
 #[derive(Default)]
@@ -72,6 +73,22 @@ impl Discover {
             feeds: Default::default(),
         }
     }
+    /// The source of this search, while it still matches what Discover shows.
+    fn retry_slot(&self, work: &Work) -> Option<usize> {
+        let Work::Search { source, query, .. } = work else {
+            return None;
+        };
+        let i = slot(*source);
+        let feed = &self.feeds[i];
+        (*query == self.query
+            && self.includes(i)
+            && feed.active.is_none()
+            && !matches!(feed.result, Some(Ok(_))))
+        .then_some(i)
+    }
+    pub fn can_retry(&self, work: &Work) -> bool {
+        self.retry_slot(work).is_some()
+    }
     fn includes(&self, i: usize) -> bool {
         self.source.is_none_or(|s| s == SOURCES[i])
     }
@@ -85,16 +102,44 @@ impl Discover {
 }
 
 impl Launcher {
+    pub(super) fn retry_search(&mut self, work: &Work, cx: &mut Context<Self>) {
+        if let Some(i) = self.discover.retry_slot(work) {
+            self.discover.feeds[i].result = None;
+            self.show_catalog(true, cx);
+        }
+    }
+
     pub(super) fn show_catalog(&mut self, open: bool, cx: &mut Context<Self>) {
         self.discover.open = open;
         self.fetch_catalog(cx);
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let d = &mut self.discover;
-        d.query.text = d.input.read(cx).value().trim().to_owned();
-        d.query.page = 0;
+        self.restart_query(cx);
         self.refresh_catalog(cx);
+    }
+
+    /// Results stay valid when only the visible source changes.
+    fn select_source(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
+        self.discover.source = source;
+        if self.restart_query(cx) {
+            self.refresh_catalog(cx);
+        } else {
+            self.fetch_catalog(cx);
+        }
+    }
+
+    /// Takes the typed text and the first page. Returns whether the query changed.
+    fn restart_query(&mut self, cx: &mut Context<Self>) -> bool {
+        let d = &mut self.discover;
+        let query = Query {
+            text: d.input.read(cx).value().trim().to_owned(),
+            page: 0,
+            ..d.query.clone()
+        };
+        let changed = query != d.query;
+        d.query = query;
+        changed
     }
 
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
@@ -219,8 +264,7 @@ impl Launcher {
                                 .when(source == d.source, |b| b.primary())
                                 .label(name)
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.discover.source = source;
-                                    app.submit(cx);
+                                    app.select_source(source, cx);
                                 }))
                         }),
                     ),
@@ -439,6 +483,28 @@ fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
                         )
                 })),
         )
+}
+
+#[cfg(test)]
+impl Launcher {
+    /// Fills both feeds, then narrows and widens the source.
+    pub(super) fn check_source_switch(&mut self, cx: &mut Context<Self>) {
+        let page = Page {
+            items: vec![],
+            more: true,
+        };
+        for feed in &mut self.discover.feeds {
+            feed.result = Some(Ok(page.clone()));
+        }
+        self.discover.open = true;
+        for source in [Some(Source::Modrinth), None] {
+            self.select_source(source, cx);
+            assert!(self.discover.feeds.iter().all(|f| f.page().is_some()));
+        }
+        assert!(self.client.tasks().is_empty());
+        self.discover.query.page = 1;
+        assert!(self.restart_query(cx) && !self.restart_query(cx));
+    }
 }
 
 #[cfg(test)]

@@ -9,11 +9,25 @@ const INVALID: SourceError = SourceError::InvalidResponse;
 const MISSING: SourceError = SourceError::MissingKey;
 
 /// The public Modrinth and CurseForge catalogs.
-pub struct PublicCatalogs;
+/// Keeps one agent, so nearby searches reuse the connection.
+pub struct PublicCatalogs(ureq::Agent);
+
+impl Default for PublicCatalogs {
+    fn default() -> Self {
+        Self(
+            ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(12)))
+                .build()
+                .into(),
+        )
+    }
+}
 
 impl Providers for PublicCatalogs {
     fn search(&self, source: Source, query: &Query) -> SourceResult {
-        search(source, query)
+        search(&self.0, source, query)
     }
 }
 
@@ -210,7 +224,7 @@ fn parse(source: Source, page: usize, bytes: &[u8]) -> SourceResult {
     })
 }
 
-pub fn search(source: Source, q: &Query) -> SourceResult {
+fn search(client: &ureq::Agent, source: Source, q: &Query) -> SourceResult {
     let url = match source {
         Source::Modrinth => "https://api.modrinth.com/v2/search",
         Source::CurseForge => "https://api.curseforge.com/v1/mods/search",
@@ -221,12 +235,6 @@ pub fn search(source: Source, q: &Query) -> SourceResult {
             more: false,
         });
     }
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
     let mut request = client
         .get(url)
         .header(
@@ -270,6 +278,7 @@ mod tests {
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_pagination() {
+        let catalogs = PublicCatalogs::default();
         for (text, loader) in [("Sodium", None), ("", Some(Loader::NeoForge))] {
             let mut query = Query {
                 text: text.into(),
@@ -277,10 +286,10 @@ mod tests {
                 loader,
                 ..Query::default()
             };
-            let first = search(Source::Modrinth, &query).unwrap();
+            let first = catalogs.search(Source::Modrinth, &query).unwrap();
             assert!(first.more);
             query.page = 1;
-            let second = search(Source::Modrinth, &query).unwrap();
+            let second = catalogs.search(Source::Modrinth, &query).unwrap();
             assert_eq!(second.items.len(), LIMIT);
             assert_ne!(first.items[0].id, second.items[0].id);
         }
@@ -414,7 +423,7 @@ mod tests {
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_action() {
-        let coordinator = Coordinator::new(PublicCatalogs, NoRead, 2);
+        let coordinator = Coordinator::new(PublicCatalogs::default(), NoRead, 2);
         let (attempt, parts) = coordinator
             .client("test", Grants::owner())
             .submit(Search {
@@ -452,24 +461,29 @@ mod tests {
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_waystones() {
+        let catalogs = PublicCatalogs::default();
         let query = Query {
             text: "Waystones".into(),
             version: Some("1.21.1".into()),
             loader: Some(Loader::NeoForge),
             ..Query::default()
         };
-        let page = search(Source::Modrinth, &query).unwrap();
+        let page = catalogs.search(Source::Modrinth, &query).unwrap();
         assert!(page.items.iter().any(|item| item.id == "LOpKHB2A"));
         if std::env::var_os(KEY).is_some() {
             assert!(
-                search(Source::CurseForge, &query)
+                catalogs
+                    .search(Source::CurseForge, &query)
                     .unwrap()
                     .items
                     .iter()
                     .any(|m| m.id == "245755")
             );
         } else {
-            assert_eq!(search(Source::CurseForge, &query).unwrap_err(), MISSING);
+            assert_eq!(
+                catalogs.search(Source::CurseForge, &query).unwrap_err(),
+                MISSING
+            );
         }
     }
 }

@@ -2973,6 +2973,7 @@ dependencies = [
 name = "launcher"
 version = "0.1.0-dev.10"
 dependencies = [
+ "async-channel",
  "gpui",
  "gpui-component",
  "gpui_platform",

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-channel = "2"
 launcher-core = { path = "../launcher-core" }
 gpui = "0.3"
 gpui-component = "1"

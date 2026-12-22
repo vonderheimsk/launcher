@@ -5,6 +5,7 @@ use config::Configuration;
 pub mod catalog;
 pub mod coordinator;
 pub mod metadata;
+pub mod tasks;
 pub mod versions;
 
 pub use metadata::{GAME_VERSION as GAME, VERSION};

@@ -2,11 +2,12 @@
 mod cover;
 mod discover;
 mod home;
+mod tasks;
 mod versions;
 
 use gpui::{
-    Bounds, Context, Entity, FontWeight, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    rgb, size,
+    Bounds, Context, Entity, FocusHandle, FontWeight, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, rgb, size,
 };
 use gpui_component::{
     Disableable, Root, Theme, ThemeMode,
@@ -20,13 +21,13 @@ use launcher_core::{
     config::Configuration,
     coordinator::{Client, Coordinator, Grants, ProjectContext, Projects},
     i18n, metadata,
+    tasks::{State, TaskId, Work},
 };
 use launcher_platform::{Library, catalog::PublicCatalogs};
 use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::Duration,
 };
@@ -57,6 +58,10 @@ struct Form {
 
 struct Launcher {
     client: Client,
+    focus: FocusHandle,
+    tasks_focus: FocusHandle,
+    tasks_open: bool,
+    tasks_top: bool,
     versions: versions::Picker,
     discover: discover::Discover,
     search: Entity<InputState>,
@@ -65,7 +70,8 @@ struct Launcher {
     items: Vec<Instance>,
     form: Option<Form>,
     message: String,
-    job: Option<Arc<AtomicBool>>,
+    /// The setup task of the current Play, until its game exits.
+    job: Option<TaskId>,
     running: bool,
     error: bool,
 }
@@ -79,9 +85,14 @@ impl Launcher {
             }
         })
         .detach();
-        let coordinator = Coordinator::new(PublicCatalogs, NoProjectReader, SEARCH_CAPACITY);
+        let coordinator =
+            Coordinator::new(PublicCatalogs::default(), NoProjectReader, SEARCH_CAPACITY);
         let mut app = Self {
             client: coordinator.client("window", Grants::owner()),
+            focus: cx.focus_handle(),
+            tasks_focus: cx.focus_handle(),
+            tasks_open: false,
+            tasks_top: false,
             versions: versions::Picker::new(window, cx),
             discover: discover::Discover::new(window, cx),
             search,
@@ -94,6 +105,32 @@ impl Launcher {
             running: false,
             error: false,
         };
+        app.focus.focus(window, cx);
+        // Shortcuts reach the window only through a focused element on screen.
+        cx.on_focus_lost(window, |app, window, cx| {
+            let focus = if app.tasks_open {
+                &app.tasks_focus
+            } else {
+                &app.focus
+            };
+            focus.focus(window, cx);
+            window.defer(cx, |window, _| window.refresh());
+        })
+        .detach();
+        // Any client may start work. A burst of progress redraws at most ten times a second.
+        let mut changes = app.client.changes();
+        cx.spawn(async move |this, cx| {
+            loop {
+                changes.next().await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
         let result = std::env::current_exe()
             .map(|p| p.with_file_name("data"))
             .map_err(|e| e.to_string())
@@ -176,40 +213,55 @@ impl Launcher {
         if self.job.is_some() {
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prepare = Work::Prepare {
+            instance: item.id,
+            name: item.name.clone(),
+        };
+        let game = Work::Game {
+            instance: item.id,
+            name: item.name.clone(),
+        };
+        let setup = match self.client.track(prepare, Some(cancel.clone())) {
+            Ok(setup) => setup,
+            Err(refusal) => {
+                self.fail(refusal.message().into());
+                cx.notify();
+                return;
+            }
+        };
         let db = self.db.as_ref().unwrap();
         if let Err(e) = db.select(item.id) {
+            setup.finish(State::Failed(e.to_string()));
             self.fail(e.to_string());
             cx.notify();
             return;
         }
         self.items.sort_by_key(|i| i.id != item.id);
         let root = db.root().to_owned();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(cancel.clone());
+        self.job = Some(setup.id());
+        let client = self.client.clone();
         self.message = i18n::PREPARING_FILES.into();
         self.error = false;
         cx.notify();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = async_channel::unbounded();
         std::thread::spawn(move || {
-            let result = launcher_platform::play(&root, &item, &cancel, |p| {
-                let _ = tx.send(p);
-            });
-            let _ = tx.send(match result {
-                Ok(()) => Progress::Finished,
-                Err(_) if cancel.load(Ordering::Relaxed) => Progress::Canceled,
-                Err(e) => Progress::Failed(format!("{e:#}")),
+            let send = |p| {
+                let _ = tx.try_send(p);
+            };
+            tasks::track_play(&client, game, setup, &cancel, send, |report| {
+                launcher_platform::play(&root, &item, &cancel, report).map_err(|e| format!("{e:#}"))
             });
         });
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let last = match rx.try_recv() {
-                    Ok(p) => rx.try_iter().last().unwrap_or(p),
-                    Err(mpsc::TryRecvError::Empty) => continue,
-                    Err(_) => Progress::Failed(i18n::SETUP_INTERRUPTED.into()),
-                };
+                let mut last = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Progress::Failed(i18n::SETUP_INTERRUPTED.into()));
+                while let Ok(p) = rx.try_recv() {
+                    last = p;
+                }
                 let active = matches!(last, Progress::Preparing(..) | Progress::Running);
                 if this
                     .update(cx, |app, cx| {
@@ -233,6 +285,10 @@ impl Launcher {
                 {
                     break;
                 }
+                // Coalesces rapid progress. Waiting for the game to exit costs nothing.
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
             }
         })
         .detach();
@@ -404,12 +460,10 @@ fn heading(text: &'static str) -> impl IntoElement {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(0xf1f3f5))
-            .text_size(px(14.))
-            .child(self.header(cx))
+        let mut screen = v_flex()
+            .flex_1()
+            .min_h_0()
+            .relative()
             .when(self.discover.open, |el| el.child(self.catalog(window, cx)))
             .when(self.versions.open && !self.discover.open, |el| {
                 el.child(
@@ -438,7 +492,30 @@ impl Render for Launcher {
             .when(
                 !self.discover.open && self.form.is_none() && self.db.is_some(),
                 |el| el.child(self.library(window, cx)),
+            );
+        if self.tasks_open {
+            screen = screen.child(self.task_panel(cx));
+        }
+        v_flex()
+            .size_full()
+            .bg(rgb(BG))
+            .text_color(rgb(0xf1f3f5))
+            .text_size(px(14.))
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|app, _: &tasks::ToggleTasks, window, cx| app.toggle_tasks(window, cx)),
             )
+            .on_action(cx.listener(|app, _: &tasks::CloseTasks, window, cx| {
+                if app.tasks_open {
+                    app.toggle_tasks(window, cx);
+                } else {
+                    // Menus and inputs also use Escape.
+                    cx.propagate();
+                }
+            }))
+            .child(self.header(cx))
+            .child(screen)
+            // Outside `screen`, so the task list never covers it.
             .when(!self.message.is_empty(), |el| {
                 el.child(
                     h_flex()
@@ -460,20 +537,22 @@ impl Render for Launcher {
                                 Button::new("stop")
                                     .label(i18n::CANCEL)
                                     .on_click(cx.listener(|app, _, _, _| {
-                                        if let Some(cancel) = &app.job {
-                                            cancel.store(true, Ordering::Relaxed);
+                                        if let Some(task) = app.job {
+                                            app.client.cancel(task);
                                         }
                                     })),
                             )
                         }),
                 )
             })
+            .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
     }
 }
 
 fn main() {
     gpui_platform::application().run(|cx| {
         gpui_component::init(cx);
+        tasks::bind_keys(cx);
         gpui_component::set_locale(i18n::LOCALE);
         Theme::change(ThemeMode::Dark, None, cx);
         let theme = Theme::global_mut(cx);
@@ -524,3 +603,6 @@ fn main() {
         cx.activate(true);
     });
 }
+
+#[cfg(test)]
+mod tests;

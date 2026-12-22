@@ -59,6 +59,7 @@ impl Launcher {
                     }),
             )
             .child(div().flex_1())
+            .when(self.tasks_top, |row| row.child(self.task_summary(cx)))
             .child(
                 h_flex()
                     .gap_2()

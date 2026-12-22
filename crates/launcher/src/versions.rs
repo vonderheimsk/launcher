@@ -1,9 +1,19 @@
 use super::*;
 use gpui_component::Sizable;
-use launcher_core::versions::Kind;
+use launcher_core::{
+    tasks::{State, Work},
+    versions::Kind,
+};
 use launcher_platform::versions::Catalog;
 
 const PAGE: usize = 10;
+
+fn outcome<T>(result: &Result<T, String>) -> State {
+    match result {
+        Ok(_) => State::Succeeded,
+        Err(e) => State::Failed(e.clone()),
+    }
+}
 
 pub(super) struct Picker {
     pub open: bool,
@@ -21,6 +31,14 @@ impl Picker {
     fn cancel_selection(&mut self) {
         self.revision += 1;
         self.error = None;
+    }
+
+    pub fn can_load(&self) -> bool {
+        !self.loading && self.checking.is_none()
+    }
+
+    pub fn can_check(&self) -> bool {
+        self.open && !self.loading && self.checking.is_none()
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Launcher>) -> Self {
@@ -56,16 +74,26 @@ impl Launcher {
         cx.notify();
     }
 
-    fn load_versions(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_versions(&mut self, cx: &mut Context<Self>) {
         let Some(db) = &self.db else { return };
-        if self.versions.loading {
+        if !self.versions.can_load() {
             return;
         }
+        let root = db.root().to_owned();
+        let tracked = match self.client.track(Work::LoadVersions, None) {
+            Ok(tracked) => tracked,
+            Err(refusal) => {
+                self.versions.error = Some(refusal.message().into());
+                cx.notify();
+                return;
+            }
+        };
         self.versions.loading = true;
         self.versions.error = None;
-        let root = db.root().to_owned();
         let task = cx.background_executor().spawn(async move {
-            launcher_platform::versions::catalog(&root).map_err(|e| e.to_string())
+            let result = launcher_platform::versions::catalog(&root).map_err(|e| e.to_string());
+            tracked.finish(outcome(&result));
+            result
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -86,18 +114,27 @@ impl Launcher {
         cx.notify();
     }
 
-    fn check_selection(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn check_selection(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         let Some(db) = &self.db else { return };
         let picker = &mut self.versions;
         if picker.checking.is_some() || picker.loading {
             return;
         }
+        let tracked = match self.client.track(Work::CheckVersion(id.clone()), None) {
+            Ok(tracked) => tracked,
+            Err(refusal) => {
+                picker.error = Some(refusal.message().into());
+                cx.notify();
+                return;
+            }
+        };
         picker.checking = Some(id.clone());
         picker.error = None;
         let revision = picker.revision;
         let root = db.root().to_owned();
         let task = cx.background_executor().spawn(async move {
             let result = launcher_platform::check_version(&root, &id).map_err(|e| e.to_string());
+            tracked.finish(outcome(&result));
             (id, result)
         });
         cx.spawn_in(window, async move |this, cx| {
