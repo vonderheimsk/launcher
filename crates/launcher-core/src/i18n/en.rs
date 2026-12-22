@@ -1,10 +1,8 @@
-//! English launcher messages. Keep protocol values and persisted data outside this module.
 use crate::metadata::JAVA_MAJOR;
 use std::fmt::Display;
 
 pub const LOCALE: &str = "en";
 
-// Instance form and session
 pub const SEARCH_INSTANCES: &str = "Search instances or profiles";
 pub const NAME_EXAMPLE: &str = "e.g. Survival";
 pub const NICKNAME: &str = "Your nickname";
@@ -41,7 +39,6 @@ pub fn instance_heading(config: impl Display) -> String {
     format!("Minecraft Java  ·  {config}")
 }
 
-// Home
 pub const IN_GAME: &str = "In game";
 pub const PREPARING: &str = "Preparing";
 pub const IDLE: &str = "No instances running";
@@ -61,7 +58,6 @@ pub fn instance_details(config: impl Display, player: impl Display) -> String {
     format!("{config}  ·  {player}")
 }
 
-// Discover
 pub const SEARCH_MODS: &str = "Search mods by name or keyword";
 pub const DISCOVER_MODS: &str = "Discover mods";
 pub const ALL_SOURCES: &str = "All sources";
@@ -98,7 +94,6 @@ pub fn download_count(count: u64) -> String {
     }
 }
 
-// Minecraft versions
 pub const SEARCH_VERSIONS: &str = "Search by version ID";
 pub const CACHED: &str = "Cached catalog";
 pub const LOADING_VERSIONS: &str = "Loading Minecraft versions…";
@@ -122,7 +117,6 @@ pub fn version_count(origin: &str, count: usize) -> String {
     }
 }
 
-// Version types
 pub const RELEASE: &str = "Release";
 pub const SNAPSHOT: &str = "Snapshot";
 pub const PRE_RELEASE: &str = "Pre-release";
@@ -131,12 +125,10 @@ pub const ALPHA: &str = "Alpha";
 pub const BETA: &str = "Beta";
 pub const OTHER: &str = "Other";
 
-// Validation
 pub const INVALID_NAME: &str = "Enter an instance name with 1 to 40 characters.";
 pub const INVALID_NICKNAME: &str =
     "Enter a nickname with 3 to 16 characters using only A–Z, a–z, 0–9 or _.";
 
-// Configuration
 pub const INVALID_IDENTIFIER: &str = "Invalid Minecraft or loader identifier.";
 pub const PRESET_REQUIRES: &str =
     "The Waystones preset requires Minecraft 1.21.1 and NeoForge 21.1.172.";
@@ -149,12 +141,10 @@ pub fn with_loader(version: impl Display, family: impl Display, build: impl Disp
     format!("{version} · {family} {build}")
 }
 
-// Library
 pub const LIBRARY_BUSY: &str = "The library is in use. Close the other launcher window.";
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
 
-// Library migration
 pub const UNKNOWN_LIBRARY: &str = "Unrecognized library. Expected an empty database.";
 pub const INVALID_BACKUP_PATH: &str = "Invalid backup path.";
 pub const BACKUP_FAILED: &str =
@@ -173,7 +163,6 @@ pub fn invalid_config(id: impl Display) -> String {
     format!("Invalid configuration for instance {id}.")
 }
 
-// Mod sources
 pub const INVALID_RESPONSE: &str = "Unexpected catalog response. Try again later.";
 pub const MISSING_KEY: &str = "Set CURSEFORGE_API_KEY and restart to search this catalog.";
 pub const DENIED: &str = "Access denied. Check CURSEFORGE_API_KEY.";
@@ -185,7 +174,6 @@ pub const QUEUE_FULL: &str = "Too many tasks are waiting. Retry in a moment.";
 pub const CYCLIC_WORK: &str = "This work depends on itself.";
 pub const ACTION_DENIED: &str = "This client is not allowed to run this action.";
 
-// Tasks
 pub const NO_TASKS: &str = "No active tasks";
 pub const TASKS: &str = "Tasks";
 pub const NO_HISTORY: &str = "Nothing has run yet.";
@@ -229,7 +217,6 @@ pub fn task_game(name: impl Display) -> String {
     format!("Run {name}")
 }
 
-// Minecraft catalog
 pub const EMPTY_CATALOG: &str = "Empty Minecraft catalog.";
 pub const INVALID_ENTRY: &str = "Invalid Minecraft catalog entry.";
 pub const CATALOG_FAILED: &str =
@@ -244,14 +231,12 @@ pub fn invalid_metadata(id: impl Display) -> String {
     format!("Invalid metadata for Minecraft {id}.")
 }
 
-// Downloads
 pub const SETUP_CANCELED: &str = "Setup canceled.";
 pub const OFFLINE_METADATA: &str = "Metadata unavailable offline.";
 pub const INVALID_CACHE: &str = "Missing or invalid cached file.";
 pub const INVALID_FILE: &str = "The file is incomplete or invalid.";
 pub const INSTALLER_FAILED: &str = "The installer failed.";
 
-// Reference pack
 pub const UNEXPECTED_MODS: &str =
     "Unexpected mods folder. Restore the approved pack before playing.";
 pub const PRIVATE_FILE: &str = "Expected a private mod file.";
@@ -266,7 +251,6 @@ pub fn unexpected_content(path: impl Display) -> String {
     format!("Unexpected content in {path}.")
 }
 
-// Minecraft preparation and launch
 pub const INVALID_DOWNLOAD: &str = "Invalid Minecraft download.";
 pub const REQUIRES_WINDOWS: &str = "This version requires 64-bit Windows on x86-64.";
 pub const MINECRAFT_METADATA: &str = "Minecraft metadata";
@@ -314,7 +298,6 @@ pub fn java_label() -> String {
     format!("Java {JAVA_MAJOR}")
 }
 
-// Launch arguments
 pub const WINDOWS_RULE: &str = "Unsupported Windows version rule.";
 pub const UNKNOWN_RULE: &str = "Unknown manifest rule.";
 pub const JVM_LAYOUT: &str = "Unsupported JVM argument layout.";

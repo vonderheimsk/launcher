@@ -1,4 +1,3 @@
-//! Domain types shared by the library and the Vanilla launcher.
 pub mod config;
 pub mod i18n;
 use config::Configuration;

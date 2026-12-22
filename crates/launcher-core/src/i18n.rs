@@ -1,4 +1,3 @@
-//! Compile-time locale selection shared by the UI and headless workflows.
 mod en;
 pub use en::*;
 

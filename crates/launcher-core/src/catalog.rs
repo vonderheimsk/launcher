@@ -1,4 +1,3 @@
-//! Source-independent catalog search and publisher-confirmed identities.
 use crate::i18n;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +68,6 @@ pub struct Page {
     pub more: bool,
 }
 
-/// Why one source returned no page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceError {
     MissingKey,
@@ -93,7 +91,7 @@ impl SourceError {
     }
 }
 
-// Publisher IDs from gradle.properties on each project's 1.21.1 branch.
+// Publisher IDs from each project's gradle.properties.
 fn linked(a: &Listing, b: &Listing) -> bool {
     let (mr, cf) = match (a.source, b.source) {
         (Source::Modrinth, Source::CurseForge) => (a, b),

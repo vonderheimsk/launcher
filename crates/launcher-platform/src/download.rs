@@ -22,11 +22,9 @@ pub struct FileSpec {
     pub size: u64,
 }
 
-/// Files being written by this process. The library lock keeps other launchers out.
 static WRITING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 static WRITTEN: Condvar = Condvar::new();
 
-/// The only right to write one file. Dropping it lets the next writer in.
 pub(crate) struct Writer(PathBuf);
 
 impl Drop for Writer {
@@ -70,8 +68,7 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    /// Waits while another task writes this file. Check the file again after
-    /// this returns, since that task may have left the wanted content.
+    /// Check the file again after this returns.
     pub(crate) fn writer(&self, path: &Path) -> Result<Writer> {
         let mut writing = WRITING.lock().unwrap();
         loop {
@@ -79,7 +76,6 @@ impl<'a> Installer<'a> {
             if writing.insert(path.into()) {
                 return Ok(Writer(path.into()));
             }
-            // The timeout only bounds how long a cancellation goes unnoticed.
             let wait = Duration::from_millis(100);
             writing = WRITTEN.wait_timeout(writing, wait).unwrap().0;
         }
@@ -260,7 +256,6 @@ mod tests {
         assert_eq!(peak.into_inner(), 1);
 
         let held = installer.writer(&path)?;
-        // Another file does not wait.
         drop(installer.writer(&path.with_extension("other"))?);
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| installer.writer(&path).is_err());
@@ -275,7 +270,6 @@ mod tests {
     fn a_waiting_consumer_uses_the_published_file() -> Result<()> {
         let path = std::env::temp_dir().join(format!("launcher-fetch-{}", std::process::id()));
         let cancel = AtomicBool::new(false);
-        // Offline proves that the second consumer never downloads.
         let mut installer = Installer::new(&cancel, &|_| {});
         installer.offline = true;
         let spec = FileSpec {

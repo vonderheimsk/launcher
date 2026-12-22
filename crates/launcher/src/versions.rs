@@ -8,7 +8,6 @@ use launcher_core::{
 
 const PAGE: usize = 10;
 
-/// The check whose result may still change the draft.
 struct Check {
     task: TaskId,
     id: String,
@@ -66,7 +65,6 @@ impl Launcher {
         cx.notify();
     }
 
-    /// Its result can no longer change the draft, even if it already arrived.
     pub(super) fn cancel_check(&mut self) {
         if let Some(check) = self.versions.checking.take() {
             self.client.cancel(check.task);
@@ -100,7 +98,6 @@ impl Launcher {
                         picker.page = 0;
                     }
                     Err(Stop::Failed(message)) => picker.error = Some(message),
-                    // The list already shown stays valid.
                     Err(Stop::Canceled) if picker.catalog.is_some() => {}
                     Err(Stop::Canceled) => picker.error = Some(i18n::LOAD_CANCELED.into()),
                 }
@@ -110,7 +107,6 @@ impl Launcher {
         .detach();
     }
 
-    /// Replaces the current check, unless it is already checking this version.
     pub(super) fn check_selection(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         let current = self.versions.checking.as_ref();
         if self.db.is_none() || current.is_some_and(|check| check.id == id) {
@@ -118,7 +114,6 @@ impl Launcher {
         }
         self.cancel_check();
         cx.notify();
-        // The check joins this load, so the screen also receives the list.
         if self.versions.catalog.is_none() {
             self.load_versions(Priority::Explicit, cx);
         }

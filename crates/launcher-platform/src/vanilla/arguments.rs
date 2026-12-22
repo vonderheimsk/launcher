@@ -20,7 +20,6 @@ struct Os {
     version: Option<String>,
 }
 
-// The last matching rule wins. Local profiles enable no optional launch features.
 pub(super) fn allowed(rules: &[Rule]) -> Result<bool> {
     let mut include = rules.is_empty();
     for rule in rules {
@@ -98,7 +97,7 @@ impl Layout {
 }
 
 impl Arguments {
-    // Only expand reviewed templates. Never pass arbitrary catalog strings to Java.
+    // Never pass arbitrary catalog strings to Java.
     pub fn resolve(self) -> Result<Layout> {
         let jvm = flatten(self.jvm)?;
         let heap_dump = jvm.first().is_some_and(|v| v == HEAP_DUMP);

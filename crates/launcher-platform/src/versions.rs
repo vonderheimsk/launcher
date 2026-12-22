@@ -54,7 +54,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
     Ok(manifest.versions)
 }
 
-/// The caller holds the [`Writer`](crate::download::Writer) for `path`.
+/// The caller must hold the `Writer` for `path`.
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension("part");
@@ -72,7 +72,6 @@ fn download(root: &Path, install: &Installer) -> Result<Vec<Entry>> {
     accept(root, &install.metadata(MANIFEST)?)
 }
 
-/// Replaces the saved list only with a valid one.
 fn accept(root: &Path, bytes: &[u8]) -> Result<Vec<Entry>> {
     let entries = parse(bytes)?;
     publish(&root.join(CACHE), bytes)?;
@@ -83,7 +82,6 @@ fn cached(root: &Path) -> Result<Vec<Entry>> {
     parse(&fs::read(root.join(CACHE))?)
 }
 
-/// Mojang's version data, saved in the library folder.
 pub struct MojangVersions {
     pub root: PathBuf,
 }
@@ -124,7 +122,7 @@ fn load(root: &Path, install: &Installer) -> Result<Catalog> {
     })
 }
 
-// Only the validated digest is used as a cache key. Version IDs can contain spaces.
+// Never build paths from version IDs. Use the validated digest.
 pub(super) fn game(root: &Path, id: &str, install: &Installer) -> Result<Vec<u8>> {
     let entries = cached(root).or_else(|_| {
         let _writer = install.writer(&root.join(CACHE))?;
@@ -143,7 +141,6 @@ pub(super) fn game(root: &Path, id: &str, install: &Installer) -> Result<Vec<u8>
         return Ok(bytes);
     }
     let _writer = install.writer(&path)?;
-    // Another task may have saved it while this one waited.
     if let Some(bytes) = saved() {
         return Ok(bytes);
     }
@@ -198,7 +195,6 @@ mod tests {
         assert_eq!(fs::read(root.join(CACHE))?, good);
         let copy = load(&root, &offline)?;
         assert!(copy.cached && copy.versions[0].id == "1.20.6");
-        // Only the list remains. No temporary file is left behind.
         assert_eq!(fs::read_dir(root.join("metadata"))?.count(), 1);
         fs::remove_dir_all(root)?;
         Ok(())
@@ -234,7 +230,6 @@ mod tests {
         let sha1 = Sha1::from(b"game").digest().to_string();
         accept(&root, &manifest("1.20.6", &sha1))?;
         let cancel = AtomicBool::new(false);
-        // Offline proves that the second consumer never downloads.
         let mut install = Installer::new(&cancel, &|_| {});
         install.offline = true;
         let path = root.join(format!("metadata/versions/{sha1}.json"));

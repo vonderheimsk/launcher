@@ -1,4 +1,3 @@
-//! Windows x64 launch preparation for reviewed modern Vanilla templates.
 mod arguments;
 use crate::download::{FileSpec, Installer};
 use crate::endpoints;

@@ -1,7 +1,3 @@
-//! The shared entry point for actions: authorization, then admission, then work.
-//!
-//! The host creates each [`Client`], so a request cannot name its own caller.
-//! Search and version work wait in one [`Queue`]. The host supplies its executor.
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
 use crate::queue::{Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply};
@@ -14,15 +10,13 @@ pub trait Providers: Send + Sync {
     fn search(&self, source: Source, query: &Query) -> Result<Page, SourceError>;
 }
 
-/// Minecraft version data. Every call may block on the network except `listed`.
 pub trait Versions: Send + Sync {
-    /// Whether checking this version can start without loading the list first.
     fn listed(&self, id: &str) -> bool;
     fn load(&self, cancel: &AtomicBool) -> Result<Catalog, String>;
     fn check(&self, id: &str, cancel: &AtomicBool) -> Result<(), String>;
 }
 
-/// The only protected data a search may read. Called after authorization.
+/// Protected data. Read only after authorization.
 pub trait Projects: Send + Sync {
     fn search_context(&self, instance: i64) -> Option<ProjectContext>;
 }
@@ -53,7 +47,6 @@ impl Default for Instances {
 }
 
 impl Grants {
-    /// The person at the window.
     pub fn owner() -> Self {
         Self {
             search: true,
@@ -78,7 +71,6 @@ impl Grants {
         }
     }
 
-    /// Whether this caller may start, see and cancel the work.
     fn covers(&self, work: &Work) -> bool {
         match work {
             Work::Search { scope, .. } => self.allows(*scope),
@@ -111,11 +103,9 @@ impl Sources {
     }
 }
 
-/// One admitted request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttemptId(u64);
 
-/// Input of the `catalog.search` action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Search {
     pub sources: Sources,
@@ -123,13 +113,11 @@ pub struct Search {
     pub scope: Scope,
 }
 
-/// Why a request was not admitted. No attempt exists for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Denied,
     Busy,
     MissingProject,
-    /// The work would wait for itself.
     Cyclic,
 }
 
@@ -157,7 +145,6 @@ pub type SourceResult = Result<Page, SourceError>;
 pub struct Report {
     pub attempt: AttemptId,
     pub caller: String,
-    /// The request as executed, with contextual filters applied.
     pub search: Search,
     pub results: Vec<(Source, SourceResult)>,
     pub outcome: Outcome,
@@ -217,7 +204,6 @@ pub struct Client {
 }
 
 impl Client {
-    /// Admits one attempt with one task per source, or refuses the whole request.
     pub fn submit(
         &self,
         mut search: Search,
@@ -288,7 +274,6 @@ impl Client {
         Ok((Attempt(shared), parts))
     }
 
-    /// Loads the version list. Clients asking at the same time share one download.
     pub fn load_versions(&self, priority: Priority) -> Result<Pending<Arc<Catalog>>, Refusal> {
         let (request, reply) = self.load_request(priority, |value| match value {
             Value::Versions(catalog) => Some(catalog),
@@ -297,7 +282,6 @@ impl Client {
         self.enqueue(vec![request], reply)
     }
 
-    /// Checks one version, after the list when this machine has none yet.
     pub fn check_version(&self, id: &str, priority: Priority) -> Result<Pending<()>, Refusal> {
         let work = Work::CheckVersion(id.into());
         if !self.grants.covers(&work) {
@@ -336,7 +320,6 @@ impl Client {
         )
     }
 
-    /// One shareable, cancelable request and where its result arrives.
     fn request<T: Send + 'static>(
         &self,
         work: Work,
@@ -372,7 +355,6 @@ impl Client {
         (request, reply)
     }
 
-    /// The last request of the batch is the one the caller asked for.
     fn enqueue<T>(
         &self,
         batch: Vec<Request<Value>>,
@@ -391,9 +373,7 @@ impl Client {
         Ok(Pending { task, reply })
     }
 
-    /// Authorizes and lists work run by the host, such as game setup. The host
-    /// starts nothing on a refusal. Search and version work is refused here
-    /// because only the queue bounds it.
+    /// Search and version work must go through the queue.
     pub fn track(&self, work: Work, cancel: Option<Arc<AtomicBool>>) -> Result<Tracked, Refusal> {
         let hosted = matches!(work, Work::Prepare { .. } | Work::Game { .. });
         if !hosted || !self.grants.covers(&work) {
@@ -406,12 +386,10 @@ impl Client {
             .start(&self.caller, work, None, State::Running, control))
     }
 
-    /// A snapshot of the work this caller may see, oldest first.
     pub fn tasks(&self) -> Vec<Task> {
         self.inner.board.snapshot(|work| self.grants.covers(work))
     }
 
-    /// Follows changes to the work this caller may see.
     pub fn changes(&self) -> Changes {
         Changes {
             client: self.clone(),
@@ -419,8 +397,6 @@ impl Client {
         }
     }
 
-    /// Stops a cancelable task. Version work ends at once. Work run by the
-    /// host ends when its producer does.
     pub fn cancel(&self, task: TaskId) -> bool {
         let covers = |work: &Work| self.grants.covers(work);
         match self.inner.board.control(task, covers) {
@@ -434,23 +410,19 @@ impl Client {
     }
 }
 
-/// Accepted work: its task, and where its result arrives.
 pub struct Pending<T> {
     pub task: TaskId,
     pub reply: Reply<Result<T, Stop>>,
 }
 
-/// One source of an attempt and where its result arrives.
 pub type Part = (Source, Reply<SourceResult>);
 
-/// Tells a reader when to take a new [`Client::tasks`] snapshot.
 pub struct Changes {
     client: Client,
     seen: u64,
 }
 
 impl Changes {
-    /// Waits without polling. Changes missed since the last call resolve it at once.
     pub async fn next(&mut self) {
         let Client { inner, grants, .. } = &self.client;
         inner
@@ -475,7 +447,6 @@ impl Attempt {
         self.0.id
     }
 
-    /// Set once, when every part has ended.
     pub fn report(&self) -> Option<&Report> {
         self.0.report.get()
     }
@@ -513,15 +484,12 @@ mod tests {
 
     type Job = Box<dyn FnOnce() + Send>;
 
-    /// Records calls. Started jobs wait in `jobs` until a test runs them.
     #[derive(Clone, Default)]
     struct Spy {
         searches: Arc<AtomicUsize>,
         reads: Arc<AtomicUsize>,
         jobs: Arc<Mutex<VecDeque<Job>>>,
-        /// Version calls in the order they ran.
         ran: Arc<Mutex<Vec<String>>>,
-        /// No list on disk.
         unlisted: Arc<AtomicBool>,
         offline: Arc<AtomicBool>,
     }
@@ -645,7 +613,6 @@ mod tests {
             let refused = client.submit(search(Sources::All, scope), Explicit);
             assert_eq!(refused.err(), Some(Refusal::Denied));
         }
-        // Neither client may use versions, so not even the disk is read.
         let refused = b_only.check_version("1.20.6", Explicit).err();
         assert_eq!(refused, Some(Refusal::Denied));
         let refused = b_only.load_versions(Explicit).err();
@@ -660,7 +627,6 @@ mod tests {
         let spy = Spy::default();
         let coordinator = spy.coordinator(2, 0);
         let client = coordinator.client("test", only(&[2, 3]));
-        // The missing instance gives its room back.
         for reads in 1..=2 {
             let missing = client.submit(search(Sources::All, Scope::Instance(3)), Explicit);
             assert_eq!(missing.err(), Some(Refusal::MissingProject));
@@ -687,11 +653,9 @@ mod tests {
         let (first, _) = both(Scope::Global).unwrap();
         client.check_version("1.20.6", Explicit).unwrap();
         let reads = spy.counts();
-        // One running, two waiting. Nothing else fits, not even one source.
         assert_eq!(both(Scope::Instance(2)).err(), Some(Refusal::Busy));
         assert_eq!(client.load_versions(Explicit).err(), Some(Refusal::Busy));
         assert_eq!((spy.counts(), client.tasks().len()), (reads, 3));
-        // Joining known work takes no room.
         client.check_version("1.20.6", Explicit).unwrap();
         spy.step();
         assert!(client.load_versions(Explicit).is_ok());
@@ -711,7 +675,6 @@ mod tests {
         }
         let mut order = vec![];
         for n in 0..12 {
-            // A click arrives before every free slot.
             client.check_version(&format!("{n}"), Explicit).unwrap();
             assert_eq!(spy.started(), 1);
             spy.step();
@@ -734,7 +697,6 @@ mod tests {
         client.load_versions(Automatic).unwrap();
         spy.unlisted.store(true, Ordering::SeqCst);
         client.check_version("click", Explicit).unwrap();
-        // The check joined the waiting load instead of listing another one.
         assert_eq!(client.tasks().len(), 4);
         spy.run_all();
         assert_eq!(spy.ran().join(" "), "first list click auto");
@@ -773,7 +735,6 @@ mod tests {
         assert_eq!(states(&client), [State::Running, State::Queued]);
         assert!(client.cancel(waiting.task) && client.cancel(running.task));
         assert_eq!(states(&client), [State::Canceled, State::Canceled]);
-        // The open call keeps its slot, and a new request does not join it.
         let again = client.check_version("1.20.6", Explicit).unwrap();
         assert_eq!(spy.started(), 1);
         assert_eq!(client.tasks()[2].state, State::Queued);
@@ -794,7 +755,6 @@ mod tests {
         assert_eq!(check.reply.wait(), Ok(()));
         assert_eq!(spy.ran(), ["list", "1.20.6"]);
 
-        // Canceling the list alone keeps it running for the check.
         let list = client.load_versions(Explicit).unwrap();
         let check = client.check_version("1.20.6", Explicit).unwrap();
         assert!(client.cancel(list.task));
@@ -802,7 +762,6 @@ mod tests {
         assert_eq!(check.reply.wait(), Ok(()));
         assert_eq!(spy.ran(), ["list", "1.20.6"]);
 
-        // A failed list fails the check with its reason and nothing else.
         spy.offline.store(true, Ordering::SeqCst);
         let check = client.check_version("1.20.6", Explicit).unwrap();
         let (other, _) = client
@@ -818,7 +777,6 @@ mod tests {
         let failed = State::Failed("offline".into());
         assert_eq!(states(&client).iter().filter(|s| **s == failed).count(), 2);
 
-        // Retry is new work.
         spy.offline.store(false, Ordering::SeqCst);
         let retry = client.check_version("1.20.6", Explicit).unwrap();
         assert_ne!(retry.task, check.task);
@@ -851,7 +809,6 @@ mod tests {
         let (dropped, _) = client
             .submit(search(Sources::All, Scope::Global), Explicit)
             .unwrap();
-        // The host drops each job without running it.
         for _ in 0..2 {
             let job = spy.jobs.lock().unwrap().pop_front();
             drop(job.unwrap());
@@ -989,7 +946,6 @@ mod tests {
             instance: 2,
             name: "x".into(),
         };
-        // Changes made while nobody waits still arrive, once.
         let task = window.track(prepare, None).unwrap();
         task.progress("Assets", 1, 2);
         assert!(ready() && !ready());
@@ -1004,7 +960,6 @@ mod tests {
         let (attempt, mut parts) = client
             .submit(search(Sources::All, Scope::Global), Explicit)
             .unwrap();
-        // The second source answers first and the first is still pending.
         let second = spy.jobs.lock().unwrap().pop_back().unwrap();
         second();
         assert!(parts.pop().unwrap().1.wait().is_err());

@@ -1,4 +1,3 @@
-//! The task summary and list shown on every screen.
 use super::*;
 use gpui::{Div, Stateful, Window};
 use gpui_component::Sizable;
@@ -14,8 +13,6 @@ pub(super) fn bind_keys(cx: &mut gpui::App) {
     ]);
 }
 
-/// Runs one Play on a worker thread and records every outcome there, so a
-/// slow window cannot merge them. `setup` ends when the game starts.
 pub(super) fn track_play(
     client: &Client,
     game: Work,
@@ -52,7 +49,7 @@ pub(super) fn track_play(
             end_setup(State::Succeeded);
             Progress::Finished
         }
-        // A cancel that arrives after launch does not explain a game failure.
+        // A late cancel does not explain a game failure.
         Err(_) if !started && cancel.load(Ordering::Relaxed) => {
             end_setup(State::Canceled);
             Progress::Canceled
@@ -99,7 +96,6 @@ fn status(task: &Task) -> (String, u32) {
 }
 
 impl Launcher {
-    /// Focus follows the list so that Tab reaches it before the covered screen.
     pub(super) fn toggle_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tasks_open = !self.tasks_open;
         let focus = if self.tasks_open {
@@ -111,7 +107,6 @@ impl Launcher {
         cx.notify();
     }
 
-    /// The one control that opens the list, placed in the header or the bottom bar.
     pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
         let tasks = self.client.tasks();
         let count = |of: fn(&State) -> bool| tasks.iter().filter(|t| of(&t.state)).count();
@@ -147,7 +142,6 @@ impl Launcher {
             .child(self.task_summary(cx))
     }
 
-    /// Drawn over the current screen so opening it does not squeeze the content.
     pub(super) fn task_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let top = self.tasks_top;
         let tasks = self.client.tasks();
@@ -249,14 +243,12 @@ impl Launcher {
             )
     }
 
-    /// Repeating is offered only while its result still has somewhere to go.
     pub(super) fn can_retry(&self, work: &Work) -> bool {
         match work {
             Work::Search { .. } => self.discover.can_retry(work),
             Work::LoadVersions => self.versions.can_load(),
             Work::CheckVersion(_) => self.form.is_some() && self.versions.can_check(),
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
-                // Editing and playing stay exclusive, as in the library.
                 self.job.is_none()
                     && self.form.is_none()
                     && self

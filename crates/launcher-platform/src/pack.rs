@@ -1,4 +1,4 @@
-//! Reference pack only. Every executable input is pinned to the reviewed plan.
+//! Every executable input is pinned to the reviewed plan.
 use crate::download::{FileSpec, Installer};
 use anyhow::{Context, Result, ensure};
 use launcher_core::i18n;
@@ -60,7 +60,6 @@ fn checked(path: &Path, sha1: &str) -> Result<Vec<u8>> {
 
 fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
     let dest = dir.join("mods");
-    // The verified store and committed plan allow a fresh stage after interruption.
     if !dest.try_exists()? {
         let stage = dir.join(format!(
             ".mods-{}-{}",

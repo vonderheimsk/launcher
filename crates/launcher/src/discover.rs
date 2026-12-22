@@ -73,7 +73,6 @@ impl Discover {
             feeds: Default::default(),
         }
     }
-    /// The source of this search, while it still matches what Discover shows.
     fn retry_slot(&self, work: &Work) -> Option<usize> {
         let Work::Search { source, query, .. } = work else {
             return None;
@@ -120,7 +119,6 @@ impl Launcher {
         self.refresh_catalog(cx);
     }
 
-    /// Results stay valid when only the visible source changes.
     fn select_source(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
         self.discover.source = source;
         if self.restart_query(cx) {
@@ -130,7 +128,6 @@ impl Launcher {
         }
     }
 
-    /// Takes the typed text and the first page. Returns whether the query changed.
     fn restart_query(&mut self, cx: &mut Context<Self>) -> bool {
         let d = &mut self.discover;
         let query = Query {
@@ -150,7 +147,6 @@ impl Launcher {
         self.fetch_catalog(Priority::Explicit, cx);
     }
 
-    // One in-flight request per source. Coalesce intermediate changes to the latest query.
     fn fetch_catalog(&mut self, priority: Priority, cx: &mut Context<Self>) {
         cx.notify();
         let d = &self.discover;
@@ -184,7 +180,6 @@ impl Launcher {
                         let _ = this.update(cx, |app, cx| {
                             let d = &mut app.discover;
                             d.feeds[i].finish(&d.query, result);
-                            // Runs again only for a query changed meanwhile.
                             app.fetch_catalog(Priority::Explicit, cx);
                         });
                     })
@@ -488,7 +483,6 @@ fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
 
 #[cfg(test)]
 impl Launcher {
-    /// Fills both feeds, then narrows and widens the source.
     pub(super) fn check_source_switch(&mut self, cx: &mut Context<Self>) {
         let page = Page {
             items: vec![],

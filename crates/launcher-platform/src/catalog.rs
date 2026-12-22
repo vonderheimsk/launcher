@@ -8,8 +8,6 @@ const LIMIT: usize = 10;
 const INVALID: SourceError = SourceError::InvalidResponse;
 const MISSING: SourceError = SourceError::MissingKey;
 
-/// The public Modrinth and CurseForge catalogs.
-/// Keeps one agent, so nearby searches reuse the connection.
 pub struct PublicCatalogs(ureq::Agent);
 
 impl Default for PublicCatalogs {
@@ -286,7 +284,6 @@ mod tests {
         let versions = crate::versions::MojangVersions {
             root: "unused".into(),
         };
-        // Each job runs on the calling thread.
         Coordinator::new(providers, versions, NoRead, limits, Box::new(|job| job()))
     }
 
@@ -407,7 +404,6 @@ mod tests {
                 .unwrap();
             let shown: Vec<_> = parts.into_iter().map(|(_, reply)| reply.wait()).collect();
             let report = attempt.report().unwrap();
-            // What the window receives per source is what the report holds.
             assert!(shown.iter().eq(report.results.iter().map(|(_, r)| r)));
             (report.results.clone(), report.outcome)
         };
@@ -437,7 +433,6 @@ mod tests {
         assert_eq!(second[1].1, Err(SourceError::Unreachable));
     }
 
-    /// Prints what the action returns, to compare with the window.
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_action() {

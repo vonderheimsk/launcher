@@ -38,14 +38,13 @@ const PANEL: u32 = 0x18181b;
 const LINE: u32 = 0x2c2c31;
 const MUTED: u32 = 0xa1a1aa;
 const MINT: u32 = 0x53e4a0;
-/// Shared by searches and version work. Test limits until P05 is measured.
+/// Test limits until P05 is measured.
 const LIMITS: Limits = Limits {
     running: 4,
     waiting: 16,
     passes: 4,
 };
 
-/// The window has no contextual search yet. A04 adds the library reader.
 struct NoProjectReader;
 
 impl Projects for NoProjectReader {
@@ -75,7 +74,6 @@ struct Launcher {
     items: Vec<Instance>,
     form: Option<Form>,
     message: String,
-    /// The setup task of the current Play, until its game exits.
     job: Option<TaskId>,
     running: bool,
     error: bool,
@@ -96,7 +94,6 @@ impl Launcher {
         let executor = cx.background_executor().clone();
         let coordinator = Coordinator::new(
             PublicCatalogs::default(),
-            // Without a library folder the window never asks for versions.
             MojangVersions {
                 root: data.clone().unwrap_or_default(),
             },
@@ -123,7 +120,7 @@ impl Launcher {
             error: false,
         };
         app.focus.focus(window, cx);
-        // Shortcuts reach the window only through a focused element on screen.
+        // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
             let focus = if app.tasks_open {
                 &app.tasks_focus
@@ -134,7 +131,6 @@ impl Launcher {
             window.defer(cx, |window, _| window.refresh());
         })
         .detach();
-        // Any client may start work. A burst of progress redraws at most ten times a second.
         let mut changes = app.client.changes();
         cx.spawn(async move |this, cx| {
             loop {
@@ -299,7 +295,6 @@ impl Launcher {
                 {
                     break;
                 }
-                // Coalesces rapid progress. Waiting for the game to exit costs nothing.
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
@@ -523,13 +518,11 @@ impl Render for Launcher {
                 if app.tasks_open {
                     app.toggle_tasks(window, cx);
                 } else {
-                    // Menus and inputs also use Escape.
                     cx.propagate();
                 }
             }))
             .child(self.header(cx))
             .child(screen)
-            // Outside `screen`, so the task list never covers it.
             .when(!self.message.is_empty(), |el| {
                 el.child(
                     h_flex()

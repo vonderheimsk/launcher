@@ -1,4 +1,3 @@
-//! Download locations owned by the launcher. Other URLs come from verified manifests.
 use crate::download::FileSpec;
 use launcher_core::metadata::GAME_VERSION;
 

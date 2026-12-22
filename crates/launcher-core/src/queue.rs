@@ -1,7 +1,3 @@
-//! Bounded in-memory scheduling: order, dependencies, shared work and cancellation.
-//!
-//! Blocking work runs through the host's executor. Nothing here waits, so cancel
-//! and new requests stay available while every slot is busy.
 use crate::coordinator::Refusal;
 use crate::i18n;
 use crate::tasks::{TaskId, Tracked, Work};
@@ -11,26 +7,21 @@ use std::sync::{
 };
 use std::task::{Context, Poll, Waker};
 
-/// Runs a blocking job away from the caller's thread.
 pub type Spawn = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub running: usize,
     pub waiting: usize,
-    /// Later clicks that may start before a waiting automatic task.
     pub passes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// Work that a screen starts by itself.
     Automatic,
-    /// Work that someone asked for.
     Explicit,
 }
 
-/// Why accepted work gave no result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
     Failed(String),
@@ -40,33 +31,26 @@ pub enum Stop {
 pub(crate) type Run<T> = Box<dyn FnOnce(&AtomicBool) -> Result<T, String> + Send>;
 type Notify<T> = Box<dyn FnOnce(Tracked, Result<T, Stop>) + Send>;
 
-/// One consumer of a job. Consumers do not learn about each other.
 pub(crate) struct Subscriber<T> {
     pub task: Tracked,
     pub notify: Notify<T>,
 }
 
 pub(crate) struct Request<T> {
-    /// Compatible requests share one job under this key.
     pub key: Option<Work>,
-    /// Exists only for others in the batch. It joins known work without a new task.
     pub support: bool,
     pub priority: Priority,
-    /// Positions in the same batch that must succeed first.
     pub after: Vec<usize>,
     pub run: Run<T>,
-    /// Called once the batch is admitted.
     pub subscribe: Box<dyn FnOnce() -> Subscriber<T>>,
 }
 
 struct Job<T> {
-    /// Also the arrival order.
     id: u64,
     key: Option<Work>,
     priority: Priority,
     passed: usize,
     after: Vec<u64>,
-    /// Taken when the job starts.
     run: Option<Run<T>>,
     cancel: Arc<AtomicBool>,
     subscribers: Vec<Subscriber<T>>,
@@ -80,7 +64,7 @@ impl<T> Job<T> {
 
 struct Jobs<T> {
     last: u64,
-    /// Occupied slots, including canceled jobs that have not returned yet.
+    /// Includes canceled jobs that have not returned yet.
     running: usize,
     reserved: usize,
     list: Vec<Job<T>>,
@@ -106,7 +90,6 @@ struct Start<T> {
     cancel: Arc<AtomicBool>,
 }
 
-/// Room for requests that need a protected read before they can be described.
 pub(crate) struct Room<T> {
     queue: Queue<T>,
     count: usize,
@@ -114,7 +97,7 @@ pub(crate) struct Room<T> {
 
 impl<T> Drop for Room<T> {
     fn drop(&mut self) {
-        // `submit` empties the room while it holds the lock.
+        // `submit` empties the room under the lock.
         if self.count > 0 {
             self.queue.0.jobs.lock().unwrap().reserved -= self.count;
         }
@@ -145,7 +128,6 @@ impl<T: Clone + Send + 'static> Queue<T> {
         })
     }
 
-    /// Admits the whole batch or nothing. Returns the task of each request.
     pub fn submit(
         &self,
         batch: Vec<Request<T>>,
@@ -209,7 +191,6 @@ impl<T: Clone + Send + 'static> Queue<T> {
                 });
             }
         }
-        // A prerequisite cannot wait behind work that its dependent would pass.
         for id in first + 1..=last {
             let Some(job) = jobs.get(id) else { continue };
             let priority = job.priority;
@@ -219,7 +200,6 @@ impl<T: Clone + Send + 'static> Queue<T> {
         Ok(tasks)
     }
 
-    /// Ends this consumer at once. The job stops when nobody else needs it.
     pub fn cancel(&self, task: TaskId) -> bool {
         let mut jobs = self.0.jobs.lock().unwrap();
         let found = jobs.list.iter_mut().find_map(|job| {
@@ -238,7 +218,6 @@ impl<T: Clone + Send + 'static> Queue<T> {
     fn finish(&self, id: u64, result: Result<T, String>) {
         let mut jobs = self.0.jobs.lock().unwrap();
         let mut ended = vec![];
-        // A canceled job has already left the list.
         if let Some(job) = jobs.take(id) {
             ended.extend(job.subscribers);
             match &result {
@@ -250,8 +229,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
             }
         }
         drop(jobs);
-        // Outcomes come before the next start, so the list never shows more
-        // running work than there are slots.
+        // Notify first, so the list never exceeds the slot limit.
         for subscriber in ended {
             let result = result.clone().map_err(Stop::Failed);
             (subscriber.notify)(subscriber.task, result);
@@ -261,7 +239,6 @@ impl<T: Clone + Send + 'static> Queue<T> {
         self.dispatch(jobs);
     }
 
-    /// Fills the free slots, then starts the work after releasing the lock.
     fn dispatch(&self, mut jobs: MutexGuard<Jobs<T>>) {
         let mut starts = vec![];
         while jobs.running < self.0.limits.running
@@ -285,12 +262,10 @@ impl<T: Clone + Send + 'static> Queue<T> {
 }
 
 impl Limits {
-    /// `ready` of the `new` jobs could start now if a slot is free.
     fn admit<T>(&self, jobs: &Jobs<T>, new: usize, ready: usize) -> Result<(), Refusal> {
         let queued = jobs.list.iter().filter(|j| j.run.is_some()).count();
         let free = self.running.saturating_sub(jobs.running);
         let starting = free.min(jobs.reserved + ready);
-        // Joining work already accepted takes no room.
         if new > 0 && queued + jobs.reserved + new - starting > self.waiting {
             return Err(Refusal::Busy);
         }
@@ -352,7 +327,6 @@ impl<T> Jobs<T> {
         })
     }
 
-    /// Drops a job without consumers, then whatever only it needed.
     fn release(&mut self, id: u64) {
         if self.list.iter().any(|j| j.after.contains(&id)) {
             return;
@@ -380,7 +354,7 @@ impl<T> Jobs<T> {
     }
 }
 
-/// A started job. Dropping it unfinished, as in a panic, still frees the slot.
+/// Dropping it unfinished still frees the slot.
 struct Slot<T: Clone + Send + 'static> {
     queue: Option<Queue<T>>,
     id: u64,
@@ -404,7 +378,6 @@ impl<T: Clone + Send + 'static> Drop for Slot<T> {
 
 fn cyclic<T>(batch: &[Request<T>]) -> bool {
     let mut done = vec![false; batch.len()];
-    // Each round settles what depends only on settled requests.
     for _ in 0..batch.len() {
         for (i, request) in batch.iter().enumerate() {
             done[i] |= request
@@ -421,7 +394,6 @@ struct Cell<T> {
     ready: Condvar,
 }
 
-/// The result of accepted work. Dropping it does not cancel the work.
 pub struct Reply<T>(Arc<Cell<T>>);
 
 pub(crate) struct Answer<T>(Arc<Cell<T>>);
@@ -449,7 +421,6 @@ impl<T> Answer<T> {
 }
 
 impl<T> Reply<T> {
-    /// Blocks until the work ends, for clients without an async executor.
     pub fn wait(self) -> T {
         let mut cell = self.0.value.lock().unwrap();
         loop {

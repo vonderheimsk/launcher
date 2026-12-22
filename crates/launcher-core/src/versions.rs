@@ -58,7 +58,6 @@ pub struct Version {
 #[derive(Clone, Debug)]
 pub struct Catalog {
     pub versions: Vec<Version>,
-    /// Read from disk because the refresh failed.
     pub cached: bool,
 }
 

@@ -19,7 +19,6 @@ impl launcher_core::coordinator::Providers for NoProviders {
     }
 }
 
-/// Version data whose checks end only after `open` is set.
 #[derive(Clone, Default)]
 struct Gate {
     open: Arc<AtomicBool>,
@@ -53,7 +52,6 @@ fn client(versions: Gate) -> Client {
         .client("window", Grants::owner())
 }
 
-/// Runs one Play and returns the task states and the last progress sent.
 fn play(started: bool, cancel: bool, result: Result<(), String>) -> (Vec<(Work, State)>, Progress) {
     let client = client(Gate::default());
     let name = String::from("A");
@@ -88,7 +86,6 @@ fn play_outcomes_do_not_depend_on_the_window() {
     let state = |list: &[(Work, State)]| list.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>();
     let error = State::Failed("exit 1".into());
 
-    // A game that dies at once, even after a late cancel, is a game failure.
     for cancel in [false, true] {
         let (list, last) = play(true, cancel, failed());
         assert_eq!(state(&list), [State::Succeeded, error.clone()]);
@@ -130,7 +127,6 @@ fn focus_in(window: AnyWindowHandle, context: &str, cx: &mut AsyncApp) -> bool {
         .unwrap()
 }
 
-/// Leaving or filtering Versions ends the check, and its late result is discarded.
 async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mut AsyncApp) {
     let gate = Gate::default();
     let draft = |app: &Launcher| app.form.as_ref().unwrap().config.minecraft.clone();
@@ -158,7 +154,6 @@ async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &m
 
     select("1.20.6", cx);
     view.update(cx, |app, _| {
-        // What Back does.
         app.cancel_check();
         app.versions.open = false;
     });
@@ -173,7 +168,6 @@ async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &m
         assert_eq!(states, expected);
     });
 
-    // The query ends as it began, and the check is still over.
     gate.open.store(false, Ordering::Relaxed);
     select("1.20.6", cx);
     window
@@ -195,7 +189,6 @@ async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &m
     });
 }
 
-/// Drives the real view in a hidden window. The library is created beside the test binary.
 #[test]
 #[ignore = "Requires a Windows desktop session"]
 fn keyboard_and_retry_guards() {
@@ -224,7 +217,6 @@ fn keyboard_and_retry_guards() {
                 name: "A".into(),
             };
 
-            // Playing from the list waits until the form closes.
             window
                 .update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
@@ -239,7 +231,6 @@ fn keyboard_and_retry_guards() {
                 .unwrap();
             settle(window, cx).await;
 
-            // Closing the form removes the focused input. Shortcuts keep working.
             view.update(cx, |app, cx| {
                 app.form = None;
                 assert!(app.can_retry(&retry));
@@ -253,7 +244,6 @@ fn keyboard_and_retry_guards() {
 
             view.update(cx, |app, cx| app.check_source_switch(cx));
 
-            // Escape closes a filter menu. `open` alone starts no request.
             view.update(cx, |app, cx| {
                 app.discover.open = true;
                 cx.notify();

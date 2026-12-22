@@ -1,6 +1,5 @@
 use gpui::{Bounds, IntoElement, Styled, canvas, fill, point, px, rgb, size};
 
-// Draw the same original landscape at card and welcome-panel sizes.
 pub fn landscape(seed: usize) -> impl IntoElement {
     canvas(
         |_, _, _| (),
