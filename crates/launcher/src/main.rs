@@ -21,9 +21,10 @@ use launcher_core::{
     config::Configuration,
     coordinator::{Client, Coordinator, Grants, ProjectContext, Projects},
     i18n, metadata,
+    queue::{Limits, Priority},
     tasks::{State, TaskId, Work},
 };
-use launcher_platform::{Library, catalog::PublicCatalogs};
+use launcher_platform::{Library, catalog::PublicCatalogs, versions::MojangVersions};
 use std::{
     sync::{
         Arc,
@@ -37,8 +38,12 @@ const PANEL: u32 = 0x18181b;
 const LINE: u32 = 0x2c2c31;
 const MUTED: u32 = 0xa1a1aa;
 const MINT: u32 = 0x53e4a0;
-/// Provider calls admitted at once. A test limit until P05 is measured.
-const SEARCH_CAPACITY: usize = 4;
+/// Shared by searches and version work. Test limits until P05 is measured.
+const LIMITS: Limits = Limits {
+    running: 4,
+    waiting: 16,
+    passes: 4,
+};
 
 /// The window has no contextual search yet. A04 adds the library reader.
 struct NoProjectReader;
@@ -85,8 +90,20 @@ impl Launcher {
             }
         })
         .detach();
-        let coordinator =
-            Coordinator::new(PublicCatalogs::default(), NoProjectReader, SEARCH_CAPACITY);
+        let data = std::env::current_exe()
+            .map(|p| p.with_file_name("data"))
+            .map_err(|e| e.to_string());
+        let executor = cx.background_executor().clone();
+        let coordinator = Coordinator::new(
+            PublicCatalogs::default(),
+            // Without a library folder the window never asks for versions.
+            MojangVersions {
+                root: data.clone().unwrap_or_default(),
+            },
+            NoProjectReader,
+            LIMITS,
+            Box::new(move |job| executor.spawn(async move { job() }).detach()),
+        );
         let mut app = Self {
             client: coordinator.client("window", Grants::owner()),
             focus: cx.focus_handle(),
@@ -131,10 +148,7 @@ impl Launcher {
             }
         })
         .detach();
-        let result = std::env::current_exe()
-            .map(|p| p.with_file_name("data"))
-            .map_err(|e| e.to_string())
-            .and_then(|path| Library::open(&path).map_err(|e| format!("{e:#}")));
+        let result = data.and_then(|path| Library::open(&path).map_err(|e| format!("{e:#}")));
         match result {
             Ok(db) => match db.list() {
                 Ok(items) => {

@@ -4,10 +4,14 @@ use launcher_core::i18n;
 use serde::Deserialize;
 use sha1_smol::Sha1;
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        Condvar, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -16,6 +20,20 @@ pub struct FileSpec {
     pub url: String,
     pub sha1: String,
     pub size: u64,
+}
+
+/// Files being written by this process. The library lock keeps other launchers out.
+static WRITING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+static WRITTEN: Condvar = Condvar::new();
+
+/// The only right to write one file. Dropping it lets the next writer in.
+pub(crate) struct Writer(PathBuf);
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITING.lock().unwrap().remove(&self.0);
+        WRITTEN.notify_all();
+    }
 }
 
 pub struct Installer<'a> {
@@ -50,6 +68,21 @@ impl<'a> Installer<'a> {
     pub fn check(&self) -> Result<()> {
         ensure!(!self.cancel.load(Relaxed), i18n::SETUP_CANCELED);
         Ok(())
+    }
+
+    /// Waits while another task writes this file. Check the file again after
+    /// this returns, since that task may have left the wanted content.
+    pub(crate) fn writer(&self, path: &Path) -> Result<Writer> {
+        let mut writing = WRITING.lock().unwrap();
+        loop {
+            self.check()?;
+            if writing.insert(path.into()) {
+                return Ok(Writer(path.into()));
+            }
+            // The timeout only bounds how long a cancellation goes unnoticed.
+            let wait = Duration::from_millis(100);
+            writing = WRITTEN.wait_timeout(writing, wait).unwrap().0;
+        }
     }
 
     pub(crate) fn metadata(&self, url: &str) -> Result<Vec<u8>> {
@@ -88,6 +121,10 @@ impl<'a> Installer<'a> {
     }
 
     fn fetch(&self, path: &Path, spec: &FileSpec) -> Result<()> {
+        if self.verified(path, spec)? {
+            return Ok(());
+        }
+        let _writer = self.writer(path)?;
         if self.verified(path, spec)? {
             return Ok(());
         }
@@ -198,6 +235,63 @@ mod tests {
         installer.fetch(&path, &spec)?;
         cancel.store(true, Relaxed);
         assert!(installer.fetch(&path, &spec).is_err());
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn one_writer_per_file_and_waiting_can_be_canceled() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("launcher-writer-{}", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        let installer = Installer::new(&cancel, &|_| {});
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        let _writer = installer.writer(&path).unwrap();
+                        peak.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                        std::thread::yield_now();
+                        now.fetch_sub(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(peak.into_inner(), 1);
+
+        let held = installer.writer(&path)?;
+        // Another file does not wait.
+        drop(installer.writer(&path.with_extension("other"))?);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| installer.writer(&path).is_err());
+            cancel.store(true, Relaxed);
+            assert!(waiting.join().unwrap());
+        });
+        drop(held);
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_consumer_uses_the_published_file() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("launcher-fetch-{}", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        // Offline proves that the second consumer never downloads.
+        let mut installer = Installer::new(&cancel, &|_| {});
+        installer.offline = true;
+        let spec = FileSpec {
+            url: "invalid".into(),
+            size: 3,
+            sha1: Sha1::from(b"new").digest().to_string(),
+        };
+        let writer = installer.writer(&path)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let second = scope.spawn(|| installer.fetch(&path, &spec));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!second.is_finished());
+            fs::write(&path, b"new")?;
+            drop(writer);
+            second.join().unwrap()
+        })?;
         fs::remove_file(path)?;
         Ok(())
     }

@@ -273,8 +273,23 @@ mod tests {
     use super::*;
     use launcher_core::catalog::projects;
     use launcher_core::coordinator::{
-        Coordinator, Grants, Outcome, Part, ProjectContext, Projects, Scope, Search, Sources,
+        Coordinator, Grants, Outcome, ProjectContext, Projects, Scope, Search, Sources,
     };
+    use launcher_core::queue::{Limits, Priority};
+
+    fn coordinator(providers: impl Providers + 'static) -> Coordinator {
+        let limits = Limits {
+            running: 2,
+            waiting: 0,
+            passes: 1,
+        };
+        let versions = crate::versions::MojangVersions {
+            root: "unused".into(),
+        };
+        // Each job runs on the calling thread.
+        Coordinator::new(providers, versions, NoRead, limits, Box::new(|job| job()))
+    }
+
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_pagination() {
@@ -374,20 +389,23 @@ mod tests {
 
     #[test]
     fn catalog_action_matches_between_clients() {
-        let coordinator = Coordinator::new(Recorded, NoRead, 2);
+        let coordinator = coordinator(Recorded);
         let run = |caller: &str, grants: Grants, page| {
             let (attempt, parts) = coordinator
                 .client(caller, grants)
-                .submit(Search {
-                    sources: Sources::All,
-                    scope: Scope::Global,
-                    query: Query {
-                        page,
-                        ..Query::default()
+                .submit(
+                    Search {
+                        sources: Sources::All,
+                        scope: Scope::Global,
+                        query: Query {
+                            page,
+                            ..Query::default()
+                        },
                     },
-                })
+                    Priority::Explicit,
+                )
                 .unwrap();
-            let shown: Vec<_> = parts.into_iter().map(Part::run).collect();
+            let shown: Vec<_> = parts.into_iter().map(|(_, reply)| reply.wait()).collect();
             let report = attempt.report().unwrap();
             // What the window receives per source is what the report holds.
             assert!(shown.iter().eq(report.results.iter().map(|(_, r)| r)));
@@ -423,20 +441,22 @@ mod tests {
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_action() {
-        let coordinator = Coordinator::new(PublicCatalogs::default(), NoRead, 2);
-        let (attempt, parts) = coordinator
+        let coordinator = coordinator(PublicCatalogs::default());
+        let (attempt, _) = coordinator
             .client("test", Grants::owner())
-            .submit(Search {
-                sources: Sources::All,
-                scope: Scope::Global,
-                query: Query {
-                    text: std::env::var("CATALOG_QUERY").unwrap_or_default(),
-                    version: Some("1.21.1".into()),
-                    ..Query::default()
+            .submit(
+                Search {
+                    sources: Sources::All,
+                    scope: Scope::Global,
+                    query: Query {
+                        text: std::env::var("CATALOG_QUERY").unwrap_or_default(),
+                        version: Some("1.21.1".into()),
+                        ..Query::default()
+                    },
                 },
-            })
+                Priority::Explicit,
+            )
             .unwrap();
-        parts.into_iter().for_each(|p| drop(p.run()));
         let report = attempt.report().unwrap();
         println!("outcome {:?}", report.outcome);
         for (source, result) in &report.results {

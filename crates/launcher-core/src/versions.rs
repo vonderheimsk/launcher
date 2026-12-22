@@ -55,6 +55,13 @@ pub struct Version {
     pub kind: Kind,
 }
 
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    pub versions: Vec<Version>,
+    /// Read from disk because the refresh failed.
+    pub cached: bool,
+}
+
 impl Version {
     pub fn matches(&self, lowercase: &str, kind: Option<Kind>) -> bool {
         kind.is_none_or(|k| k == self.kind) && self.id.to_ascii_lowercase().contains(lowercase)

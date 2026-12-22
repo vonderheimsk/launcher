@@ -1,6 +1,10 @@
 use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};
-use launcher_core::{coordinator::SourceResult, tasks::State};
+use launcher_core::{
+    coordinator::{SourceResult, Versions},
+    tasks::State,
+    versions::{Catalog, Kind, Version},
+};
 use std::{cell::RefCell, rc::Rc, sync::Mutex};
 
 struct NoProviders;
@@ -15,10 +19,43 @@ impl launcher_core::coordinator::Providers for NoProviders {
     }
 }
 
+/// Version data whose checks end only after `open` is set.
+#[derive(Clone, Default)]
+struct Gate {
+    open: Arc<AtomicBool>,
+}
+
+impl Versions for Gate {
+    fn listed(&self, _: &str) -> bool {
+        true
+    }
+    fn load(&self, _: &AtomicBool) -> Result<Catalog, String> {
+        let version = |id: &str| Version {
+            id: id.into(),
+            kind: Kind::Release,
+        };
+        Ok(Catalog {
+            versions: vec![version("1.20.6"), version("1.21")],
+            cached: false,
+        })
+    }
+    fn check(&self, _: &str, _: &AtomicBool) -> Result<(), String> {
+        while !self.open.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+fn client(versions: Gate) -> Client {
+    let spawn = Box::new(|job| drop(std::thread::spawn(job)));
+    Coordinator::new(NoProviders, versions, NoProjectReader, LIMITS, spawn)
+        .client("window", Grants::owner())
+}
+
 /// Runs one Play and returns the task states and the last progress sent.
 fn play(started: bool, cancel: bool, result: Result<(), String>) -> (Vec<(Work, State)>, Progress) {
-    let client =
-        Coordinator::new(NoProviders, NoProjectReader, 1).client("window", Grants::owner());
+    let client = client(Gate::default());
     let name = String::from("A");
     let prepare = Work::Prepare {
         instance: 1,
@@ -91,6 +128,71 @@ fn focus_in(window: AnyWindowHandle, context: &str, cx: &mut AsyncApp) -> bool {
             window.context_stack().iter().any(|c| c.contains(context))
         })
         .unwrap()
+}
+
+/// Leaving or filtering Versions ends the check, and its late result is discarded.
+async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mut AsyncApp) {
+    let gate = Gate::default();
+    let draft = |app: &Launcher| app.form.as_ref().unwrap().config.minecraft.clone();
+    let select = |id: &'static str, cx: &mut AsyncApp| {
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    app.open_versions(cx);
+                    app.check_selection(id.into(), window, cx);
+                })
+            })
+            .unwrap()
+    };
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.client = client(gate.clone());
+                app.discover.open = false;
+                app.edit(None, window, cx);
+                app.open_versions(cx);
+            })
+        })
+        .unwrap();
+    settle(window, cx).await;
+
+    select("1.20.6", cx);
+    view.update(cx, |app, _| {
+        // What Back does.
+        app.cancel_check();
+        app.versions.open = false;
+    });
+    select("1.21", cx);
+    gate.open.store(true, Ordering::Relaxed);
+    settle(window, cx).await;
+    view.read_with(cx, |app, _| {
+        assert_eq!(draft(app), "1.21");
+        assert!(!app.versions.open);
+        let states: Vec<_> = app.client.tasks().into_iter().map(|t| t.state).collect();
+        let expected = [State::Succeeded, State::Canceled, State::Succeeded];
+        assert_eq!(states, expected);
+    });
+
+    // The query ends as it began, and the check is still over.
+    gate.open.store(false, Ordering::Relaxed);
+    select("1.20.6", cx);
+    window
+        .update(cx, |_, window, cx| {
+            let search = view.read(cx).versions.search.clone();
+            search.update(cx, |input, cx| input.focus(window, cx));
+        })
+        .unwrap();
+    settle(window, cx).await;
+    press(window, "1", cx).await;
+    press(window, "backspace", cx).await;
+    gate.open.store(true, Ordering::Relaxed);
+    settle(window, cx).await;
+    view.read_with(cx, |app, cx| {
+        assert_eq!(app.versions.search.read(cx).value(), "");
+        assert_eq!(draft(app), "1.21");
+        assert!(app.versions.open);
+        assert_eq!(app.client.tasks().pop().unwrap().state, State::Canceled);
+    });
 }
 
 /// Drives the real view in a hidden window. The library is created beside the test binary.
@@ -167,6 +269,8 @@ fn keyboard_and_retry_guards() {
             assert!(focus_in(window, "PopupMenu", cx), "no filter menu opened");
             press(window, "escape", cx).await;
             assert!(!focus_in(window, "PopupMenu", cx));
+
+            check_versions(window, &view, cx).await;
 
             *finished.borrow_mut() = true;
             cx.update(|cx| cx.quit());

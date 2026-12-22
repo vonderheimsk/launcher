@@ -111,9 +111,8 @@ fn checked_spec(file: &FileSpec, origin: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn check_version(root: &Path, id: &str) -> Result<()> {
-    let cancel = AtomicBool::new(false);
-    metadata(root, id, &Installer::new(&cancel, &|_| {})).map(|_| ())
+pub(crate) fn check_version(root: &Path, id: &str, install: &Installer) -> Result<()> {
+    metadata(root, id, install).map(|_| ())
 }
 
 fn metadata(root: &Path, id: &str, install: &Installer) -> Result<(Game, Layout)> {

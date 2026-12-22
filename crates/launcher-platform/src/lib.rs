@@ -5,7 +5,7 @@ mod pack;
 mod schema;
 mod vanilla;
 pub mod versions;
-pub use vanilla::{check_version, play};
+pub use vanilla::play;
 
 use anyhow::{Context, Result, ensure};
 use launcher_core::{Instance, config::Configuration, i18n};

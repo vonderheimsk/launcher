@@ -84,6 +84,7 @@ fn title(work: &Work) -> String {
 
 fn status(task: &Task) -> (String, u32) {
     match &task.state {
+        State::Queued => (i18n::TASK_QUEUED.into(), MUTED),
         State::Running => (
             task.progress
                 .map_or(i18n::TASK_RUNNING.into(), |(step, done, total)| {
@@ -113,25 +114,24 @@ impl Launcher {
     /// The one control that opens the list, placed in the header or the bottom bar.
     pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
         let tasks = self.client.tasks();
-        let running = tasks.iter().filter(|t| t.state == State::Running).count();
-        let failed = tasks
-            .iter()
-            .filter(|t| matches!(t.state, State::Failed(_)))
-            .count();
+        let count = |of: fn(&State) -> bool| tasks.iter().filter(|t| of(&t.state)).count();
+        let running = count(|s| *s == State::Running);
+        let queued = count(|s| *s == State::Queued);
+        let failed = count(|s| matches!(s, State::Failed(_)));
         Button::new("task-summary")
             .small()
             .ghost()
             .tooltip(i18n::TASKS)
             .child(
                 div()
-                    .text_color(rgb(if running > 0 {
+                    .text_color(rgb(if running + queued > 0 {
                         MINT
                     } else if failed > 0 {
                         0xff9f92
                     } else {
                         MUTED
                     }))
-                    .child(i18n::task_summary(running, failed)),
+                    .child(i18n::task_summary(running, queued, failed)),
             )
             .on_click(cx.listener(|app, _, window, cx| app.toggle_tasks(window, cx)))
     }
@@ -273,7 +273,7 @@ impl Launcher {
         }
         match work {
             Work::Search { .. } => self.retry_search(&work, cx),
-            Work::LoadVersions => self.load_versions(cx),
+            Work::LoadVersions => self.load_versions(Priority::Explicit, cx),
             Work::CheckVersion(id) => {
                 self.discover.open = false;
                 self.check_selection(id, window, cx);

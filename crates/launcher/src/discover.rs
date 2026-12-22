@@ -105,13 +105,14 @@ impl Launcher {
     pub(super) fn retry_search(&mut self, work: &Work, cx: &mut Context<Self>) {
         if let Some(i) = self.discover.retry_slot(work) {
             self.discover.feeds[i].result = None;
-            self.show_catalog(true, cx);
+            self.discover.open = true;
+            self.fetch_catalog(Priority::Explicit, cx);
         }
     }
 
     pub(super) fn show_catalog(&mut self, open: bool, cx: &mut Context<Self>) {
         self.discover.open = open;
-        self.fetch_catalog(cx);
+        self.fetch_catalog(Priority::Automatic, cx);
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -125,7 +126,7 @@ impl Launcher {
         if self.restart_query(cx) {
             self.refresh_catalog(cx);
         } else {
-            self.fetch_catalog(cx);
+            self.fetch_catalog(Priority::Explicit, cx);
         }
     }
 
@@ -146,11 +147,11 @@ impl Launcher {
         for feed in &mut self.discover.feeds {
             feed.result = None;
         }
-        self.fetch_catalog(cx);
+        self.fetch_catalog(Priority::Explicit, cx);
     }
 
     // One in-flight request per source. Coalesce intermediate changes to the latest query.
-    fn fetch_catalog(&mut self, cx: &mut Context<Self>) {
+    fn fetch_catalog(&mut self, priority: Priority, cx: &mut Context<Self>) {
         cx.notify();
         let d = &self.discover;
         if !d.open {
@@ -173,18 +174,18 @@ impl Launcher {
             query: query.clone(),
             scope: Scope::Global,
         };
-        match self.client.submit(search) {
+        match self.client.submit(search, priority) {
             Ok((_, parts)) => {
-                for part in parts {
-                    let i = slot(part.source());
+                for (source, reply) in parts {
+                    let i = slot(source);
                     self.discover.feeds[i].active = Some(query.clone());
-                    let task = cx.background_executor().spawn(async move { part.run() });
                     cx.spawn(async move |this, cx| {
-                        let result = task.await;
+                        let result = reply.await;
                         let _ = this.update(cx, |app, cx| {
                             let d = &mut app.discover;
                             d.feeds[i].finish(&d.query, result);
-                            app.fetch_catalog(cx);
+                            // Runs again only for a query changed meanwhile.
+                            app.fetch_catalog(Priority::Explicit, cx);
                         });
                     })
                     .detach();
@@ -354,7 +355,7 @@ impl Launcher {
                                     .label(i18n::RETRY)
                                     .on_click(cx.listener(move |app, _, _, cx| {
                                         app.discover.feeds[i].result = None;
-                                        app.fetch_catalog(cx);
+                                        app.fetch_catalog(Priority::Explicit, cx);
                                     })),
                             ),
                     )

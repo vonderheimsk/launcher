@@ -102,6 +102,7 @@ pub fn download_count(count: u64) -> String {
 pub const SEARCH_VERSIONS: &str = "Search by version ID";
 pub const CACHED: &str = "Cached catalog";
 pub const LOADING_VERSIONS: &str = "Loading Minecraft versions…";
+pub const LOAD_CANCELED: &str = "Loading was canceled. Select Refresh to load the versions.";
 pub const VERSIONS: &str = "Minecraft versions";
 pub const REFRESH: &str = "Refresh";
 pub const BACK: &str = "Back";
@@ -180,7 +181,8 @@ pub const RATE_LIMITED: &str = "Rate limited. Wait before retrying.";
 pub const UNREACHABLE: &str = "Could not reach the catalog. Check your connection and retry.";
 
 pub const INTERRUPTED: &str = "Search interrupted. Retry.";
-pub const TOO_MANY_SEARCHES: &str = "Too many searches are running. Retry in a moment.";
+pub const QUEUE_FULL: &str = "Too many tasks are waiting. Retry in a moment.";
+pub const CYCLIC_WORK: &str = "This work depends on itself.";
 pub const ACTION_DENIED: &str = "This client is not allowed to run this action.";
 
 // Tasks
@@ -190,19 +192,24 @@ pub const NO_HISTORY: &str = "Nothing has run yet.";
 pub const TASKS_TO_TOP: &str = "Move to top";
 pub const TASKS_TO_BOTTOM: &str = "Move to bottom";
 pub const CLOSE: &str = "Close";
+pub const TASK_QUEUED: &str = "Queued";
 pub const TASK_RUNNING: &str = "Running";
 pub const TASK_DONE: &str = "Done";
 pub const TASK_FAILED: &str = "Failed";
 pub const TASK_CANCELED: &str = "Canceled";
 pub const TASK_INTERRUPTED: &str = "Interrupted. Retry.";
 pub const TASK_LOAD_VERSIONS: &str = "Load Minecraft versions";
-pub fn task_summary(running: usize, failed: usize) -> String {
-    match (running, failed) {
-        (0, 0) => NO_TASKS.into(),
-        (r, 0) => format!("{r} running"),
-        (0, f) => format!("{f} failed"),
-        (r, f) => format!("{r} running  ·  {f} failed"),
+pub fn task_summary(running: usize, queued: usize, failed: usize) -> String {
+    let counts = [(running, "running"), (queued, "queued"), (failed, "failed")];
+    let shown: Vec<_> = counts
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, name)| format!("{count} {name}"))
+        .collect();
+    if shown.is_empty() {
+        return NO_TASKS.into();
     }
+    shown.join("  ·  ")
 }
 pub fn task_search(source: impl Display, text: &str, page: usize) -> String {
     let text = if text.is_empty() {
