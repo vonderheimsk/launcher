@@ -2,10 +2,18 @@ use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};
 use launcher_core::{
     coordinator::{SourceResult, Versions},
-    tasks::State,
+    tasks::{State, Work},
     versions::{Catalog, Kind, Version},
 };
-use std::{cell::RefCell, rc::Rc, sync::Mutex};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 struct NoProviders;
 
@@ -49,58 +57,22 @@ impl Versions for Gate {
 fn coordinator(versions: Gate, root: Result<PathBuf, String>) -> Coordinator {
     let spawn = Box::new(|job| drop(std::thread::spawn(job)));
     let store = LibraryStore::new(root);
-    Coordinator::new(NoProviders, versions, NoProjectReader, store, LIMITS, spawn)
+    let games = MinecraftGames {
+        root: "unused".into(),
+    };
+    Coordinator::new(
+        NoProviders,
+        versions,
+        NoProjectReader,
+        store,
+        games,
+        LIMITS,
+        spawn,
+    )
 }
 
 fn client(versions: Gate) -> Client {
     coordinator(versions, Err("no library".into())).client("window", Grants::owner())
-}
-
-fn play(started: bool, cancel: bool, result: Result<(), String>) -> (Vec<(Work, State)>, Progress) {
-    let client = client(Gate::default());
-    let name = String::from("A");
-    let prepare = Work::Prepare {
-        instance: 1,
-        name: name.clone(),
-    };
-    let game = Work::Game { instance: 1, name };
-    let setup = client.track(prepare, None).unwrap();
-    let sent = Mutex::new(vec![]);
-    tasks::track_play(
-        &client,
-        game,
-        setup,
-        &AtomicBool::new(cancel),
-        |p| sent.lock().unwrap().push(p),
-        |report| {
-            report(Progress::Preparing("Assets", 1, 1));
-            if started {
-                report(Progress::Running);
-            }
-            result
-        },
-    );
-    let states = client.tasks().into_iter().map(|t| (t.work, t.state));
-    (states.collect(), sent.into_inner().unwrap().pop().unwrap())
-}
-
-#[test]
-fn play_outcomes_do_not_depend_on_the_window() {
-    let failed = || Err(String::from("exit 1"));
-    let state = |list: &[(Work, State)]| list.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>();
-    let error = State::Failed("exit 1".into());
-
-    for cancel in [false, true] {
-        let (list, last) = play(true, cancel, failed());
-        assert_eq!(state(&list), [State::Succeeded, error.clone()]);
-        assert!(matches!(list[1].0, Work::Game { .. }));
-        assert!(matches!(last, Progress::Failed(_)));
-    }
-    assert_eq!(state(&play(false, false, failed()).0), [error]);
-    let (list, last) = play(false, true, failed());
-    assert_eq!(state(&list), [State::Canceled]);
-    assert!(matches!(last, Progress::Canceled));
-    assert_eq!(state(&play(true, false, Ok(())).0), [State::Succeeded]);
 }
 
 async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {
@@ -112,6 +84,22 @@ async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {
             .update(cx, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
     }
+}
+
+/// Slow disks may need longer than one `settle`.
+async fn until(
+    window: AnyWindowHandle,
+    view: &Entity<Launcher>,
+    cx: &mut AsyncApp,
+    done: impl Fn(&Launcher) -> bool,
+) {
+    for _ in 0..50 {
+        settle(window, cx).await;
+        if view.read_with(cx, |app, _| done(app)) {
+            return;
+        }
+    }
+    panic!("the window never reached the expected state");
 }
 
 async fn press(window: AnyWindowHandle, key: &'static str, cx: &mut AsyncApp) {
@@ -158,7 +146,10 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         app.load_library(window, cx);
         assert!(matches!(app.library, LibraryState::Loading));
     });
-    settle(window, cx).await;
+    until(window, view, cx, |app| {
+        !matches!(app.library, LibraryState::Loading)
+    })
+    .await;
     view.read_with(cx, |app, _| {
         assert!(matches!(&app.library, LibraryState::Failed(e) if e == "no library"));
         assert!(app.form.is_none());
@@ -172,8 +163,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         app.client = shared.client("window", Grants::owner());
         app.load_library(window, cx);
     });
-    settle(window, cx).await;
-    view.read_with(cx, |app, _| assert!(app.ready() && app.form.is_some()));
+    until(window, view, cx, |app| app.ready() && app.form.is_some()).await;
     for name in ["A", "B"] {
         act(window, view, cx, |app, window, cx| {
             app.edit(None, window, cx);
@@ -185,7 +175,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
             assert!(app.form.as_ref().unwrap().saving);
             app.save(window, cx);
         });
-        settle(window, cx).await;
+        until(window, view, cx, |app| app.form.is_none()).await;
     }
     view.read_with(cx, |app, _| {
         assert_eq!(ids(app), [2, 1]);
@@ -202,7 +192,10 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     let theirs = other.edit_instance(seen.target(), draft("Theirs")).unwrap();
     theirs.reply.wait().unwrap();
     act(window, view, cx, |app, window, cx| app.save(window, cx));
-    settle(window, cx).await;
+    until(window, view, cx, |app| {
+        app.form.as_ref().is_some_and(|f| !f.saving)
+    })
+    .await;
     view.read_with(cx, |app, cx| {
         let form = app.form.as_ref().unwrap();
         assert!(form.stale && !form.saving);
@@ -217,14 +210,30 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         name.update(cx, |input, cx| input.set_value("Mine", window, cx));
         app.save(window, cx);
     });
-    settle(window, cx).await;
+    until(window, view, cx, |app| app.form.is_none()).await;
     view.read_with(cx, |app, _| {
         assert_eq!((ids(app), app.items[1].name.as_str()), (vec![2, 1], "Mine"));
         assert!(app.form.is_none());
     });
     act(window, view, cx, |app, _, cx| app.select(1, cx));
-    settle(window, cx).await;
-    view.read_with(cx, |app, _| assert_eq!(ids(app), [1, 2]));
+    until(window, view, cx, |app| ids(app) == [1, 2]).await;
+
+    let mut unsupported = draft("Old");
+    unsupported.config.minecraft = "1.20.1".into();
+    unsupported.config.overrides.min_mib = Some(512);
+    let old = view.read_with(cx, |app, _| app.items[0].target());
+    let edit = other.edit_instance(old, unsupported).unwrap();
+    edit.reply.wait().unwrap();
+    act(window, view, cx, |app, _, cx| {
+        app.sync();
+        app.start(app.items[0].clone(), cx);
+        assert!(app.job.is_some() && app.playing == Some(1));
+    });
+    until(window, view, cx, |app| app.job.is_none()).await;
+    view.read_with(cx, |app, _| {
+        assert!(app.job.is_none() && app.playing.is_none() && app.error);
+        assert_eq!(app.message, i18n::UNSUPPORTED_CONFIG);
+    });
 
     act(window, view, cx, |app, _, _| {
         app.client = client(Gate::default())

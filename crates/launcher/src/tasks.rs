@@ -1,8 +1,7 @@
 use super::*;
 use gpui::{Div, Stateful, Window};
 use gpui_component::Sizable;
-use launcher_core::tasks::{State, Task, Tracked, Work};
-use std::sync::Mutex;
+use launcher_core::tasks::{State, Task, Work};
 
 gpui::actions!(launcher, [ToggleTasks, CloseTasks]);
 
@@ -11,60 +10,6 @@ pub(super) fn bind_keys(cx: &mut gpui::App) {
         gpui::KeyBinding::new("ctrl-t", ToggleTasks, None),
         gpui::KeyBinding::new("escape", CloseTasks, None),
     ]);
-}
-
-pub(super) fn track_play(
-    client: &Client,
-    game: Work,
-    setup: Tracked,
-    cancel: &AtomicBool,
-    send: impl Fn(Progress) + Sync,
-    play: impl FnOnce(&(dyn Fn(Progress) + Sync)) -> Result<(), String>,
-) {
-    let setup = Mutex::new(Some(setup));
-    let started = AtomicBool::new(false);
-    let end_setup = |state| {
-        if let Some(task) = setup.lock().unwrap().take() {
-            task.finish(state);
-        }
-    };
-    let result = play(&|p| {
-        match &p {
-            Progress::Preparing(step, done, total) => {
-                if let Some(task) = &*setup.lock().unwrap() {
-                    task.progress(step, *done, *total);
-                }
-            }
-            Progress::Running => {
-                started.store(true, Ordering::Relaxed);
-                end_setup(State::Succeeded);
-            }
-            _ => {}
-        }
-        send(p);
-    });
-    let started = started.load(Ordering::Relaxed);
-    send(match result {
-        Ok(()) => {
-            end_setup(State::Succeeded);
-            Progress::Finished
-        }
-        // A late cancel does not explain a game failure.
-        Err(_) if !started && cancel.load(Ordering::Relaxed) => {
-            end_setup(State::Canceled);
-            Progress::Canceled
-        }
-        Err(e) => {
-            if started {
-                if let Ok(task) = client.track(game, None) {
-                    task.finish(State::Failed(e.clone()));
-                }
-            } else {
-                end_setup(State::Failed(e.clone()));
-            }
-            Progress::Failed(e)
-        }
-    });
 }
 
 fn title(work: &Work, items: &[Instance]) -> String {

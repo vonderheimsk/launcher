@@ -24,17 +24,12 @@ use launcher_core::{
     library::{Draft, Target},
     metadata,
     queue::{Limits, Priority, Stop},
-    tasks::{TaskId, Work},
+    tasks::TaskId,
 };
-use launcher_platform::{LibraryStore, catalog::PublicCatalogs, versions::MojangVersions};
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use launcher_platform::{
+    LibraryStore, MinecraftGames, catalog::PublicCatalogs, versions::MojangVersions,
 };
+use std::time::Duration;
 
 const BG: u32 = 0x0c0c0f;
 const PANEL: u32 = 0x18181b;
@@ -46,6 +41,7 @@ const LIMITS: Limits = Limits {
     running: 4,
     waiting: 16,
     passes: 4,
+    play: 3,
 };
 
 struct NoProjectReader;
@@ -89,7 +85,6 @@ struct Launcher {
     discover: discover::Discover,
     search: Entity<InputState>,
     list_view: bool,
-    root: PathBuf,
     library: LibraryState,
     forms: usize,
     items: Vec<Instance>,
@@ -121,6 +116,9 @@ impl Launcher {
             },
             NoProjectReader,
             LibraryStore::new(data.clone()),
+            MinecraftGames {
+                root: data.unwrap_or_default(),
+            },
             LIMITS,
             Box::new(move |job| executor.spawn(async move { job() }).detach()),
         );
@@ -134,7 +132,6 @@ impl Launcher {
             discover: discover::Discover::new(window, cx),
             search,
             list_view: false,
-            root: data.unwrap_or_default(),
             library: LibraryState::Loading,
             forms: 0,
             items: vec![],
@@ -368,43 +365,18 @@ impl Launcher {
         if self.job.is_some() {
             return;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let prepare = Work::Prepare {
-            instance: item.id,
-            name: item.name.clone(),
-        };
-        let game = Work::Game {
-            instance: item.id,
-            name: item.name.clone(),
-        };
-        let setup = match self.client.track(prepare, Some(cancel.clone())) {
-            Ok(setup) => setup,
-            Err(refusal) => {
-                self.fail(refusal.message().into());
-                cx.notify();
-                return;
-            }
-        };
-        let root = self.root.clone();
-        self.job = Some(setup.id());
-        self.playing = Some(item.id);
-        let client = self.client.clone();
-        self.message = i18n::PREPARING_FILES.into();
-        self.error = false;
         cx.notify();
         let (tx, rx) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            let send = |p| {
-                let _ = tx.try_send(p);
-            };
-            tasks::track_play(&client, game, setup, &cancel, send, |report| {
-                let pending = client
-                    .resolve_instance(item.target())
-                    .map_err(|refusal| refusal.message().to_string())?;
-                let item = pending.reply.wait().map_err(Stop::message)?;
-                launcher_platform::play(&root, &item, &cancel, report).map_err(|e| format!("{e:#}"))
-            });
-        });
+        let send = move |progress| {
+            let _ = tx.try_send(progress);
+        };
+        match self.client.play(item.target(), send) {
+            Ok(task) => self.job = Some(task),
+            Err(refusal) => return self.fail(refusal.message().into()),
+        }
+        self.playing = Some(item.id);
+        self.message = i18n::PREPARING_FILES.into();
+        self.error = false;
         cx.spawn(async move |this, cx| {
             loop {
                 let mut last = rx

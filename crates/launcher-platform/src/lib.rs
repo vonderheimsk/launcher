@@ -5,7 +5,7 @@ mod pack;
 mod schema;
 mod vanilla;
 pub mod versions;
-pub use vanilla::play;
+pub use vanilla::MinecraftGames;
 
 use anyhow::{Context, Result, ensure};
 use launcher_core::{

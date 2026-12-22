@@ -1,13 +1,15 @@
 mod arguments;
-use crate::download::{FileSpec, Installer};
+use crate::download::{Canceled, FileSpec, Installer};
 use crate::endpoints;
 use crate::versions::{self, digest};
 use anyhow::{Context, Result, ensure};
 use arguments::{Arguments, Layout, Rule, allowed};
 use launcher_core::i18n;
 use launcher_core::{
-    Instance, Progress,
+    Instance,
     metadata::{ASSET_INDEX, GAME_VERSION, JAVA_MAJOR, MAX_HEAP_GIB, NAME, VERSION},
+    play::{Games, Session},
+    queue::Stop,
 };
 use md5::{Digest, Md5};
 use serde::Deserialize;
@@ -16,7 +18,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{LazyLock, atomic::AtomicBool},
+    sync::LazyLock,
 };
 
 static JAVA_LABEL: LazyLock<String> = LazyLock::new(i18n::java_label);
@@ -277,18 +279,26 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
     })
 }
 
-pub fn play(
-    root: &Path,
-    item: &Instance,
-    cancel: &AtomicBool,
-    report: impl Fn(Progress) + Sync,
-) -> Result<()> {
-    let install = Installer::new(cancel, &report);
-    launch(root, item, &install)
+pub struct MinecraftGames {
+    pub root: PathBuf,
+}
+
+impl Games for MinecraftGames {
+    fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop> {
+        let report = |progress| session.report(progress);
+        launch(&self.root, item, &Installer::for_play(session, &report)).map_err(|err| {
+            if err.is::<Canceled>() {
+                Stop::Canceled
+            } else {
+                Stop::Failed(format!("{err:#}"))
+            }
+        })
+    }
 }
 
 fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
     ensure!(item.config.playable(), i18n::UNSUPPORTED_CONFIG);
+    install.enter()?;
     let id = &item.config.minecraft;
     let Prepared {
         mut jars,
@@ -375,8 +385,9 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
     if let Some(profile) = profile {
         cmd.args(profile.arguments.game);
     }
-    install.check()?;
+    install.launch()?;
     let mut child = cmd.spawn().with_context(i18n::java_failed)?;
+    install.leave();
     install.running();
     let status = child.wait()?;
     ensure!(status.success(), i18n::game_exit(status, item.id));
@@ -386,6 +397,8 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launcher_core::Progress;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     #[ignore = "Requires the official 1.0 manifest in M322_LEGACY"]
@@ -465,7 +478,8 @@ mod tests {
         let items = library.list()?;
         assert_eq!(items.len(), 2);
         for item in items {
-            play(&root, &item, &AtomicBool::new(false), |_| {})?;
+            let cancel = AtomicBool::new(false);
+            launch(&root, &item, &Installer::new(&cancel, &|_| {}))?;
         }
         Ok(())
     }
@@ -491,6 +505,77 @@ mod tests {
                 .status()?
                 .success()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a disposable copy of the reference cache in A05_TEST_ROOT and a connection"]
+    fn play_beside_searches() -> Result<()> {
+        use launcher_core::coordinator::{
+            Coordinator, Grants, ProjectContext, Projects, Refusal, Scope, Search, Sources,
+        };
+        use launcher_core::queue::{Limits, Priority};
+        struct NoProjects;
+        impl Projects for NoProjects {
+            fn search_context(&self, _: i64) -> Option<ProjectContext> {
+                None
+            }
+        }
+        let root = PathBuf::from(std::env::var("A05_TEST_ROOT")?);
+        let window = Coordinator::new(
+            crate::catalog::PublicCatalogs::default(),
+            crate::versions::MojangVersions { root: root.clone() },
+            NoProjects,
+            crate::LibraryStore::new(Ok(root.clone())),
+            MinecraftGames { root },
+            Limits {
+                running: 4,
+                waiting: 16,
+                passes: 4,
+                play: 3,
+            },
+            Box::new(|job| drop(std::thread::spawn(job))),
+        )
+        .client("window", Grants::owner());
+        window.load_library().unwrap().reply.wait().unwrap();
+        for preset in [false, true] {
+            let draft = launcher_core::library::Draft {
+                name: format!("Preset {preset}"),
+                player: "Player".into(),
+                config: launcher_core::config::Configuration::reference(preset),
+            };
+            let created = window.create_instance(&draft.name, draft.clone()).unwrap();
+            created.reply.wait().unwrap();
+        }
+        for item in window.library().unwrap() {
+            let begun = std::time::Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let send = move |progress| drop(tx.send(progress));
+            let mut searches = vec![];
+            window.play(item.target(), send).unwrap();
+            let again = window.play(item.target(), |_| {}).err();
+            assert_eq!(again, Some(Refusal::SamePlay));
+            for progress in rx {
+                match progress {
+                    Progress::Preparing(label, 0, total) => {
+                        println!("{:?} {label} {total}", begun.elapsed());
+                        let search = Search {
+                            sources: Sources::One(launcher_core::catalog::Source::Modrinth),
+                            query: Default::default(),
+                            scope: Scope::Global,
+                        };
+                        let asked = std::time::Instant::now();
+                        let (_, mut parts) = window.submit(search, Priority::Explicit).unwrap();
+                        parts.pop().unwrap().1.wait().unwrap();
+                        searches.push(asked.elapsed().as_millis());
+                    }
+                    Progress::Failed(reason) => panic!("{reason}"),
+                    Progress::Finished => println!("{:?} {}", begun.elapsed(), item.name),
+                    _ => {}
+                }
+            }
+            println!("searches in ms: {searches:?}");
+        }
         Ok(())
     }
 }

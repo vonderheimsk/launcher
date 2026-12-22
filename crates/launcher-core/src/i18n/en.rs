@@ -179,6 +179,8 @@ pub const RATE_LIMITED: &str = "Rate limited. Wait before retrying.";
 pub const UNREACHABLE: &str = "Could not reach the catalog. Check your connection and retry.";
 
 pub const INTERRUPTED: &str = "Search interrupted. Retry.";
+pub const SAME_PLAY: &str = "This instance is already being prepared or played.";
+pub const OTHER_PLAY: &str = "Another game is being prepared or played.";
 pub const QUEUE_FULL: &str = "Too many tasks are waiting. Retry in a moment.";
 pub const CYCLIC_WORK: &str = "This work depends on itself.";
 pub const ACTION_DENIED: &str = "This client is not allowed to run this action.";

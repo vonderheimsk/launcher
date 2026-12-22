@@ -1,6 +1,7 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Error, Result, bail, ensure};
 use launcher_core::Progress;
 use launcher_core::i18n;
+use launcher_core::play::{Permit, Session};
 use serde::Deserialize;
 use sha1_smol::Sha1;
 use std::{
@@ -22,6 +23,18 @@ pub struct FileSpec {
     pub size: u64,
 }
 
+/// Marks an error caused only by cancellation.
+#[derive(Debug)]
+pub(crate) struct Canceled;
+
+impl std::fmt::Display for Canceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(i18n::SETUP_CANCELED)
+    }
+}
+
+impl std::error::Error for Canceled {}
+
 static WRITING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 static WRITTEN: Condvar = Condvar::new();
 
@@ -39,16 +52,21 @@ pub struct Installer<'a> {
     pub(crate) offline: bool,
     cancel: &'a AtomicBool,
     report: &'a (dyn Fn(Progress) + Sync),
+    /// Without a session, the caller already holds the only slot in use.
+    session: Option<&'a Session>,
+    held: Mutex<Option<Permit>>,
 }
 
 impl<'a> Installer<'a> {
     pub fn new(cancel: &'a AtomicBool, report: &'a (dyn Fn(Progress) + Sync)) -> Self {
         let client = ureq::Agent::config_builder()
-            .https_only(true)
+            // Tests serve files from this computer.
+            .https_only(!cfg!(test))
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(180)))
+            .timeout_resolve(Some(Duration::from_secs(15)))
             .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_body(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
             .build()
             .into();
         Self {
@@ -56,7 +74,44 @@ impl<'a> Installer<'a> {
             offline: false,
             cancel,
             report,
+            session: None,
+            held: Mutex::default(),
         }
+    }
+
+    pub fn for_play(session: &'a Session, report: &'a (dyn Fn(Progress) + Sync)) -> Self {
+        let mut install = Self::new(session.canceled(), report);
+        install.session = Some(session);
+        install
+    }
+
+    fn slot(&self) -> Result<Option<Permit>> {
+        self.check()?;
+        match self.session {
+            Some(session) => Ok(Some(session.enter().ok_or(Canceled)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Takes the slot for work done outside `batch`.
+    pub(crate) fn enter(&self) -> Result<()> {
+        let slot = self.slot()?;
+        *self.held.lock().unwrap() = slot;
+        Ok(())
+    }
+
+    pub(crate) fn leave(&self) {
+        let slot = self.held.lock().unwrap().take();
+        drop(slot);
+    }
+
+    /// Call right before creating the game process.
+    pub(crate) fn launch(&self) -> Result<()> {
+        self.check()?;
+        if self.session.is_some_and(|session| !session.launch()) {
+            bail!(Canceled);
+        }
+        Ok(())
     }
 
     pub fn running(&self) {
@@ -64,7 +119,9 @@ impl<'a> Installer<'a> {
     }
 
     pub fn check(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Relaxed), i18n::SETUP_CANCELED);
+        if self.cancel.load(Relaxed) {
+            bail!(Canceled);
+        }
         Ok(())
     }
 
@@ -87,6 +144,9 @@ impl<'a> Installer<'a> {
         let bytes = self
             .client
             .get(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(180)))
+            .build()
             .call()?
             .body_mut()
             .with_config()
@@ -154,59 +214,68 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
+    fn fetch_with_retry(&self, path: &Path, spec: &FileSpec) -> Result<()> {
+        for left in (0..3).rev() {
+            let slot = self.slot()?;
+            let Err(err) = self.fetch(path, spec) else {
+                return Ok(());
+            };
+            drop(slot);
+            if self.offline || left == 0 || err.is::<Canceled>() {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        unreachable!()
+    }
+
+    /// Lends the caller's slot to the workers. The first file to fail gives the reason.
     pub fn batch(&self, label: &'static str, files: &[(PathBuf, FileSpec)]) -> Result<()> {
+        self.leave();
+        let next = AtomicUsize::new(0);
         let count = AtomicUsize::new(0);
-        let stopped = AtomicBool::new(false);
+        let failure: Mutex<Option<Error>> = Mutex::default();
         let len = files.len();
         (self.report)(Progress::Preparing(label, 0, len));
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for start in 0..len.min(8) {
-                let count = &count;
-                let stopped = &stopped;
-                handles.push(scope.spawn(move || -> Result<()> {
-                    for (path, spec) in files.iter().skip(start).step_by(8) {
-                        if stopped.load(Relaxed) {
-                            break;
-                        }
-                        for attempt in 0..3 {
-                            if let Err(err) = self.fetch(path, spec) {
-                                if self.offline || attempt == 2 || self.cancel.load(Relaxed) {
-                                    stopped.store(true, Relaxed);
-                                    return Err(err).with_context(|| {
-                                        format!(
-                                            "{} • {}",
-                                            label,
-                                            path.file_name().unwrap().to_string_lossy()
-                                        )
-                                    });
-                                }
-                                std::thread::sleep(Duration::from_millis(400));
-                            } else {
-                                break;
-                            }
-                        }
-                        let done = count.fetch_add(1, Relaxed) + 1;
-                        if done.is_multiple_of(8) || done == len {
-                            (self.report)(Progress::Preparing(label, done, len));
-                        }
+        let work = || {
+            while failure.lock().unwrap().is_none() {
+                let Some((path, spec)) = files.get(next.fetch_add(1, Relaxed)) else {
+                    break;
+                };
+                if let Err(err) = self.fetch_with_retry(path, spec) {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    let mut failure = failure.lock().unwrap();
+                    if failure.as_ref().is_none_or(|first| first.is::<Canceled>()) {
+                        *failure = Some(err.context(format!("{label} • {name}")));
                     }
-                    Ok(())
-                }));
+                    break;
+                }
+                let done = count.fetch_add(1, Relaxed) + 1;
+                if done.is_multiple_of(8) || done == len {
+                    (self.report)(Progress::Preparing(label, done, len));
+                }
             }
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!(i18n::INSTALLER_FAILED))??;
-            }
-            self.check()
-        })
+        };
+        let workers = len.min(self.session.map_or(1, Session::workers));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            let ended: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+            ensure!(ended.iter().all(|e| e.is_ok()), i18n::INSTALLER_FAILED);
+            Ok(())
+        })?;
+        if let Some(err) = failure.into_inner().unwrap() {
+            return Err(err);
+        }
+        self.enter()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launcher_core::coordinator::{Coordinator, Grants, ProjectContext, Projects};
+    use launcher_core::library::Draft;
+    use launcher_core::queue::{Limits, Stop};
 
     #[test]
     fn invalid_cache_and_cancellation_preserve_original() -> Result<()> {
@@ -288,5 +357,189 @@ mod tests {
         })?;
         fs::remove_file(path)?;
         Ok(())
+    }
+
+    struct Script<F>(F);
+
+    impl<F: Fn(&Session) -> Result<()> + Send + Sync> launcher_core::play::Games for Script<F> {
+        fn play(&self, _: &launcher_core::Instance, session: &Session) -> Result<(), Stop> {
+            (self.0)(session).map_err(|err| Stop::Failed(format!("{err:#}")))
+        }
+    }
+
+    /// Runs `script` inside a real Play and returns the last report.
+    fn in_play(
+        root: &Path,
+        cancel: bool,
+        script: impl Fn(&Session) -> Result<()> + Send + Sync + 'static,
+    ) -> Progress {
+        let client = Coordinator::new(
+            crate::catalog::PublicCatalogs::default(),
+            crate::versions::MojangVersions { root: root.into() },
+            NoProjects,
+            crate::LibraryStore::new(Ok(root.into())),
+            Script(script),
+            Limits {
+                running: 4,
+                waiting: 4,
+                passes: 4,
+                play: 3,
+            },
+            Box::new(|job| drop(std::thread::spawn(job))),
+        )
+        .client("test", Grants::owner());
+        client.load_library().unwrap().reply.wait().unwrap();
+        let draft = Draft {
+            name: "A".into(),
+            player: "Player".into(),
+            config: launcher_core::config::Configuration::reference(false),
+        };
+        client
+            .create_instance("a", draft)
+            .unwrap()
+            .reply
+            .wait()
+            .unwrap();
+        let target = client.library().unwrap()[0].target();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = client.play(target, move |p| drop(tx.send(p))).unwrap();
+        let mut last = Progress::Running;
+        for progress in rx {
+            if cancel && matches!(&progress, Progress::Preparing("Failed", ..)) {
+                assert!(client.cancel(task));
+            }
+            last = progress;
+        }
+        last
+    }
+
+    struct NoProjects;
+
+    impl Projects for NoProjects {
+        fn search_context(&self, _: i64) -> Option<ProjectContext> {
+            None
+        }
+    }
+
+    /// Answers each request with the next body, always announcing `size` bytes.
+    fn serve(size: usize, bodies: Vec<&'static [u8]>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = vec![];
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        (url, server)
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("launcher-{name}-{}", std::process::id()))
+    }
+
+    fn spec(url: &str, bytes: &[u8]) -> FileSpec {
+        FileSpec {
+            url: url.into(),
+            size: bytes.len() as u64,
+            sha1: Sha1::from(bytes).digest().to_string(),
+        }
+    }
+
+    #[test]
+    fn an_interrupted_or_wrong_download_is_retried() {
+        let root = folder("retry");
+        let (url, server) = serve(8, vec![b"comp", b"tampered", b"complete"]);
+        let path = root.join("files/a.bin");
+        let files = vec![(path.clone(), spec(&url, b"complete"))];
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"old").unwrap();
+        let last = in_play(&root, false, move |session| {
+            let install = Installer::for_play(session, &|_| {});
+            install.enter()?;
+            install.batch("Files", &files)
+        });
+        assert!(matches!(last, Progress::Finished), "{last:?}");
+        server.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        assert_eq!(fs::read_dir(root.join("files")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_first_failure_survives_a_later_cancel() {
+        let root = folder("failure");
+        let (url, server) = serve(3, vec![b"bad", b"bad", b"bad"]);
+        let store = root.join("files");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("good.bin"), b"new").unwrap();
+        let mut files = vec![(store.join("broken.bin"), spec(&url, b"new"))];
+        files.push((store.join("good.bin"), spec("unused", b"new")));
+        let last = in_play(&root, true, move |session| {
+            let install = Installer::for_play(session, &|_| {});
+            let failed = install.batch("Files", &files).unwrap_err();
+            session.report(Progress::Preparing("Failed", 0, 1));
+            while !session.canceled().load(Relaxed) {
+                std::thread::yield_now();
+            }
+            Err(failed)
+        });
+        server.join().unwrap();
+        let reason = format!("Files • broken.bin: {}", i18n::INVALID_FILE);
+        assert!(
+            matches!(&last, Progress::Failed(e) if *e == reason),
+            "{last:?}"
+        );
+        assert!(!root.join("files/broken.bin").exists());
+        assert_eq!(fs::read(root.join("files/good.bin")).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_workers_stay_within_their_slots() {
+        let root = folder("workers");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = peak.clone();
+        let server = std::thread::spawn(move || {
+            let now = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..12 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    seen.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                    let now = &now;
+                    scope.spawn(move || {
+                        let _ = stream.read(&mut [0; 4096]).unwrap();
+                        std::thread::sleep(Duration::from_millis(30));
+                        now.fetch_sub(1, Relaxed);
+                        let reply =
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew";
+                        stream.write_all(reply).unwrap();
+                    });
+                }
+            });
+        });
+        let file = |n| (root.join(format!("files/{n}.bin")), spec(&url, b"new"));
+        let files: Vec<_> = (0..12).map(file).collect();
+        let last = in_play(&root, false, move |session| {
+            let install = Installer::for_play(session, &|_| {});
+            install.enter()?;
+            install.batch("Files", &files)
+        });
+        assert!(matches!(last, Progress::Finished), "{last:?}");
+        server.join().unwrap();
+        assert_eq!(peak.load(Relaxed), 3);
+        fs::remove_dir_all(root).unwrap();
     }
 }

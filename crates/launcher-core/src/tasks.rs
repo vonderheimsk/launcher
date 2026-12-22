@@ -1,8 +1,9 @@
 use crate::catalog::{Query, Source};
 use crate::coordinator::{AttemptId, Instances, Scope};
 use crate::i18n;
+use crate::play::Gate;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 
 pub const KEPT: usize = 20;
@@ -71,7 +72,7 @@ impl State {
 #[derive(Clone)]
 pub(crate) enum Control {
     None,
-    Flag(Arc<AtomicBool>),
+    Play(Arc<Gate>),
     Queue,
 }
 
@@ -257,7 +258,6 @@ mod tests {
     #[test]
     fn a_late_reader_sees_every_outcome_once() {
         let board = Board::default();
-        let flag = Arc::new(AtomicBool::new(false));
         let prepare = Work::Prepare {
             instance: 1,
             name: "A".into(),
@@ -267,7 +267,7 @@ mod tests {
             prepare,
             None,
             State::Running,
-            Control::Flag(flag.clone()),
+            Control::Play(Arc::default()),
         );
         let load = board.start(
             "window",
@@ -282,7 +282,7 @@ mod tests {
         let hidden = board.control(setup.id(), |_| false);
         assert!(matches!(hidden, Control::None));
         assert!(matches!(board.control(load.id(), all), Control::None));
-        assert!(matches!(board.control(setup.id(), all), Control::Flag(_)));
+        assert!(matches!(board.control(setup.id(), all), Control::Play(_)));
         setup.finish(State::Canceled);
         drop(load);
 

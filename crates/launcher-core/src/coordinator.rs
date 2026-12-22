@@ -1,10 +1,11 @@
-use crate::Instance;
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
 use crate::library::{Draft, Store, Target};
+use crate::play::{Games, Gate, Session};
 use crate::queue::{Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply};
-use crate::tasks::{Board, Control, State, Task, TaskId, Tracked, Work};
+use crate::tasks::{Board, Control, State, Task, TaskId, Work};
 use crate::versions::Catalog;
+use crate::{Instance, Progress};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -144,6 +145,8 @@ pub enum Refusal {
     Busy,
     MissingProject,
     Cyclic,
+    SamePlay,
+    OtherPlay,
 }
 
 impl Refusal {
@@ -153,6 +156,8 @@ impl Refusal {
             Self::Busy => i18n::QUEUE_FULL,
             Self::MissingProject => i18n::INSTANCE_MISSING,
             Self::Cyclic => i18n::CYCLIC_WORK,
+            Self::SamePlay => i18n::SAME_PLAY,
+            Self::OtherPlay => i18n::OTHER_PLAY,
         }
     }
 }
@@ -199,6 +204,9 @@ struct Inner {
     versions: Arc<dyn Versions>,
     projects: Box<dyn Projects>,
     store: Box<dyn Store>,
+    games: Box<dyn Games>,
+    /// Only one game at a time.
+    playing: Mutex<Option<i64>>,
     queue: Queue<Value>,
     /// One slot of its own, so slow network work never delays a save.
     library: Queue<Value>,
@@ -218,6 +226,7 @@ impl Coordinator {
         versions: impl Versions + 'static,
         projects: impl Projects + 'static,
         store: impl Store + 'static,
+        games: impl Games + 'static,
         limits: Limits,
         spawn: Spawn,
     ) -> Self {
@@ -234,6 +243,8 @@ impl Coordinator {
             versions: Arc::new(versions),
             projects: Box::new(projects),
             store: Box::new(store),
+            games: Box::new(games),
+            playing: Mutex::default(),
             queue: lane(limits.running),
             library: lane(1),
             loaded: Mutex::default(),
@@ -253,6 +264,10 @@ impl Coordinator {
 }
 
 impl Inner {
+    fn attempt(&self) -> AttemptId {
+        AttemptId(self.attempts.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Instance>) -> T) -> Result<T, Stop> {
         match &mut *self.loaded.lock().unwrap() {
             Some(items) => Ok(change(items)),
@@ -262,6 +277,28 @@ impl Inner {
 
     fn select_loaded(&self, id: i64) -> Result<(), Stop> {
         self.change(|items| items.sort_by_key(|item| (item.id != id, Reverse(item.id))))
+    }
+}
+
+struct Playing(Arc<Inner>);
+
+impl Playing {
+    fn claim(inner: &Arc<Inner>, instance: i64) -> Result<Self, Refusal> {
+        let mut playing = inner.playing.lock().unwrap();
+        match *playing {
+            Some(id) if id == instance => Err(Refusal::SamePlay),
+            Some(_) => Err(Refusal::OtherPlay),
+            None => {
+                *playing = Some(instance);
+                Ok(Self(inner.clone()))
+            }
+        }
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        *self.0.playing.lock().unwrap() = None;
     }
 }
 
@@ -292,7 +329,7 @@ impl Client {
             search.query.version = Some(context.minecraft);
             search.query.loader = context.loader;
         }
-        let id = AttemptId(self.inner.attempts.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = self.inner.attempt();
         let shared = Arc::new(Shared {
             id,
             caller: self.caller.clone(),
@@ -580,17 +617,101 @@ impl Client {
         submit(&self.inner.library, vec![request], reply)
     }
 
-    /// Search and version work must go through the queue.
-    pub fn track(&self, work: Work, cancel: Option<Arc<AtomicBool>>) -> Result<Tracked, Refusal> {
-        let hosted = matches!(work, Work::Prepare { .. } | Work::Game { .. });
-        if !hosted || !self.grants.covers(&work) {
+    /// Prepares the instance, opens the game and waits for it on a separate thread.
+    /// The last report is always `Finished`, `Canceled` or `Failed`.
+    pub fn play(
+        &self,
+        target: Target,
+        report: impl Fn(Progress) + Send + Sync + 'static,
+    ) -> Result<TaskId, Refusal> {
+        let instance = target.instance;
+        if !self.grants.play || !self.grants.instance(instance) {
             return Err(Refusal::Denied);
         }
-        let control = cancel.map_or(Control::None, Control::Flag);
-        Ok(self
-            .inner
-            .board
-            .start(&self.caller, work, None, State::Running, control))
+        let playing = Playing::claim(&self.inner, instance)?;
+        let name = {
+            let loaded = self.inner.loaded.lock().unwrap();
+            let item = loaded.iter().flatten().find(|item| item.id == instance);
+            item.ok_or(Refusal::MissingProject)?.name.clone()
+        };
+        let attempt = self.inner.attempt();
+        let gate = Arc::new(Gate::default());
+        let setup = self.inner.board.start(
+            &self.caller,
+            Work::Prepare {
+                instance,
+                name: name.clone(),
+            },
+            Some(attempt),
+            State::Running,
+            Control::Play(gate.clone()),
+        );
+        let task = setup.id();
+        let client = self.clone();
+        std::thread::spawn(move || {
+            let setup = Arc::new(Mutex::new(Some(setup)));
+            let report = Arc::new(report);
+            let (step, send) = (setup.clone(), report.clone());
+            let queue = client.inner.queue.clone();
+            let session = Session::new(
+                gate,
+                queue.play_limit(),
+                Box::new(move |cancel| queue.enter(cancel)),
+                Box::new(move |progress| {
+                    let mut setup = step.lock().unwrap();
+                    match &progress {
+                        Progress::Preparing(step, done, total) => {
+                            if let Some(task) = &*setup {
+                                task.progress(step, *done, *total);
+                            }
+                        }
+                        Progress::Running => {
+                            if let Some(task) = setup.take() {
+                                task.finish(State::Succeeded);
+                            }
+                        }
+                        _ => return,
+                    }
+                    drop(setup);
+                    send(progress);
+                }),
+            );
+            let result = client.run_game(target, &session);
+            let setup = setup.lock().unwrap().take();
+            let (state, last) = match result {
+                Ok(()) => (State::Succeeded, Progress::Finished),
+                Err(Stop::Canceled) => (State::Canceled, Progress::Canceled),
+                Err(stop) => {
+                    let reason = stop.message();
+                    (State::Failed(reason.clone()), Progress::Failed(reason))
+                }
+            };
+            if let Some(task) = setup {
+                task.finish(state);
+            } else if matches!(state, State::Failed(_)) {
+                let work = Work::Game { instance, name };
+                let Client { inner, caller, .. } = &client;
+                inner
+                    .board
+                    .start(caller, work, Some(attempt), State::Running, Control::None)
+                    .finish(state);
+            }
+            // Whoever reads the last report can play again or close the library.
+            drop((session, playing, client));
+            report(last);
+        });
+        Ok(task)
+    }
+
+    fn run_game(&self, target: Target, session: &Session) -> Result<(), Stop> {
+        let pending = self
+            .resolve_instance(target)
+            .map_err(|refusal| Stop::Failed(refusal.message().into()))?;
+        let item = pending.reply.wait()?;
+        if session.canceled().load(Ordering::Relaxed) {
+            return Err(Stop::Canceled);
+        }
+        self.inner.games.play(&item, session)
     }
 
     pub fn tasks(&self) -> Vec<Task> {
@@ -608,10 +729,7 @@ impl Client {
         let covers = |work: &Work| self.grants.covers(work);
         match self.inner.board.control(task, covers) {
             Control::None => false,
-            Control::Flag(flag) => {
-                flag.store(true, Ordering::Relaxed);
-                true
-            }
+            Control::Play(gate) => gate.cancel(),
             Control::Queue => self.inner.queue.cancel(task),
         }
     }
@@ -700,6 +818,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::Tracked;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
@@ -758,6 +877,14 @@ mod tests {
         }
     }
 
+    struct NoGames;
+
+    impl Games for NoGames {
+        fn play(&self, _: &Instance, _: &Session) -> Result<(), Stop> {
+            unreachable!()
+        }
+    }
+
     impl Providers for Spy {
         fn search(&self, source: Source, _: &Query) -> SourceResult {
             self.searches.fetch_add(1, Ordering::SeqCst);
@@ -812,6 +939,7 @@ mod tests {
                 running,
                 waiting,
                 passes: 4,
+                play: 1,
             };
             let spawn = Box::new(move |job| jobs.lock().unwrap().push_back(job));
             Coordinator::new(
@@ -819,6 +947,7 @@ mod tests {
                 self.clone(),
                 self.clone(),
                 self.clone(),
+                NoGames,
                 limits,
                 spawn,
             )
@@ -1273,6 +1402,7 @@ mod tests {
             running: 4,
             waiting: 400,
             passes: 4,
+            play: 3,
         };
         let spawn: Spawn = Box::new(|job| drop(std::thread::spawn(job)));
         let coordinator = Coordinator::new(
@@ -1280,6 +1410,7 @@ mod tests {
             busy.clone(),
             Spy::default(),
             Spy::default(),
+            NoGames,
             limits,
             spawn,
         );
@@ -1309,6 +1440,13 @@ mod tests {
         assert!((1..=4).contains(&peak), "{peak}");
     }
 
+    fn prepare(client: &Client, instance: i64, control: Control) -> Tracked {
+        let name = "x".into();
+        let work = Work::Prepare { instance, name };
+        let board = &client.inner.board;
+        board.start(&client.caller, work, None, State::Running, control)
+    }
+
     #[test]
     fn tasks_show_only_covered_work() {
         let spy = Spy::default();
@@ -1316,30 +1454,19 @@ mod tests {
         let window = coordinator.client("window", Grants::owner());
         let b_only = coordinator.client("test", only(&[2]));
         let none = coordinator.client("test", Grants::default());
-        let prepare = |instance| Work::Prepare {
-            instance,
-            name: "x".into(),
-        };
-        let flag = Arc::new(AtomicBool::new(false));
-        let a = window.track(prepare(1), Some(flag.clone())).unwrap();
-        let _b = window.track(prepare(2), None).unwrap();
-        assert_eq!(b_only.track(prepare(1), None).err(), Some(Refusal::Denied));
+        let gate = Arc::new(Gate::default());
+        let a = prepare(&window, 1, Control::Play(gate.clone()));
+        let _b = prepare(&window, 2, Control::None);
         let (attempt, _) = window
             .submit(search(Sources::All, Scope::Global), Explicit)
             .unwrap();
         spy.run_all();
         let linked = |t: &Task| t.attempt == Some(attempt.id());
         assert_eq!(window.tasks().iter().filter(|t| linked(t)).count(), 2);
-        let bypass = window.tasks().pop().unwrap().work;
-        for work in [bypass, Work::LoadVersions] {
-            assert_eq!(window.track(work, None).err(), Some(Refusal::Denied));
-        }
-
         assert_eq!(window.tasks().len(), 4);
         assert_eq!(b_only.tasks().len(), 3);
         assert!(none.tasks().is_empty());
-        assert!(!b_only.cancel(a.id()) && !flag.load(Ordering::SeqCst));
-        assert!(window.cancel(a.id()) && flag.load(Ordering::SeqCst));
+        assert!(!b_only.cancel(a.id()) && window.cancel(a.id()));
         let check = window.check_version("1.21", Explicit).unwrap();
         assert!(!b_only.cancel(check.task));
         assert_eq!(states(&window)[2], State::Succeeded);
@@ -1370,11 +1497,7 @@ mod tests {
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         assert!(!ready());
         spy.run_all();
-        let prepare = Work::Prepare {
-            instance: 2,
-            name: "x".into(),
-        };
-        let task = window.track(prepare, None).unwrap();
+        let task = prepare(&window, 2, Control::None);
         task.progress("Assets", 1, 2);
         assert!(ready() && !ready());
         task.finish(State::Succeeded);
@@ -1399,5 +1522,255 @@ mod tests {
         assert_eq!(report.caller, "window");
         assert_eq!(report.results[0].0, Source::Modrinth);
         assert_eq!(report.results[1].1, Err(SourceError::MissingKey));
+    }
+
+    type Script = Box<dyn Fn(&Instance, &Session) -> Result<(), Stop> + Send + Sync>;
+
+    struct Scripted(Script);
+
+    impl Games for Scripted {
+        fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop> {
+            (self.0)(item, session)
+        }
+    }
+
+    const LIMITS: Limits = Limits {
+        running: 4,
+        waiting: 400,
+        passes: 4,
+        play: 3,
+    };
+
+    /// Loads the library of `library` with real threads and the given game.
+    fn scripted(
+        versions: impl Versions + 'static,
+        script: impl Fn(&Instance, &Session) -> Result<(), Stop> + Send + Sync + 'static,
+    ) -> (Spy, Coordinator, Client) {
+        let spy = Spy::default();
+        library(&spy);
+        let coordinator = Coordinator::new(
+            spy.clone(),
+            versions,
+            spy.clone(),
+            spy.clone(),
+            Scripted(Box::new(script)),
+            LIMITS,
+            Box::new(|job| drop(std::thread::spawn(job))),
+        );
+        let window = coordinator.client("window", Grants::owner());
+        window.load_library().unwrap().reply.wait().unwrap();
+        spy.ran();
+        (spy, coordinator, window)
+    }
+
+    type Reports = std::sync::mpsc::Receiver<Progress>;
+
+    fn start(client: &Client, target: Target) -> (TaskId, Reports) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send = move |progress| drop(tx.send(progress));
+        (client.play(target, send).unwrap(), rx)
+    }
+
+    fn target(client: &Client, id: i64) -> Target {
+        let items = client.library().unwrap();
+        items.iter().find(|i| i.id == id).unwrap().target()
+    }
+
+    fn plays(client: &Client) -> Vec<Task> {
+        let play = |t: &Task| matches!(t.work, Work::Prepare { .. } | Work::Game { .. });
+        client.tasks().into_iter().filter(play).collect()
+    }
+
+    #[test]
+    fn a_play_ends_once_and_keeps_its_reason() {
+        let failed = || Stop::Failed("exit 1".into());
+        let error = State::Failed("exit 1".into());
+        for (opened, result, expected) in [
+            (false, Err(failed()), vec![error.clone()]),
+            (false, Err(Stop::Canceled), vec![State::Canceled]),
+            (true, Ok(()), vec![State::Succeeded]),
+            (true, Err(failed()), vec![State::Succeeded, error.clone()]),
+        ] {
+            let ends = result.clone();
+            let (_, _, window) = scripted(Spy::default(), move |_, session| {
+                session.report(Progress::Preparing("Assets", 1, 1));
+                if opened {
+                    assert!(session.launch());
+                    session.report(Progress::Running);
+                }
+                ends.clone()
+            });
+            for _ in 0..2 {
+                let (_, reports) = start(&window, target(&window, 1));
+                let last = reports.iter().last().unwrap();
+                assert!(match &result {
+                    Ok(()) => matches!(last, Progress::Finished),
+                    Err(Stop::Canceled) => matches!(last, Progress::Canceled),
+                    Err(_) => matches!(last, Progress::Failed(e) if e == "exit 1"),
+                });
+            }
+            let tasks = plays(&window);
+            let states: Vec<_> = tasks.iter().map(|t| t.state.clone()).collect();
+            assert_eq!(states, [expected.clone(), expected].concat());
+            let (first, second) = tasks.split_at(tasks.len() / 2);
+            assert!(first.iter().all(|t| t.attempt == first[0].attempt));
+            assert_ne!(first[0].attempt, second[0].attempt);
+        }
+    }
+
+    #[test]
+    fn only_one_game_at_a_time() {
+        let (open, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (spy, coordinator, window) = scripted(Spy::default(), move |_, session| {
+            assert!(session.launch());
+            session.report(Progress::Running);
+            wait.lock().unwrap().recv().unwrap();
+            Ok(())
+        });
+        let b_only = coordinator.client("test", only(&[2]));
+        let denied = b_only.play(target(&window, 1), |_| {}).err();
+        assert_eq!(denied, Some(Refusal::Denied));
+        assert!(spy.ran().is_empty() && plays(&window).is_empty());
+
+        let (task, reports) = start(&window, target(&window, 1));
+        assert!(matches!(reports.recv(), Ok(Progress::Running)));
+        assert!(!window.cancel(task));
+        assert_eq!(spy.ran(), ["resolve 1 true"]);
+        let before = window.tasks().len();
+        let again = window.play(target(&window, 1), |_| {}).err();
+        assert_eq!(again, Some(Refusal::SamePlay));
+        let other = b_only.play(target(&window, 2), |_| {}).err();
+        assert_eq!(other, Some(Refusal::OtherPlay));
+        assert!(spy.ran().is_empty() && window.tasks().len() == before);
+
+        let checks: Vec<_> = (0..4)
+            .map(|n| window.check_version(&n.to_string(), Explicit).unwrap())
+            .collect();
+        checks.into_iter().for_each(|c| c.reply.wait().unwrap());
+        open.send(()).unwrap();
+        assert!(matches!(reports.iter().last(), Some(Progress::Finished)));
+
+        let (_, reports) = start(&b_only, target(&window, 2));
+        open.send(()).unwrap();
+        assert!(matches!(reports.iter().last(), Some(Progress::Finished)));
+        assert_eq!(spy.ran().last().unwrap(), "resolve 2 false");
+    }
+
+    #[test]
+    fn a_changed_or_canceled_play_opens_nothing() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        let (_, _, window) = scripted(Spy::default(), move |_, session| {
+            session.report(Progress::Preparing("Assets", 0, 1));
+            while session.enter().is_some() {}
+            if session.launch() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(Stop::Canceled)
+        });
+        let (task, reports) = start(&window, target(&window, 1));
+        assert!(matches!(reports.recv(), Ok(Progress::Preparing(..))));
+        assert!(window.cancel(task));
+        assert!(matches!(reports.iter().last(), Some(Progress::Canceled)));
+
+        let old = target(&window, 1);
+        let edit = window.edit_instance(old, draft("A2")).unwrap();
+        edit.reply.wait().unwrap();
+        let (_, reports) = start(&window, old);
+        let last = reports.iter().last();
+        assert!(matches!(last, Some(Progress::Failed(e)) if e == i18n::STALE_INSTANCE));
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancel_or_launch_wins_never_both() {
+        for _ in 0..200 {
+            let gate = Gate::default();
+            let (canceled, launched) = std::thread::scope(|scope| {
+                let cancel = scope.spawn(|| gate.cancel());
+                let launched = gate.launch();
+                (cancel.join().unwrap(), launched)
+            });
+            assert_ne!(canceled, launched);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Usage {
+        /// Now and peak, for all work and for Play alone.
+        all: Arc<[AtomicUsize; 2]>,
+        play: Arc<[AtomicUsize; 2]>,
+        open: Arc<AtomicBool>,
+    }
+
+    impl Usage {
+        fn work(&self, play: bool) {
+            let counters = [Some(&self.all), play.then_some(&self.play)];
+            for [now, peak] in counters.iter().flatten().map(|c| &***c) {
+                peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            for [now, _] in counters.iter().flatten().map(|c| &***c) {
+                now.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Versions for Usage {
+        fn listed(&self, _: &str) -> bool {
+            true
+        }
+        fn load(&self, _: &AtomicBool) -> Result<Catalog, String> {
+            Err("offline".into())
+        }
+        fn check(&self, _: &str, _: &AtomicBool) -> Result<(), String> {
+            self.work(false);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn play_workers_share_the_limit_and_leave_room() {
+        let usage = Usage::default();
+        let game = usage.clone();
+        let (_, _, window) = scripted(usage.clone(), move |_, session| {
+            // More threads than slots, so only the queue can hold them back.
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        for _ in 0..50 {
+                            let _slot = session.enter().unwrap();
+                            game.work(true);
+                        }
+                    });
+                }
+            });
+            // Play holds everything it may have until the check below ends.
+            let held: Vec<_> = (0..3).map(|_| session.enter().unwrap()).collect();
+            session.report(Progress::Preparing("Held", 0, 1));
+            while !game.open.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            drop(held);
+            Ok(())
+        });
+        let (_, reports) = start(&window, target(&window, 1));
+        let checks: Vec<_> = (0..100)
+            .map(|n| {
+                let priority = if n % 2 == 0 { Automatic } else { Explicit };
+                window.check_version(&n.to_string(), priority).unwrap()
+            })
+            .collect();
+        checks.into_iter().for_each(|c| c.reply.wait().unwrap());
+        assert!(matches!(reports.recv(), Ok(Progress::Preparing(..))));
+        let check = window.check_version("beside", Automatic).unwrap();
+        check.reply.wait().unwrap();
+        usage.open.store(true, Ordering::SeqCst);
+        assert!(matches!(reports.iter().last(), Some(Progress::Finished)));
+        let peak = |c: &[AtomicUsize; 2]| c[1].load(Ordering::SeqCst);
+        assert_eq!((peak(&usage.all), peak(&usage.play)), (4, 3));
+        let jobs = window.inner.queue.usage();
+        assert_eq!(jobs, (0, 0));
     }
 }

@@ -5,6 +5,7 @@ use config::Configuration;
 pub mod catalog;
 pub mod coordinator;
 pub mod metadata;
+pub mod play;
 pub mod queue;
 pub mod tasks;
 pub mod versions;

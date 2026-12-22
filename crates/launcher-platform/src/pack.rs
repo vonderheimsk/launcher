@@ -69,12 +69,15 @@ fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
                 .as_nanos()
         ));
         fs::create_dir(&stage)?;
-        for (src, spec) in files {
+        let staged = files.iter().try_for_each(|(src, spec)| {
             let path = stage.join(src.file_name().unwrap());
             fs::copy(src, &path)?;
-            checked(&path, &spec.sha1)?;
+            checked(&path, &spec.sha1).map(drop)
+        });
+        if let Err(err) = staged.and_then(|()| Ok(fs::rename(&stage, &dest)?)) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err);
         }
-        fs::rename(stage, &dest)?;
     }
     ensure!(
         fs::symlink_metadata(&dest)?.is_dir() && fs::read_dir(&dest)?.count() == files.len(),
@@ -245,7 +248,7 @@ mod tests {
         });
         fs::write(&files[0].0, "original")?;
         assert!(publish(&a, &files).is_err());
-        assert!(!a.join("mods").exists());
+        assert_eq!(fs::read_dir(&a)?.count(), 0);
         fs::write(&files[1].0, "original")?;
         publish(&a, &files)?;
         publish(&b, &files)?;

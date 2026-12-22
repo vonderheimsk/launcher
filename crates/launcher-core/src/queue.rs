@@ -1,11 +1,13 @@
 use crate::coordinator::Refusal;
 use crate::i18n;
+use crate::play::Permit;
 use crate::tasks::{TaskId, Tracked, Work};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 pub type Spawn = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
@@ -14,6 +16,8 @@ pub struct Limits {
     pub running: usize,
     pub waiting: usize,
     pub passes: usize,
+    /// The part of `running` that Play may use.
+    pub play: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,12 +90,23 @@ struct Jobs<T> {
     running: usize,
     reserved: usize,
     list: Vec<Job<T>>,
+    /// Play workers waiting for a slot, in arrival order.
+    waiting: Vec<u64>,
+    entered: Vec<u64>,
+    /// Slots held by Play. Also counted in `running`.
+    playing: usize,
+}
+
+enum Turn<T> {
+    Job(Start<T>),
+    Play,
 }
 
 struct Inner<T> {
     spawn: Spawn,
     limits: Limits,
     jobs: Mutex<Jobs<T>>,
+    entered: Condvar,
 }
 
 pub(crate) struct Queue<T>(Arc<Inner<T>>);
@@ -126,14 +141,61 @@ impl<T: Clone + Send + 'static> Queue<T> {
     pub fn new(limits: Limits, spawn: Spawn) -> Self {
         Self(Arc::new(Inner {
             spawn,
-            limits,
+            limits: limits.usable(),
             jobs: Mutex::new(Jobs {
                 last: 0,
                 running: 0,
                 reserved: 0,
                 list: vec![],
+                waiting: vec![],
+                entered: vec![],
+                playing: 0,
             }),
+            entered: Condvar::new(),
         }))
+    }
+
+    #[cfg(test)]
+    pub fn usage(&self) -> (usize, usize) {
+        let jobs = self.0.jobs.lock().unwrap();
+        (jobs.running, jobs.playing)
+    }
+
+    pub fn play_limit(&self) -> usize {
+        self.0.limits.play
+    }
+
+    /// Waits for a slot in arrival order. `None` means canceled.
+    pub fn enter(&self, cancel: &AtomicBool) -> Option<Permit> {
+        let mut jobs = self.0.jobs.lock().unwrap();
+        jobs.last += 1;
+        let id = jobs.last;
+        jobs.waiting.push(id);
+        loop {
+            self.dispatch(jobs);
+            jobs = self.0.jobs.lock().unwrap();
+            let canceled = cancel.load(Ordering::Relaxed);
+            if let Some(i) = jobs.entered.iter().position(|&e| e == id) {
+                jobs.entered.remove(i);
+                drop(jobs);
+                let queue = self.clone();
+                let permit = Permit::new(move || queue.leave());
+                return (!canceled).then_some(permit);
+            }
+            if canceled {
+                jobs.waiting.retain(|&w| w != id);
+                return None;
+            }
+            let wait = Duration::from_millis(100);
+            jobs = self.0.entered.wait_timeout(jobs, wait).unwrap().0;
+        }
+    }
+
+    fn leave(&self) {
+        let mut jobs = self.0.jobs.lock().unwrap();
+        jobs.running -= 1;
+        jobs.playing -= 1;
+        self.dispatch(jobs);
     }
 
     pub fn reserve(&self, count: usize) -> Result<Room<T>, Refusal> {
@@ -259,10 +321,13 @@ impl<T: Clone + Send + 'static> Queue<T> {
     fn dispatch(&self, mut jobs: MutexGuard<Jobs<T>>) {
         let mut starts = vec![];
         while jobs.running < self.0.limits.running
-            && let Some(start) = jobs.next(self.0.limits.passes)
+            && let Some(turn) = jobs.next(self.0.limits)
         {
             jobs.running += 1;
-            starts.push(start);
+            match turn {
+                Turn::Job(start) => starts.push(start),
+                Turn::Play => self.0.entered.notify_all(),
+            }
         }
         drop(jobs);
         for Start { id, run, cancel } in starts {
@@ -279,6 +344,17 @@ impl<T: Clone + Send + 'static> Queue<T> {
 }
 
 impl Limits {
+    /// Play always gets a slot, and leaves one free when there are two or more.
+    fn usable(self) -> Self {
+        let running = self.running.max(1);
+        let play = self.play.clamp(1, (running - 1).max(1));
+        Self {
+            running,
+            play,
+            ..self
+        }
+    }
+
     fn admit<T>(&self, jobs: &Jobs<T>, new: usize, ready: usize) -> Result<(), Refusal> {
         let queued = jobs.list.iter().filter(|j| j.run.is_some()).count();
         let free = self.running.saturating_sub(jobs.running);
@@ -314,17 +390,20 @@ impl<T> Jobs<T> {
         }
     }
 
-    fn next(&mut self, passes: usize) -> Option<Start<T>> {
+    fn next(&mut self, limits: Limits) -> Option<Turn<T>> {
         let ready = |priority| {
             self.list
                 .iter()
                 .find(|j| j.ready() && j.priority == priority)
                 .map(|j| (j.id, j.passed))
         };
-        let explicit = ready(Priority::Explicit).map(|(id, _)| id);
+        let clicked = ready(Priority::Explicit).map(|(id, _)| id);
+        let room = self.playing < limits.play && self.running + self.reserved < limits.running;
+        let play = self.waiting.first().copied().filter(|_| room);
+        let explicit = clicked.into_iter().chain(play).min();
         let automatic = ready(Priority::Automatic);
         let id = match (explicit, automatic) {
-            (Some(_), Some((id, passed))) if passed >= passes => id,
+            (Some(_), Some((id, passed))) if passed >= limits.passes => id,
             (Some(id), _) | (None, Some((id, _))) => id,
             (None, None) => return None,
         };
@@ -335,13 +414,19 @@ impl<T> Jobs<T> {
                 }
             }
         }
+        if Some(id) == play {
+            self.waiting.remove(0);
+            self.entered.push(id);
+            self.playing += 1;
+            return Some(Turn::Play);
+        }
         let job = self.get(id)?;
         job.subscribers.iter().for_each(|s| s.task.running());
-        Some(Start {
+        Some(Turn::Job(Start {
             id,
             run: job.run.take()?,
             cancel: job.cancel.clone(),
-        })
+        }))
     }
 
     fn release(&mut self, id: u64) {
@@ -460,6 +545,32 @@ impl<T> Future for Reply<T> {
                 cell.1 = Some(cx.waker().clone());
                 Poll::Pending
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unusable_limits_are_corrected() {
+        for ((running, play), expected) in [
+            ((4, 3), (4, 3)),
+            ((4, 0), (4, 1)),
+            ((4, 4), (4, 3)),
+            ((4, 9), (4, 3)),
+            ((1, 1), (1, 1)),
+            ((0, 0), (1, 1)),
+        ] {
+            let limits = Limits {
+                running,
+                waiting: 0,
+                passes: 4,
+                play,
+            }
+            .usable();
+            assert_eq!((limits.running, limits.play), expected);
         }
     }
 }

@@ -280,13 +280,17 @@ mod tests {
             running: 2,
             waiting: 0,
             passes: 1,
+            play: 1,
         };
         let versions = crate::versions::MojangVersions {
             root: "unused".into(),
         };
         let store = crate::LibraryStore::new(Err("unused".into()));
+        let games = crate::MinecraftGames {
+            root: "unused".into(),
+        };
         let spawn = Box::new(|job: Box<dyn FnOnce() + Send>| job());
-        Coordinator::new(providers, versions, NoRead, store, limits, spawn)
+        Coordinator::new(providers, versions, NoRead, store, games, limits, spawn)
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use launcher_core::{
+    Progress,
     config::{Configuration, Java, Loader, Overrides, Preset},
     coordinator::{
         Client, Coordinator, Grants, Instances, ProjectContext, Projects, Providers, Refusal,
@@ -8,12 +9,12 @@ use launcher_core::{
     library::Draft,
     queue::{Limits, Stop},
 };
-use launcher_platform::{Library, LibraryStore, play, versions::MojangVersions};
+use launcher_platform::{Library, LibraryStore, MinecraftGames, versions::MojangVersions};
 use rusqlite::Connection;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 fn fixture(root: &Path, version: i64) -> Result<()> {
@@ -190,12 +191,18 @@ fn independent_settings_and_launch_guard() -> Result<()> {
         let items = Library::open(&root)?.list()?;
         assert_eq!(items, [other.clone(), a.clone()]);
         assert_eq!(items[1].config, config);
-        assert!(
-            play(&root, &a, &AtomicBool::new(false), |_| {})
-                .unwrap_err()
-                .to_string()
-                .contains("not supported")
-        );
+        let grants = Grants {
+            select: false,
+            ..Grants::owner()
+        };
+        let window = library(&root).client("window", grants);
+        load(&window).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send = move |progress| drop(tx.send(progress));
+        window.play(a.target(), send).unwrap();
+        drop(window);
+        let last = rx.iter().last();
+        assert!(matches!(last, Some(Progress::Failed(e)) if e.contains("not supported")));
         assert!(!root.join("instances").exists());
         assert_eq!(fs::read(root.join("store/test.jar"))?, b"original");
     }
@@ -258,12 +265,14 @@ fn library(root: &Path) -> Coordinator {
         running: 4,
         waiting: 16,
         passes: 4,
+        play: 3,
     };
     Coordinator::new(
         Unused,
         MojangVersions { root: root.into() },
         Unused,
         LibraryStore::new(Ok(root.into())),
+        MinecraftGames { root: root.into() },
         limits,
         Box::new(|job| drop(std::thread::spawn(job))),
     )

@@ -5,6 +5,7 @@ use launcher_core::{
     queue::Stop,
     versions::{Catalog, Kind},
 };
+use std::sync::Arc;
 
 const PAGE: usize = 10;
 
