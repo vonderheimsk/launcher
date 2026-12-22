@@ -179,6 +179,10 @@ pub const DENIED: &str = "Access denied. Check CURSEFORGE_API_KEY.";
 pub const RATE_LIMITED: &str = "Rate limited. Wait before retrying.";
 pub const UNREACHABLE: &str = "Could not reach the catalog. Check your connection and retry.";
 
+pub const INTERRUPTED: &str = "Search interrupted. Retry.";
+pub const TOO_MANY_SEARCHES: &str = "Too many searches are running. Retry in a moment.";
+pub const SEARCH_DENIED: &str = "This client is not allowed to run this search.";
+
 // Minecraft catalog
 pub const EMPTY_CATALOG: &str = "Empty Minecraft catalog.";
 pub const INVALID_ENTRY: &str = "Invalid Minecraft catalog entry.";

@@ -5,7 +5,10 @@ use gpui_component::{
     Sizable,
     menu::{DropdownMenu, PopupMenuItem},
 };
-use launcher_core::catalog::{Category, Listing, Loader, Page, Query, Source, projects};
+use launcher_core::{
+    catalog::{Category, Listing, Loader, Page, Query, Source, projects},
+    coordinator::{Scope, Search, SourceResult, Sources},
+};
 
 #[derive(Default)]
 struct Feed {
@@ -14,10 +17,14 @@ struct Feed {
 }
 
 impl Feed {
-    fn finish(&mut self, current: &Query, result: Result<Page, &'static str>) {
+    fn finish(&mut self, current: &Query, result: SourceResult) {
         if self.active.take().as_ref() == Some(current) {
-            self.result = Some(result);
+            self.result = Some(result.map_err(|e| e.message()));
         }
+    }
+
+    fn idle(&self) -> bool {
+        self.active.is_none() && self.result.is_none()
     }
 
     fn page(&self) -> Option<&Page> {
@@ -29,6 +36,13 @@ impl Feed {
 }
 
 const SOURCES: [Source; 2] = [Source::Modrinth, Source::CurseForge];
+
+fn slot(source: Source) -> usize {
+    match source {
+        Source::Modrinth => 0,
+        Source::CurseForge => 1,
+    }
+}
 
 pub(super) struct Discover {
     pub open: bool,
@@ -51,7 +65,7 @@ impl Discover {
             open: false,
             input,
             query: Query {
-                version: Some(metadata::GAME_VERSION),
+                version: Some(metadata::GAME_VERSION.into()),
                 ..Default::default()
             },
             source: None,
@@ -93,40 +107,57 @@ impl Launcher {
     // One in-flight request per source. Coalesce intermediate changes to the latest query.
     fn fetch_catalog(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        if !self.discover.open {
+        let d = &self.discover;
+        if !d.open {
             return;
         }
-        for (i, source) in SOURCES.into_iter().enumerate() {
-            if !self.discover.includes(i) {
-                continue;
+        let idle: Vec<Source> = SOURCES
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, _)| d.includes(i) && d.feeds[i].idle())
+            .map(|(_, source)| source)
+            .collect();
+        let sources = match idle[..] {
+            [] => return,
+            [source] => Sources::One(source),
+            _ => Sources::All,
+        };
+        let query = d.query.clone();
+        let search = Search {
+            sources,
+            query: query.clone(),
+            scope: Scope::Global,
+        };
+        match self.client.submit(search) {
+            Ok((_, parts)) => {
+                for part in parts {
+                    let i = slot(part.source());
+                    self.discover.feeds[i].active = Some(query.clone());
+                    let task = cx.background_executor().spawn(async move { part.run() });
+                    cx.spawn(async move |this, cx| {
+                        let result = task.await;
+                        let _ = this.update(cx, |app, cx| {
+                            let d = &mut app.discover;
+                            d.feeds[i].finish(&d.query, result);
+                            app.fetch_catalog(cx);
+                        });
+                    })
+                    .detach();
+                }
             }
-            let feed = &mut self.discover.feeds[i];
-            if feed.active.is_some() || feed.result.is_some() {
-                continue;
+            Err(refusal) => {
+                for source in idle {
+                    self.discover.feeds[slot(source)].result = Some(Err(refusal.message()));
+                }
             }
-            let query = self.discover.query.clone();
-            feed.active = Some(query.clone());
-            let task = cx
-                .background_executor()
-                .spawn(async move { launcher_platform::catalog::search(source, &query) });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |app, cx| {
-                    let d = &mut app.discover;
-                    let feed = &mut d.feeds[i];
-                    feed.finish(&d.query, result);
-                    app.fetch_catalog(cx);
-                });
-            })
-            .detach();
         }
     }
 
-    fn filter<T: Copy + PartialEq + 'static>(
+    fn filter<T: Clone + PartialEq + 'static>(
         &self,
         id: &'static str,
         current: T,
-        options: &'static [(T, &'static str)],
+        options: Vec<(T, &'static str)>,
         set: fn(&mut Query, T),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -140,12 +171,13 @@ impl Launcher {
             .label(label)
             .child(icon("\u{e70d}").text_size(px(10.)))
             .dropdown_menu(move |mut menu, _, _| {
-                for &(value, name) in options {
+                for (value, name) in options.clone() {
                     let app = app.clone();
-                    menu = menu.item(PopupMenuItem::new(name).checked(value == current).on_click(
+                    let checked = value == current;
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(
                         move |_, _, cx| {
                             let _ = app.update(cx, |app, cx| {
-                                set(&mut app.discover.query, value);
+                                set(&mut app.discover.query, value.clone());
                                 app.submit(cx);
                             });
                         },
@@ -210,23 +242,24 @@ impl Launcher {
                 h_flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(self.filter(
-                        "version",
-                        q.version,
-                        &[
-                            (None, i18n::ALL_VERSIONS),
-                            (Some("1.21.1"), "1.21.1"),
-                            (Some("1.21"), "1.21"),
-                            (Some("1.20.1"), "1.20.1"),
-                            (Some("1.19.2"), "1.19.2"),
-                        ],
-                        |q, v| q.version = v,
-                        cx,
-                    ))
+                    .child(
+                        self.filter(
+                            "version",
+                            q.version.clone(),
+                            std::iter::once((None, i18n::ALL_VERSIONS))
+                                .chain(
+                                    ["1.21.1", "1.21", "1.20.1", "1.19.2"]
+                                        .map(|v| (Some(v.into()), v)),
+                                )
+                                .collect(),
+                            |q, v| q.version = v,
+                            cx,
+                        ),
+                    )
                     .child(self.filter(
                         "loader",
                         q.loader,
-                        &[
+                        vec![
                             (None, i18n::ALL_LOADERS),
                             (Some(Loader::NeoForge), "NeoForge"),
                             (Some(Loader::Fabric), "Fabric"),
@@ -238,7 +271,7 @@ impl Launcher {
                     .child(self.filter(
                         "category",
                         q.category,
-                        &[
+                        vec![
                             (None, i18n::ALL_CATEGORIES),
                             (Some(Category::Adventure), i18n::ADVENTURE),
                             (Some(Category::Magic), i18n::MAGIC),
@@ -252,7 +285,7 @@ impl Launcher {
                     .child(self.filter(
                         "sort",
                         q.downloads,
-                        &[(false, i18n::RANK), (true, i18n::DOWNLOADS)],
+                        vec![(false, i18n::RANK), (true, i18n::DOWNLOADS)],
                         |q, v| q.downloads = v,
                         cx,
                     )),
@@ -411,6 +444,7 @@ fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launcher_core::catalog::SourceError;
     #[test]
     fn catalog_ignores_a_late_response_after_filter_changes() {
         let old = Query::default();
@@ -422,7 +456,7 @@ mod tests {
             active: Some(old),
             result: None,
         };
-        feed.finish(&current, Err("old error"));
+        feed.finish(&current, Err(SourceError::Unreachable));
         assert!(feed.active.is_none() && feed.result.is_none());
         feed.active = Some(current.clone());
         feed.finish(

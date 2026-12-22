@@ -1,4 +1,6 @@
 //! Source-independent catalog search and publisher-confirmed identities.
+use crate::i18n;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Modrinth,
@@ -32,14 +34,14 @@ pub enum Category {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Query {
     pub text: String,
-    pub version: Option<&'static str>,
+    pub version: Option<String>,
     pub loader: Option<Loader>,
     pub category: Option<Category>,
     pub downloads: bool,
     pub page: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing {
     pub source: Source,
     pub id: String,
@@ -61,10 +63,34 @@ impl Listing {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub items: Vec<Listing>,
     pub more: bool,
+}
+
+/// Why one source returned no page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceError {
+    MissingKey,
+    Denied,
+    RateLimited,
+    Unreachable,
+    InvalidResponse,
+    Interrupted,
+}
+
+impl SourceError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MissingKey => i18n::MISSING_KEY,
+            Self::Denied => i18n::DENIED,
+            Self::RateLimited => i18n::RATE_LIMITED,
+            Self::Unreachable => i18n::UNREACHABLE,
+            Self::InvalidResponse => i18n::INVALID_RESPONSE,
+            Self::Interrupted => i18n::INTERRUPTED,
+        }
+    }
 }
 
 // Publisher IDs from gradle.properties on each project's 1.21.1 branch.

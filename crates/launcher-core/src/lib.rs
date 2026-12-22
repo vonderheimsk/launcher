@@ -3,6 +3,7 @@ pub mod config;
 pub mod i18n;
 use config::Configuration;
 pub mod catalog;
+pub mod coordinator;
 pub mod metadata;
 pub mod versions;
 

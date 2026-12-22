@@ -15,8 +15,13 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     v_flex,
 };
-use launcher_core::{Instance, Progress, config::Configuration, i18n, metadata};
-use launcher_platform::Library;
+use launcher_core::{
+    Instance, Progress,
+    config::Configuration,
+    coordinator::{Client, Coordinator, Grants, ProjectContext, Projects},
+    i18n, metadata,
+};
+use launcher_platform::{Library, catalog::PublicCatalogs};
 use std::{
     sync::{
         Arc,
@@ -31,6 +36,17 @@ const PANEL: u32 = 0x18181b;
 const LINE: u32 = 0x2c2c31;
 const MUTED: u32 = 0xa1a1aa;
 const MINT: u32 = 0x53e4a0;
+/// Provider calls admitted at once. A test limit until P05 is measured.
+const SEARCH_CAPACITY: usize = 4;
+
+/// The window has no contextual search yet. A04 adds the library reader.
+struct NoProjectReader;
+
+impl Projects for NoProjectReader {
+    fn search_context(&self, _: i64) -> Option<ProjectContext> {
+        None
+    }
+}
 
 struct Form {
     config: Configuration,
@@ -40,6 +56,7 @@ struct Form {
 }
 
 struct Launcher {
+    client: Client,
     versions: versions::Picker,
     discover: discover::Discover,
     search: Entity<InputState>,
@@ -62,7 +79,9 @@ impl Launcher {
             }
         })
         .detach();
+        let coordinator = Coordinator::new(PublicCatalogs, NoProjectReader, SEARCH_CAPACITY);
         let mut app = Self {
+            client: coordinator.client("window", Grants::owner()),
             versions: versions::Picker::new(window, cx),
             discover: discover::Discover::new(window, cx),
             search,

@@ -1,19 +1,28 @@
-use launcher_core::catalog::{Category, Listing, Loader, Page, Query, Source};
-use launcher_core::i18n;
+use launcher_core::catalog::{Category, Listing, Loader, Page, Query, Source, SourceError};
+use launcher_core::coordinator::{Providers, SourceResult};
 use serde::Deserialize;
 use std::time::Duration;
 
 pub(crate) const KEY: &str = "CURSEFORGE_API_KEY";
 const LIMIT: usize = 10;
-const INVALID: &str = i18n::INVALID_RESPONSE;
-const MISSING: &str = i18n::MISSING_KEY;
+const INVALID: SourceError = SourceError::InvalidResponse;
+const MISSING: SourceError = SourceError::MissingKey;
+
+/// The public Modrinth and CurseForge catalogs.
+pub struct PublicCatalogs;
+
+impl Providers for PublicCatalogs {
+    fn search(&self, source: Source, query: &Query) -> SourceResult {
+        search(source, query)
+    }
+}
 
 fn params(source: Source, q: &Query) -> Vec<(&'static str, String)> {
     let offset = (q.page * LIMIT).to_string();
     match source {
         Source::Modrinth => {
             let mut facets = vec![vec!["project_type:mod".to_string()]];
-            if let Some(version) = q.version {
+            if let Some(version) = &q.version {
                 facets.push(vec![format!("versions:{version}")]);
             }
             if let Some(loader) = q.loader {
@@ -62,8 +71,8 @@ fn params(source: Source, q: &Query) -> Vec<(&'static str, String)> {
             if q.downloads {
                 p.extend([("sortField", "6".into()), ("sortOrder", "desc".into())]);
             }
-            if let Some(version) = q.version {
-                p.push(("gameVersion", version.into()));
+            if let Some(version) = &q.version {
+                p.push(("gameVersion", version.clone()));
             }
             if let Some(loader) = q.loader {
                 p.push((
@@ -139,7 +148,7 @@ fn valid_slug(slug: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
-fn parse(source: Source, page: usize, bytes: &[u8]) -> Result<Page, &'static str> {
+fn parse(source: Source, page: usize, bytes: &[u8]) -> SourceResult {
     let (items, total): (Vec<Listing>, usize) = match source {
         Source::Modrinth => {
             let data: Modrinth = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
@@ -201,7 +210,7 @@ fn parse(source: Source, page: usize, bytes: &[u8]) -> Result<Page, &'static str
     })
 }
 
-pub fn search(source: Source, q: &Query) -> Result<Page, &'static str> {
+pub fn search(source: Source, q: &Query) -> SourceResult {
     let url = match source {
         Source::Modrinth => "https://api.modrinth.com/v2/search",
         Source::CurseForge => "https://api.curseforge.com/v1/mods/search",
@@ -238,9 +247,9 @@ pub fn search(source: Source, q: &Query) -> Result<Page, &'static str> {
         request = request.header("x-api-key", key.trim());
     }
     let mut response = request.call().map_err(|err| match err {
-        ureq::Error::StatusCode(401 | 403) if source == Source::CurseForge => i18n::DENIED,
-        ureq::Error::StatusCode(429) => i18n::RATE_LIMITED,
-        _ => i18n::UNREACHABLE,
+        ureq::Error::StatusCode(401 | 403) if source == Source::CurseForge => SourceError::Denied,
+        ureq::Error::StatusCode(429) => SourceError::RateLimited,
+        _ => SourceError::Unreachable,
     })?;
     let bytes = response
         .body_mut()
@@ -254,13 +263,17 @@ pub fn search(source: Source, q: &Query) -> Result<Page, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launcher_core::catalog::projects;
+    use launcher_core::coordinator::{
+        Coordinator, Grants, Outcome, Part, ProjectContext, Projects, Scope, Search, Sources,
+    };
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_pagination() {
         for (text, loader) in [("Sodium", None), ("", Some(Loader::NeoForge))] {
             let mut query = Query {
                 text: text.into(),
-                version: Some("1.21.1"),
+                version: Some("1.21.1".into()),
                 loader,
                 ..Query::default()
             };
@@ -293,7 +306,7 @@ mod tests {
     fn catalog_search_contracts() {
         let q = Query {
             text: "a & b".into(),
-            version: Some("1.21.1"),
+            version: Some("1.21.1".into()),
             loader: Some(Loader::NeoForge),
             category: Some(Category::Magic),
             page: 1,
@@ -323,12 +336,125 @@ mod tests {
         assert!(mr.more);
         assert!(parse(Source::Modrinth, 0, b"{}").is_err());
     }
+    struct Recorded;
+
+    impl Providers for Recorded {
+        fn search(&self, source: Source, q: &Query) -> SourceResult {
+            let bytes: &[u8] = match (source, q.page) {
+                (Source::Modrinth, 0) => br#"{"hits":[
+                  {"slug":"waystones-clone","project_id":"other","title":"Waystones","description":"","author":"A","downloads":2},
+                  {"slug":"waystones","project_id":"LOpKHB2A","title":"Waystones","description":"","author":"Blay","downloads":11}
+                ],"total_hits":12}"#,
+                (Source::Modrinth, _) => br#"{"hits":[
+                  {"slug":"sodium","project_id":"AANobbMI","title":"Sodium","description":"","author":"J","downloads":1}
+                ],"total_hits":12}"#,
+                (Source::CurseForge, 0) => br#"{"data":[{"slug":"waystones","id":245755,"name":"Waystones","summary":"","authors":[],"downloadCount":15.0}],"pagination":{"totalCount":1}}"#,
+                (Source::CurseForge, _) => return Err(SourceError::Unreachable),
+            };
+            parse(source, q.page, bytes)
+        }
+    }
+
+    struct NoRead;
+
+    impl Projects for NoRead {
+        fn search_context(&self, _: i64) -> Option<ProjectContext> {
+            panic!("a global search read an instance")
+        }
+    }
+
+    #[test]
+    fn catalog_action_matches_between_clients() {
+        let coordinator = Coordinator::new(Recorded, NoRead, 2);
+        let run = |caller: &str, grants: Grants, page| {
+            let (attempt, parts) = coordinator
+                .client(caller, grants)
+                .submit(Search {
+                    sources: Sources::All,
+                    scope: Scope::Global,
+                    query: Query {
+                        page,
+                        ..Query::default()
+                    },
+                })
+                .unwrap();
+            let shown: Vec<_> = parts.into_iter().map(Part::run).collect();
+            let report = attempt.report().unwrap();
+            // What the window receives per source is what the report holds.
+            assert!(shown.iter().eq(report.results.iter().map(|(_, r)| r)));
+            (report.results.clone(), report.outcome)
+        };
+        let delegated = Grants {
+            search: true,
+            ..Grants::default()
+        };
+        for page in [0, 1] {
+            assert_eq!(
+                run("window", Grants::owner(), page),
+                run("test", delegated.clone(), page)
+            );
+        }
+        let (first, outcome) = run("test", delegated.clone(), 0);
+        assert_eq!(outcome, Outcome::Succeeded);
+        let (mr, cf) = (first[0].1.as_ref().unwrap(), first[1].1.as_ref().unwrap());
+        assert!(mr.more && !cf.more);
+        let rows = projects(&mr.items, &cf.items);
+        let ids: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|row| row.iter().map(|l| l.id.as_str()).collect())
+            .collect();
+        assert_eq!(ids, [vec!["other"], vec!["245755", "LOpKHB2A"]]);
+        let (second, outcome) = run("test", delegated, 1);
+        assert_eq!(outcome, Outcome::Partial);
+        assert_eq!(second[0].1.as_ref().unwrap().items[0].id, "AANobbMI");
+        assert_eq!(second[1].1, Err(SourceError::Unreachable));
+    }
+
+    /// Prints what the action returns, to compare with the window.
+    #[test]
+    #[ignore = "live public catalog"]
+    fn catalog_live_action() {
+        let coordinator = Coordinator::new(PublicCatalogs, NoRead, 2);
+        let (attempt, parts) = coordinator
+            .client("test", Grants::owner())
+            .submit(Search {
+                sources: Sources::All,
+                scope: Scope::Global,
+                query: Query {
+                    text: std::env::var("CATALOG_QUERY").unwrap_or_default(),
+                    version: Some("1.21.1".into()),
+                    ..Query::default()
+                },
+            })
+            .unwrap();
+        parts.into_iter().for_each(|p| drop(p.run()));
+        let report = attempt.report().unwrap();
+        println!("outcome {:?}", report.outcome);
+        for (source, result) in &report.results {
+            match result {
+                Ok(page) => {
+                    for item in &page.items {
+                        println!(
+                            "{} {} {} | {}",
+                            source.name(),
+                            item.id,
+                            item.title,
+                            item.author
+                        );
+                    }
+                    println!("{} more={}", source.name(), page.more);
+                }
+                Err(e) => println!("{} {e:?}", source.name()),
+            }
+        }
+    }
+
     #[test]
     #[ignore = "live public catalog"]
     fn catalog_live_waystones() {
         let query = Query {
             text: "Waystones".into(),
-            version: Some("1.21.1"),
+            version: Some("1.21.1".into()),
             loader: Some(Loader::NeoForge),
             ..Query::default()
         };
