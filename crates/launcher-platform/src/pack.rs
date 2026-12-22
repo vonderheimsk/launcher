@@ -208,7 +208,7 @@ mod tests {
         let mut cmd = Command::new(&java);
         cmd.env_remove(crate::catalog::KEY);
         let mut jars = Vec::new();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = launcher_core::queue::Cancel::default();
         let profile = prepare(
             &root,
             &dir,

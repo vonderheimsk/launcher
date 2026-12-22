@@ -4,7 +4,7 @@ use crate::play::Permit;
 use crate::tasks::{TaskId, Tracked, Work};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -50,7 +50,36 @@ impl From<String> for Stop {
     }
 }
 
-pub(crate) type Run<T> = Box<dyn FnOnce(&AtomicBool) -> Result<T, Stop> + Send>;
+/// Stops one piece of work, and tells when it only waits for a server.
+#[derive(Default)]
+pub struct Cancel {
+    stopped: AtomicBool,
+    waiting: AtomicUsize,
+}
+
+impl Cancel {
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Closing does not wait for `run`, so it must not write anything.
+    pub fn waiting<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let result = run();
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    pub(crate) fn waits(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) type Run<T> = Box<dyn FnOnce(&Cancel) -> Result<T, Stop> + Send>;
 type Notify<T> = Box<dyn FnOnce(Tracked, Result<T, Stop>) + Send>;
 
 pub(crate) struct Subscriber<T> {
@@ -74,7 +103,7 @@ struct Job<T> {
     passed: usize,
     after: Vec<u64>,
     run: Option<Run<T>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancel>,
     subscribers: Vec<Subscriber<T>>,
 }
 
@@ -90,6 +119,8 @@ struct Jobs<T> {
     running: usize,
     reserved: usize,
     list: Vec<Job<T>>,
+    /// Started and not returned, canceled or not.
+    started: Vec<(u64, Arc<Cancel>)>,
     /// Play workers waiting for a slot, in arrival order.
     waiting: Vec<u64>,
     entered: Vec<u64>,
@@ -120,7 +151,7 @@ impl<T> Clone for Queue<T> {
 struct Start<T> {
     id: u64,
     run: Run<T>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancel>,
 }
 
 pub(crate) struct Room<T> {
@@ -147,6 +178,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
                 running: 0,
                 reserved: 0,
                 list: vec![],
+                started: vec![],
                 waiting: vec![],
                 entered: vec![],
                 playing: 0,
@@ -165,8 +197,14 @@ impl<T: Clone + Send + 'static> Queue<T> {
         self.0.limits.play
     }
 
+    /// Whether anything started may still write. `waits` counts the Play slots held by requests.
+    pub fn busy(&self, waits: usize) -> bool {
+        let jobs = self.0.jobs.lock().unwrap();
+        jobs.playing > waits || jobs.started.iter().any(|(_, cancel)| cancel.waits() == 0)
+    }
+
     /// Waits for a slot in arrival order. `None` means canceled.
-    pub fn enter(&self, cancel: &AtomicBool) -> Option<Permit> {
+    pub fn enter(&self, cancel: &Cancel) -> Option<Permit> {
         let mut jobs = self.0.jobs.lock().unwrap();
         jobs.last += 1;
         let id = jobs.last;
@@ -174,7 +212,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
         loop {
             self.dispatch(jobs);
             jobs = self.0.jobs.lock().unwrap();
-            let canceled = cancel.load(Ordering::Relaxed);
+            let canceled = cancel.stopped();
             if let Some(i) = jobs.entered.iter().position(|&e| e == id) {
                 jobs.entered.remove(i);
                 drop(jobs);
@@ -315,6 +353,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
         }
         let mut jobs = self.0.jobs.lock().unwrap();
         jobs.running -= 1;
+        jobs.started.retain(|(started, _)| *started != id);
         self.dispatch(jobs);
     }
 
@@ -422,11 +461,13 @@ impl<T> Jobs<T> {
         }
         let job = self.get(id)?;
         job.subscribers.iter().for_each(|s| s.task.running());
-        Some(Turn::Job(Start {
+        let start = Start {
             id,
             run: job.run.take()?,
             cancel: job.cancel.clone(),
-        }))
+        };
+        self.started.push((id, start.cancel.clone()));
+        Some(Turn::Job(start))
     }
 
     fn release(&mut self, id: u64) {
@@ -437,7 +478,7 @@ impl<T> Jobs<T> {
             return;
         }
         if let Some(job) = self.take(id) {
-            job.cancel.store(true, Ordering::Relaxed);
+            job.cancel.stop();
             job.after
                 .into_iter()
                 .for_each(|needed| self.release(needed));

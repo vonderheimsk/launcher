@@ -1,5 +1,6 @@
 use crate::download::Installer;
 use anyhow::{Context, Result, ensure};
+use launcher_core::queue::Cancel;
 use launcher_core::versions::{Kind, Version};
 use launcher_core::{coordinator, i18n};
 use serde::Deserialize;
@@ -8,7 +9,6 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
 };
 
 pub use launcher_core::versions::Catalog;
@@ -91,11 +91,11 @@ impl coordinator::Versions for MojangVersions {
         id == launcher_core::GAME || self.root.join(CACHE).is_file()
     }
 
-    fn load(&self, cancel: &AtomicBool) -> Result<Catalog, String> {
+    fn load(&self, cancel: &Cancel) -> Result<Catalog, String> {
         load(&self.root, &Installer::new(cancel, &|_| {})).map_err(|e| e.to_string())
     }
 
-    fn check(&self, id: &str, cancel: &AtomicBool) -> Result<(), String> {
+    fn check(&self, id: &str, cancel: &Cancel) -> Result<(), String> {
         let install = Installer::new(cancel, &|_| {});
         crate::vanilla::check_version(&self.root, id, &install).map_err(|e| e.to_string())
     }
@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn failures_keep_the_saved_list() -> Result<()> {
         let root = folder("list");
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let mut offline = Installer::new(&cancel, &|_| {});
         offline.offline = true;
         assert!(load(&root, &offline).is_err());
@@ -205,7 +205,7 @@ mod tests {
         let root = folder("readers");
         let lists = ["1.20.6", "1.21"].map(|id| manifest(id, &"b".repeat(40)));
         accept(&root, &lists[0])?;
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let install = Installer::new(&cancel, &|_| {});
         std::thread::scope(|scope| {
             for list in &lists {
@@ -229,7 +229,7 @@ mod tests {
         let root = folder("shared");
         let sha1 = Sha1::from(b"game").digest().to_string();
         accept(&root, &manifest("1.20.6", &sha1))?;
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let mut install = Installer::new(&cancel, &|_| {});
         install.offline = true;
         let path = root.join(format!("metadata/versions/{sha1}.json"));
@@ -251,7 +251,7 @@ mod tests {
     #[ignore = "Reads the live Minecraft manifest into a disposable M322_TEST_ROOT"]
     fn compare_catalog() -> Result<()> {
         let root = std::path::PathBuf::from(std::env::var("M322_TEST_ROOT")?);
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let live = load(&root, &Installer::new(&cancel, &|_| {}))?;
         assert!(!live.cached);
         let mut offline = Installer::new(&cancel, &|_| {});

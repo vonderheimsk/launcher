@@ -398,7 +398,7 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
 mod tests {
     use super::*;
     use launcher_core::Progress;
-    use std::sync::atomic::AtomicBool;
+    use launcher_core::queue::Cancel;
 
     #[test]
     #[ignore = "Requires the official 1.0 manifest in M322_LEGACY"]
@@ -422,7 +422,7 @@ mod tests {
     #[ignore = "Requires a disposable reference cache and catalog in M322_TEST_ROOT"]
     fn two_releases() -> Result<()> {
         let root = PathBuf::from(std::env::var("M322_TEST_ROOT")?);
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let mut install = Installer::new(&cancel, &|_| {});
         let mut db = crate::Library::open(&root)?;
         for (id, version) in [(321, "1.20.6"), (322, "1.21.1")] {
@@ -478,7 +478,7 @@ mod tests {
         let items = library.list()?;
         assert_eq!(items.len(), 2);
         for item in items {
-            let cancel = AtomicBool::new(false);
+            let cancel = Cancel::default();
             launch(&root, &item, &Installer::new(&cancel, &|_| {}))?;
         }
         Ok(())
@@ -488,7 +488,7 @@ mod tests {
     #[ignore = "Downloads the reference installation to a disposable directory"]
     fn prepare_reference() -> Result<()> {
         let root = std::env::current_dir()?.join("../../target/m1-check");
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let progress = |p| {
             if let Progress::Preparing(label, n, total) = p
                 && (n % 128 == 0 || n == total)

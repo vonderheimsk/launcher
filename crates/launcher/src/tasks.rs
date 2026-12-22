@@ -51,6 +51,9 @@ fn status(task: &Task) -> (String, u32) {
 
 impl Launcher {
     pub(super) fn toggle_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
         self.tasks_open = !self.tasks_open;
         let focus = if self.tasks_open {
             &self.tasks_focus

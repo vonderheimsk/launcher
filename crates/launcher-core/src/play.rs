@@ -1,9 +1,6 @@
-use crate::queue::Stop;
+use crate::queue::{Cancel, Stop};
 use crate::{Instance, Progress};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 pub trait Games: Send + Sync {
     /// Returns when the game closes.
@@ -13,7 +10,7 @@ pub trait Games: Send + Sync {
 /// Decides once whether a Play was canceled or launched.
 #[derive(Default)]
 pub(crate) struct Gate {
-    canceled: AtomicBool,
+    cancel: Cancel,
     launched: Mutex<bool>,
 }
 
@@ -21,15 +18,23 @@ impl Gate {
     pub fn cancel(&self) -> bool {
         let launched = self.launched.lock().unwrap();
         if !*launched {
-            self.canceled.store(true, Ordering::Relaxed);
+            self.cancel.stop();
         }
         !*launched
     }
 
     pub fn launch(&self) -> bool {
         let mut launched = self.launched.lock().unwrap();
-        *launched = !self.canceled.load(Ordering::Relaxed);
+        *launched = !self.cancel.stopped();
         *launched
+    }
+
+    pub fn launched(&self) -> bool {
+        *self.launched.lock().unwrap()
+    }
+
+    pub fn waits(&self) -> usize {
+        self.cancel.waits()
     }
 }
 
@@ -50,7 +55,7 @@ impl Drop for Permit {
     }
 }
 
-type Enter = Box<dyn Fn(&AtomicBool) -> Option<Permit> + Send + Sync>;
+type Enter = Box<dyn Fn(&Cancel) -> Option<Permit> + Send + Sync>;
 
 pub struct Session {
     gate: Arc<Gate>,
@@ -74,8 +79,8 @@ impl Session {
         }
     }
 
-    pub fn canceled(&self) -> &AtomicBool {
-        &self.gate.canceled
+    pub fn cancel(&self) -> &Cancel {
+        &self.gate.cancel
     }
 
     pub fn workers(&self) -> usize {
@@ -84,7 +89,7 @@ impl Session {
 
     /// Waits for a slot. `None` means the Play was canceled.
     pub fn enter(&self) -> Option<Permit> {
-        (self.enter)(&self.gate.canceled)
+        (self.enter)(&self.gate.cancel)
     }
 
     /// Call right before creating the game process, and create it only if this returns true.

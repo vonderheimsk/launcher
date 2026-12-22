@@ -3,6 +3,7 @@ mod download;
 mod endpoints;
 mod pack;
 mod schema;
+pub mod signal;
 mod vanilla;
 pub mod versions;
 pub use vanilla::MinecraftGames;
@@ -18,6 +19,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 pub struct Library {
@@ -27,13 +29,24 @@ pub struct Library {
 
 impl Library {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_within(root, Duration::ZERO)
+    }
+
+    /// Waits for a launcher that is exiting to release the library.
+    pub fn open_within(root: &Path, wait: Duration) -> Result<Self> {
+        let until = Instant::now() + wait;
         fs::create_dir_all(root)?;
         let lock = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(root.join("launcher.lock"))?;
-        lock.try_lock().context(i18n::LIBRARY_BUSY)?;
+        while let Err(err) = lock.try_lock() {
+            if Instant::now() >= until {
+                return Err(err).context(i18n::LIBRARY_BUSY);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let mut db = Connection::open(root.join("library.sqlite3"))?;
         schema::initialize(&mut db, root)?;
         Ok(Self { db, _lock: lock })
@@ -162,7 +175,7 @@ impl Store for LibraryStore {
         let mut library = self.library.lock().unwrap();
         if library.is_none() {
             let root = self.root.as_ref().map_err(Clone::clone)?;
-            *library = Some(Library::open(root).map_err(text)?);
+            *library = Some(Library::open_within(root, Duration::from_secs(1)).map_err(text)?);
         }
         let library = library.as_ref().unwrap();
         match only {

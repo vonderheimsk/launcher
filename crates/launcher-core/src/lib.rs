@@ -43,7 +43,7 @@ impl Instance {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
     Preparing(&'static str, usize, usize),
     Running,

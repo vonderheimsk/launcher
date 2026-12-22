@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod closing;
 mod cover;
 mod discover;
 mod home;
@@ -24,12 +25,15 @@ use launcher_core::{
     library::{Draft, Target},
     metadata,
     queue::{Limits, Priority, Stop},
-    tasks::TaskId,
+    tasks::{Play, TaskId},
 };
 use launcher_platform::{
-    LibraryStore, MinecraftGames, catalog::PublicCatalogs, versions::MojangVersions,
+    LibraryStore, MinecraftGames,
+    catalog::PublicCatalogs,
+    signal::{Claim, claim},
+    versions::MojangVersions,
 };
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 const BG: u32 = 0x0c0c0f;
 const PANEL: u32 = 0x18181b;
@@ -75,8 +79,30 @@ struct Form {
     player: Entity<InputState>,
 }
 
+fn coordinator(data: Result<PathBuf, String>, cx: &gpui::App) -> Coordinator {
+    let executor = cx.background_executor().clone();
+    Coordinator::new(
+        PublicCatalogs::default(),
+        MojangVersions {
+            root: data.clone().unwrap_or_default(),
+        },
+        NoProjectReader,
+        LibraryStore::new(data.clone()),
+        MinecraftGames {
+            root: data.unwrap_or_default(),
+        },
+        LIMITS,
+        Box::new(move |job| executor.spawn(async move { job() }).detach()),
+    )
+}
+
 struct Launcher {
+    coordinator: Coordinator,
     client: Client,
+    closing: Option<closing::Closing>,
+    /// Someone opened the launcher again while this window was closing.
+    wanted: bool,
+    close_focus: FocusHandle,
     focus: FocusHandle,
     tasks_focus: FocusHandle,
     tasks_open: bool,
@@ -90,6 +116,8 @@ struct Launcher {
     items: Vec<Instance>,
     form: Option<Form>,
     message: String,
+    /// The last Play shown here.
+    play: Option<Play>,
     job: Option<TaskId>,
     playing: Option<i64>,
     running: bool,
@@ -97,7 +125,13 @@ struct Launcher {
 }
 
 impl Launcher {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `seen` is the last Play an earlier window showed.
+    fn new(
+        coordinator: Coordinator,
+        seen: Option<Play>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_INSTANCES));
         cx.subscribe_in(&search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -105,25 +139,12 @@ impl Launcher {
             }
         })
         .detach();
-        let data = std::env::current_exe()
-            .map(|p| p.with_file_name("data"))
-            .map_err(|e| e.to_string());
-        let executor = cx.background_executor().clone();
-        let coordinator = Coordinator::new(
-            PublicCatalogs::default(),
-            MojangVersions {
-                root: data.clone().unwrap_or_default(),
-            },
-            NoProjectReader,
-            LibraryStore::new(data.clone()),
-            MinecraftGames {
-                root: data.unwrap_or_default(),
-            },
-            LIMITS,
-            Box::new(move |job| executor.spawn(async move { job() }).detach()),
-        );
         let mut app = Self {
             client: coordinator.client("window", Grants::owner()),
+            coordinator,
+            closing: None,
+            wanted: false,
+            close_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             tasks_focus: cx.focus_handle(),
             tasks_open: false,
@@ -137,6 +158,7 @@ impl Launcher {
             items: vec![],
             form: None,
             message: String::new(),
+            play: seen.filter(|play| !play.active()),
             job: None,
             playing: None,
             running: false,
@@ -145,7 +167,9 @@ impl Launcher {
         app.focus.focus(window, cx);
         // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
-            let focus = if app.tasks_open {
+            let focus = if app.closing.is_some() {
+                &app.close_focus
+            } else if app.tasks_open {
                 &app.tasks_focus
             } else {
                 &app.focus
@@ -155,11 +179,12 @@ impl Launcher {
         })
         .detach();
         let mut changes = app.client.changes();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 changes.next().await;
-                let shown = this.update(cx, |app, cx| {
+                let shown = this.update_in(cx, |app, window, cx| {
                     app.sync();
+                    app.update_question(window, cx);
                     cx.notify()
                 });
                 if shown.is_err() {
@@ -171,7 +196,11 @@ impl Launcher {
             }
         })
         .detach();
-        app.load_library(window, cx);
+        if app.client.library().is_some() {
+            app.library_loaded(window, cx);
+        } else {
+            app.load_library(window, cx);
+        }
         app
     }
 
@@ -259,6 +288,9 @@ impl Launcher {
                             form.stale = stop == Stop::Stale;
                         }
                         app.fail(stop.message());
+                        if app.closing.is_some() {
+                            app.stay(window, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -314,19 +346,21 @@ impl Launcher {
             let result = pending.reply.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 match result {
-                    Ok(_) => {
-                        app.library = LibraryState::Ready;
-                        app.sync();
-                        if app.items.is_empty() {
-                            app.edit(None, window, cx);
-                        }
-                    }
+                    Ok(_) => app.library_loaded(window, cx),
                     Err(stop) => app.library = LibraryState::Failed(stop.message()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn library_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library = LibraryState::Ready;
+        self.sync();
+        if self.items.is_empty() {
+            self.edit(None, window, cx);
+        }
     }
 
     fn ready(&self) -> bool {
@@ -337,6 +371,32 @@ impl Launcher {
     fn sync(&mut self) {
         if let Some(items) = self.client.library() {
             self.items = items;
+        }
+        let play = self.client.last_play();
+        let active = play.as_ref().filter(|play| play.active());
+        self.job = active.map(|play| play.task);
+        self.playing = active.map(|play| play.instance);
+        self.running = active.is_some_and(|play| play.progress == Progress::Running);
+        if play == self.play {
+            return;
+        }
+        self.play = play;
+        self.error = false;
+        match self.play.as_ref().map(|play| play.progress.clone()) {
+            Some(Progress::Preparing(label, n, total)) => {
+                self.message = i18n::progress(label, n, total)
+            }
+            Some(Progress::Running) => self.message = i18n::GAME_RUNNING.into(),
+            Some(Progress::Finished) => self.message = i18n::GAME_CLOSED.into(),
+            Some(Progress::Canceled) => self.message = i18n::SETUP_CANCELED_RESUME.into(),
+            Some(Progress::Failed(reason)) => {
+                self.fail(reason);
+                // The reason needs a window, unless the user canceled the work.
+                if self.closing != Some(closing::Closing::Leaving { cancel: true }) {
+                    self.closing = None;
+                }
+            }
+            None => {}
         }
     }
 
@@ -366,56 +426,10 @@ impl Launcher {
             return;
         }
         cx.notify();
-        let (tx, rx) = async_channel::unbounded();
-        let send = move |progress| {
-            let _ = tx.try_send(progress);
-        };
-        match self.client.play(item.target(), send) {
-            Ok(task) => self.job = Some(task),
-            Err(refusal) => return self.fail(refusal.message().into()),
+        match self.client.play(item.target(), |_| {}) {
+            Ok(_) => self.sync(),
+            Err(refusal) => self.fail(refusal.message().into()),
         }
-        self.playing = Some(item.id);
-        self.message = i18n::PREPARING_FILES.into();
-        self.error = false;
-        cx.spawn(async move |this, cx| {
-            loop {
-                let mut last = rx
-                    .recv()
-                    .await
-                    .unwrap_or_else(|_| Progress::Failed(i18n::SETUP_INTERRUPTED.into()));
-                while let Ok(p) = rx.try_recv() {
-                    last = p;
-                }
-                let active = matches!(last, Progress::Preparing(..) | Progress::Running);
-                if this
-                    .update(cx, |app, cx| {
-                        app.running = matches!(last, Progress::Running);
-                        if !active {
-                            app.job = None;
-                            app.playing = None;
-                        }
-                        match last {
-                            Progress::Preparing(label, n, total) => {
-                                app.message = i18n::progress(label, n, total)
-                            }
-                            Progress::Running => app.message = i18n::GAME_RUNNING.into(),
-                            Progress::Finished => app.message = i18n::GAME_CLOSED.into(),
-                            Progress::Canceled => app.message = i18n::SETUP_CANCELED_RESUME.into(),
-                            Progress::Failed(e) => app.fail(e),
-                        }
-                        cx.notify()
-                    })
-                    .is_err()
-                    || !active
-                {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-            }
-        })
-        .detach();
     }
 
     fn editor(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
@@ -639,6 +653,7 @@ impl Render for Launcher {
         }
         v_flex()
             .size_full()
+            .relative()
             .bg(rgb(BG))
             .text_color(rgb(0xf1f3f5))
             .text_size(px(14.))
@@ -647,7 +662,9 @@ impl Render for Launcher {
                 cx.listener(|app, _: &tasks::ToggleTasks, window, cx| app.toggle_tasks(window, cx)),
             )
             .on_action(cx.listener(|app, _: &tasks::CloseTasks, window, cx| {
-                if app.tasks_open {
+                if app.closing == Some(closing::Closing::Asking) {
+                    app.stay(window, cx);
+                } else if app.tasks_open {
                     app.toggle_tasks(window, cx);
                 } else {
                     cx.propagate();
@@ -685,10 +702,22 @@ impl Render for Launcher {
                 )
             })
             .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
+            .children(self.closing.and_then(|c| self.close_dialog(c, cx)))
     }
 }
 
 fn main() {
+    let data = std::env::current_exe()
+        .map(|p| p.with_file_name("data"))
+        .map_err(|e| e.to_string());
+    let signal = match data
+        .as_ref()
+        .map(|data| claim(data, Duration::from_secs(5)))
+    {
+        Ok(Claim::Shown) => return,
+        Ok(Claim::First(signal)) => Some(signal),
+        _ => None,
+    };
     gpui_platform::application().run(|cx| {
         gpui_component::init(cx);
         tasks::bind_keys(cx);
@@ -700,50 +729,7 @@ fn main() {
         theme.button_primary_active = rgb(0x59c79e).into();
         theme.button_primary_foreground = rgb(0x092a21).into();
         theme.ring = rgb(MINT).into();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit()
-            }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(1060.), px(700.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(660.), px(565.))),
-                ..Default::default()
-            },
-            |window, cx| {
-                window.set_window_title(&metadata::window_title());
-                let view = cx.new(|cx| Launcher::new(window, cx));
-                let guard = view.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    guard
-                        .update(cx, |app, cx| {
-                            if app.form.as_ref().is_some_and(|f| f.saving) {
-                                app.message = i18n::SAVE_BEFORE_QUITTING.into();
-                                cx.notify();
-                                false
-                            } else if app.job.is_some() {
-                                app.message = if app.running {
-                                    i18n::CLOSE_GAME
-                                } else {
-                                    i18n::CANCEL_BEFORE_QUITTING
-                                }
-                                .into();
-                                cx.notify();
-                                false
-                            } else {
-                                true
-                            }
-                        })
-                        .unwrap_or(true)
-                });
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
+        closing::run(coordinator(data, cx), signal, cx);
     });
 }
 

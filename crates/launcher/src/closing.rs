@@ -1,0 +1,513 @@
+use super::*;
+use gpui::{AnyWindowHandle, App, AsyncApp, Div, Global, WeakEntity, rgba};
+use gpui_component::FocusTrapElement;
+use launcher_core::{Progress, tasks::Play};
+use launcher_platform::signal::Signal;
+
+/// Owns the work of this process, with or without a window.
+pub(super) struct Host {
+    coordinator: Coordinator,
+    signal: Option<Signal>,
+    window: Option<(AnyWindowHandle, WeakEntity<Launcher>)>,
+    opening: bool,
+    /// The last Play a window showed.
+    seen: Option<Play>,
+}
+
+impl Global for Host {}
+
+enum Next {
+    Stop,
+    Change,
+    Soon,
+}
+
+pub(super) fn run(coordinator: Coordinator, signal: Option<Signal>, cx: &mut App) {
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
+    if let Some(signal) = &signal {
+        let (tx, rx) = async_channel::unbounded();
+        signal.listen(move || {
+            let _ = tx.try_send(());
+        });
+        cx.spawn(async move |cx| {
+            while rx.recv().await.is_ok() {
+                cx.update(show);
+            }
+        })
+        .detach();
+    }
+    cx.set_global(Host {
+        coordinator,
+        signal,
+        window: None,
+        opening: false,
+        seen: None,
+    });
+    cx.on_window_closed(|cx, _| {
+        if !cx.windows().is_empty() {
+            return;
+        }
+        cx.global_mut::<Host>().window = None;
+        cx.spawn(async move |cx| background(cx).await).detach();
+    })
+    .detach();
+    open(cx);
+}
+
+/// Keeps the process until its work ends.
+async fn background(cx: &mut AsyncApp) {
+    let client = cx.update(|cx| owner(&cx.global::<Host>().coordinator));
+    let mut changes = client.changes();
+    loop {
+        match cx.update(|cx| next(&client, cx)) {
+            Next::Stop => return,
+            Next::Change => changes.next().await,
+            Next::Soon => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await
+            }
+        }
+    }
+}
+
+fn next(client: &Client, cx: &mut App) -> Next {
+    let host = cx.global::<Host>();
+    if host.window.is_some() || host.opening {
+        return Next::Stop;
+    }
+    let play = client.last_play();
+    if play != host.seen && matches!(&play, Some(p) if matches!(p.progress, Progress::Failed(_))) {
+        open(cx);
+        return Next::Stop;
+    }
+    if host.coordinator.activity() != Default::default() {
+        return Next::Change;
+    }
+    host.coordinator.close();
+    if !host.coordinator.stopped() || !host.signal.as_ref().is_none_or(Signal::close) {
+        return Next::Soon;
+    }
+    cx.quit();
+    Next::Stop
+}
+
+fn owner(coordinator: &Coordinator) -> Client {
+    coordinator.client("window", Grants::owner())
+}
+
+/// Someone opened the launcher again.
+fn show(cx: &mut App) {
+    let host = cx.global::<Host>();
+    if let Some(signal) = &host.signal {
+        signal.answered();
+    }
+    let Some((window, view)) = host.window.clone() else {
+        return open(cx);
+    };
+    let _ = view.update(cx, |app, _| app.wanted = true);
+    let _ = window.update(cx, |_, window, _| window.activate_window());
+}
+
+fn open(cx: &mut App) {
+    let host = cx.global_mut::<Host>();
+    if host.opening {
+        return;
+    }
+    host.opening = true;
+    host.coordinator.reopen();
+    let bounds = Bounds::centered(None, size(px(1060.), px(700.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(660.), px(565.))),
+        show: !cfg!(test),
+        focus: !cfg!(test),
+        ..Default::default()
+    };
+    cx.open_window(options, |window, cx| {
+        window.set_window_title(&metadata::window_title());
+        let host = cx.global::<Host>();
+        let (coordinator, seen) = (host.coordinator.clone(), host.seen.clone());
+        let view = cx.new(|cx| Launcher::new(coordinator, seen, window, cx));
+        let host = cx.global_mut::<Host>();
+        host.window = Some((window.window_handle(), view.downgrade()));
+        host.opening = false;
+        let guard = view.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            guard
+                .update(cx, |app, cx| app.request_close(window, cx))
+                .is_err()
+        });
+        cx.new(|cx| Root::new(view, window, cx))
+    })
+    .detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Closing {
+    Asking,
+    Leaving { cancel: bool },
+}
+
+impl Launcher {
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
+        let activity = self.coordinator.activity();
+        if activity.game || activity.other {
+            self.closing = Some(Closing::Asking);
+            self.close_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.leave(false, window, cx);
+        }
+    }
+
+    pub(super) fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = None;
+        self.wanted = false;
+        self.coordinator.reopen();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn leave(&mut self, cancel: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = Some(Closing::Leaving { cancel });
+        self.wanted = false;
+        if cancel {
+            self.coordinator.close();
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(false) = this.update_in(cx, |app, window, cx| app.left(window, cx)) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// True once there is nothing left to wait for.
+    fn left(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(Closing::Leaving { cancel }) = self.closing else {
+            return true;
+        };
+        let saving = self.form.as_ref().is_some_and(|f| f.saving);
+        if saving || self.coordinator.activity().library || cancel && !self.coordinator.stopped() {
+            return false;
+        }
+        self.sync();
+        if self.wanted {
+            self.stay(window, cx);
+        } else if self.closing.is_some() {
+            cx.global_mut::<Host>().seen = self.play.clone();
+            window.remove_window();
+        }
+        true
+    }
+
+    /// The question ends with the work it was about.
+    pub(super) fn update_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let activity = self.coordinator.activity();
+        if self.closing == Some(Closing::Asking) && !activity.game && !activity.other {
+            self.leave(false, window, cx);
+        }
+    }
+
+    pub(super) fn close_dialog(&self, closing: Closing, cx: &mut Context<Self>) -> Option<Div> {
+        let activity = self.coordinator.activity();
+        let (text, keep, cancel) = match (activity.game, activity.other) {
+            (true, false) => (i18n::CLOSE_WITH_GAME, i18n::KEEP_RUNNING, None),
+            (true, true) => (
+                i18n::CLOSE_GAME_AND_WORK,
+                i18n::KEEP_RUNNING,
+                Some(i18n::CANCEL_OTHER_AND_CLOSE),
+            ),
+            _ => (
+                i18n::CLOSE_WORK,
+                i18n::KEEP_WORKING,
+                Some(i18n::CANCEL_AND_CLOSE),
+            ),
+        };
+        let panel = v_flex()
+            .w(px(420.))
+            .p_6()
+            .gap_4()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .rounded_xl();
+        let panel = match closing {
+            Closing::Leaving { cancel: false } => return None,
+            Closing::Leaving { cancel: true } => panel.child(heading(i18n::CANCELING)),
+            Closing::Asking => panel
+                .child(heading(i18n::CLOSE_TITLE))
+                .child(div().text_color(rgb(MUTED)).child(text))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("close-keep")
+                                .primary()
+                                .label(keep)
+                                .on_click(cx.listener(|app, _, w, cx| app.leave(false, w, cx))),
+                        )
+                        .when_some(cancel, |el, label| {
+                            el.child(
+                                Button::new("close-cancel")
+                                    .label(label)
+                                    .on_click(cx.listener(|app, _, w, cx| app.leave(true, w, cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("close-back")
+                                .label(i18n::GO_BACK)
+                                .on_click(cx.listener(|app, _, w, cx| app.stay(w, cx))),
+                        ),
+                ),
+        };
+        let cover = div()
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099));
+        Some(cover.child(panel.focus_trap("close-dialog", &self.close_focus)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{Gate, press, settle};
+    use launcher_core::{
+        catalog::{Page, Query, Source},
+        coordinator::{Providers, Scope, Search, SourceResult, Sources},
+        play::{Games, Session},
+        tasks::State,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, channel},
+    };
+
+    struct Stalled(Arc<AtomicBool>);
+
+    impl Providers for Stalled {
+        fn search(&self, _: Source, _: &Query) -> SourceResult {
+            while !self.0.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Page {
+                items: vec![],
+                more: false,
+            })
+        }
+    }
+
+    struct Scripted(Mutex<Receiver<Result<(), Stop>>>);
+
+    impl Games for Scripted {
+        fn play(&self, _: &Instance, session: &Session) -> Result<(), Stop> {
+            assert!(session.launch());
+            session.report(Progress::Running);
+            self.0.lock().unwrap().recv().unwrap()
+        }
+    }
+
+    type Shown = (AnyWindowHandle, Entity<Launcher>);
+
+    async fn shown(cx: &mut AsyncApp) -> Shown {
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let window = cx.update(|cx| cx.global::<Host>().window.clone());
+            if let Some((window, view)) = window {
+                // A hidden window has no area until it is resized.
+                let area = size(px(1060.), px(700.));
+                let _ = window.update(cx, |_, window, _| window.resize(area));
+                settle(window, cx).await;
+                return (window, view.upgrade().unwrap());
+            }
+        }
+        panic!("no window");
+    }
+
+    async fn gone(cx: &mut AsyncApp) {
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            if cx.update(|cx| cx.windows().is_empty()) {
+                return;
+            }
+        }
+        panic!("the window stayed");
+    }
+
+    fn act(
+        (window, view): &Shown,
+        cx: &mut AsyncApp,
+        run: impl FnOnce(&mut Launcher, &mut Window, &mut Context<Launcher>),
+    ) {
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| run(app, window, cx))
+            })
+            .unwrap()
+    }
+
+    fn search(app: &Launcher) {
+        let search = Search {
+            sources: Sources::All,
+            query: Query::default(),
+            scope: Scope::Global,
+        };
+        app.client.submit(search, Priority::Explicit).unwrap();
+    }
+
+    async fn choose(shown: &Shown, button: usize, cx: &mut AsyncApp) {
+        act(shown, cx, |app, window, cx| {
+            app.request_close(window, cx);
+            assert!(app.closing == Some(Closing::Asking));
+        });
+        settle(shown.0, cx).await;
+        for _ in 0..button {
+            press(shown.0, "tab", cx).await;
+        }
+        let _ = shown.0.update(cx, |_, window, cx| {
+            let keystroke = gpui::Keystroke::parse("enter").unwrap();
+            window.dispatch_keystroke(keystroke.clone(), cx);
+            let up = gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke });
+            window.dispatch_event(up, cx);
+        });
+    }
+
+    fn check(name: &'static str, cancel: bool) {
+        let root = std::env::temp_dir().join(format!("launcher-{name}-{}", std::process::id()));
+        let data = root.clone();
+        let (done, result) = channel();
+        gpui_platform::application().run(move |cx| {
+            gpui_component::init(cx);
+            tasks::bind_keys(cx);
+            let (end, script) = channel();
+            let served = Arc::new(AtomicBool::new(false));
+            let coordinator = Coordinator::new(
+                Stalled(served.clone()),
+                Gate::default(),
+                NoProjectReader,
+                LibraryStore::new(Ok(data)),
+                Scripted(Mutex::new(script)),
+                LIMITS,
+                Box::new(|job| drop(std::thread::spawn(job))),
+            );
+            let client = owner(&coordinator);
+            run(coordinator, None, cx);
+            cx.spawn(async move |cx| {
+                let first = shown(cx).await;
+                let draft = Draft {
+                    name: "A".into(),
+                    player: "Player".into(),
+                    config: Configuration::reference(false),
+                };
+                client
+                    .create_instance("a", draft)
+                    .unwrap()
+                    .reply
+                    .await
+                    .unwrap();
+
+                // A save that fails keeps the window and the form.
+                act(&first, cx, |app, window, cx| {
+                    app.edit(None, window, cx);
+                    let form = app.form.as_ref().unwrap();
+                    for (input, value) in [(&form.name, "A"), (&form.player, "Player")] {
+                        input.update(cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                    app.save(window, cx);
+                    app.request_close(window, cx);
+                    assert!(app.closing == Some(Closing::Leaving { cancel: false }));
+                });
+                for _ in 0..5 {
+                    settle(first.0, cx).await;
+                }
+                first.1.update(cx, |app, _| {
+                    assert!(app.closing.is_none() && !app.form.as_ref().unwrap().saving);
+                    assert_eq!(app.message, i18n::DUPLICATE_NAME);
+                    app.form = None;
+                });
+
+                // A game that fails in background brings the window back once.
+                act(&first, cx, |app, _, cx| app.start(app.items[0].clone(), cx));
+                settle(first.0, cx).await;
+                act(&first, cx, |app, window, cx| {
+                    app.request_close(window, cx);
+                    assert!(app.running && app.closing == Some(Closing::Asking));
+                });
+                press(first.0, "escape", cx).await;
+                assert!(first.1.read_with(cx, |app, _| app.closing.is_none()));
+                choose(&first, 1, cx).await;
+                drop(first);
+                gone(cx).await;
+                assert!(client.last_play().unwrap().active());
+                end.send(Err(Stop::Failed("exit 1".into()))).unwrap();
+                let second = shown(cx).await;
+                second.1.read_with(cx, |app, _| {
+                    assert!(app.error && app.message == "exit 1");
+                    assert!(app.ready() && app.items.len() == 1 && app.form.is_none());
+                });
+
+                // Work stays while there is no window, and opening again shows it.
+                second.1.read_with(cx, |app, _| search(app));
+                choose(&second, 1, cx).await;
+                drop(second);
+                gone(cx).await;
+                cx.update(show);
+                let third = shown(cx).await;
+                let states = |app: &Launcher| {
+                    let tasks = app.client.tasks().into_iter().rev().take(2);
+                    tasks.map(|t| t.state).collect::<Vec<_>>()
+                };
+                third.1.read_with(cx, |app, _| {
+                    assert_eq!(states(app), [State::Running, State::Running]);
+                    assert!(app.message.is_empty());
+                });
+                done.send(client).unwrap();
+                if cancel {
+                    choose(&third, 2, cx).await;
+                } else {
+                    act(&third, cx, |app, window, cx| app.request_close(window, cx));
+                    served.store(true, Ordering::Relaxed);
+                }
+            })
+            .detach();
+        });
+        let expected = match cancel {
+            true => State::Canceled,
+            false => State::Succeeded,
+        };
+        let client = result.try_recv().unwrap();
+        assert_eq!(client.tasks().pop().unwrap().state, expected);
+        // The library stays open until the process exits.
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "Requires a Windows desktop session"]
+    fn canceling_exits_without_waiting_for_a_server() {
+        check("cancel", true);
+    }
+
+    #[test]
+    #[ignore = "Requires a Windows desktop session"]
+    fn the_question_closes_with_its_work() {
+        check("finish", false);
+    }
+}

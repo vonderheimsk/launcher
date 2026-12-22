@@ -342,7 +342,7 @@ fn a_failed_load_reports_its_reason_and_can_retry() -> Result<()> {
     let window = coordinator.client("window", Grants::owner());
     let held = Library::open(&root)?;
     let failed = load(&window);
-    assert!(matches!(failed, Err(Stop::Failed(reason)) if reason.contains("in use")));
+    assert!(matches!(failed, Err(Stop::Failed(reason)) if reason.contains("using the library")));
     assert!(window.library().is_none());
     drop(held);
     assert_eq!(load(&window).unwrap().len(), 2);

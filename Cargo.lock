@@ -3001,6 +3001,7 @@ dependencies = [
  "sha1_smol",
  "ureq",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

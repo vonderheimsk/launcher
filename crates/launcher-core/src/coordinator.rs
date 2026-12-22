@@ -2,8 +2,10 @@ use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
 use crate::library::{Draft, Store, Target};
 use crate::play::{Games, Gate, Session};
-use crate::queue::{Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply};
-use crate::tasks::{Board, Control, State, Task, TaskId, Work};
+use crate::queue::{
+    Cancel, Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply,
+};
+use crate::tasks::{Activity, Board, Control, Play, State, Task, TaskId, Work};
 use crate::versions::Catalog;
 use crate::{Instance, Progress};
 use std::cmp::Reverse;
@@ -12,13 +14,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub trait Providers: Send + Sync {
+    /// Reads from a server and writes nothing.
     fn search(&self, source: Source, query: &Query) -> Result<Page, SourceError>;
 }
 
 pub trait Versions: Send + Sync {
     fn listed(&self, id: &str) -> bool;
-    fn load(&self, cancel: &AtomicBool) -> Result<Catalog, String>;
-    fn check(&self, id: &str, cancel: &AtomicBool) -> Result<(), String>;
+    fn load(&self, cancel: &Cancel) -> Result<Catalog, String>;
+    fn check(&self, id: &str, cancel: &Cancel) -> Result<(), String>;
 }
 
 /// Protected data. Read only after authorization.
@@ -147,6 +150,7 @@ pub enum Refusal {
     Cyclic,
     SamePlay,
     OtherPlay,
+    Closing,
 }
 
 impl Refusal {
@@ -158,6 +162,7 @@ impl Refusal {
             Self::Cyclic => i18n::CYCLIC_WORK,
             Self::SamePlay => i18n::SAME_PLAY,
             Self::OtherPlay => i18n::OTHER_PLAY,
+            Self::Closing => i18n::CLOSING,
         }
     }
 }
@@ -167,6 +172,7 @@ pub enum Outcome {
     Succeeded,
     Partial,
     Failed,
+    Canceled,
 }
 
 pub type SourceResult = Result<Page, SourceError>;
@@ -215,6 +221,7 @@ struct Inner {
     created: Mutex<HashMap<(String, String), (Draft, i64)>>,
     attempts: AtomicU64,
     board: Board,
+    closing: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -251,7 +258,43 @@ impl Coordinator {
             created: Mutex::default(),
             attempts: AtomicU64::new(0),
             board: Board::default(),
+            closing: AtomicBool::new(false),
         }))
+    }
+
+    pub fn activity(&self) -> Activity {
+        self.0.board.activity()
+    }
+
+    /// Refuses new work and cancels everything except library work and an open game.
+    pub fn close(&self) {
+        self.0.closing.store(true, Ordering::SeqCst);
+        for task in self.0.board.active() {
+            self.0.cancel(task, |_| true);
+        }
+    }
+
+    /// Accepts work again after `close`.
+    pub fn reopen(&self) {
+        self.0.closing.store(false, Ordering::SeqCst);
+    }
+
+    /// After `close`: true once nothing is writing. Requests still waiting for a server are
+    /// reported as canceled and may be abandoned.
+    pub fn stopped(&self) -> bool {
+        let Inner {
+            board,
+            queue,
+            library,
+            ..
+        } = &*self.0;
+        if board.activity().library || library.busy(0) || queue.busy(board.play_waits()) {
+            return false;
+        }
+        if board.activity().other {
+            board.active().into_iter().for_each(|id| board.cancel(id));
+        }
+        true
     }
 
     pub fn client(&self, caller: &str, grants: Grants) -> Client {
@@ -264,6 +307,21 @@ impl Coordinator {
 }
 
 impl Inner {
+    fn open(&self) -> Result<(), Refusal> {
+        match self.closing.load(Ordering::SeqCst) {
+            true => Err(Refusal::Closing),
+            false => Ok(()),
+        }
+    }
+
+    fn cancel(&self, task: TaskId, visible: impl Fn(&Work) -> bool) -> bool {
+        match self.board.control(task, visible) {
+            Control::None => false,
+            Control::Play(gate) => gate.cancel(),
+            Control::Queue => self.queue.cancel(task),
+        }
+    }
+
     fn attempt(&self) -> AttemptId {
         AttemptId(self.attempts.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -277,6 +335,19 @@ impl Inner {
 
     fn select_loaded(&self, id: i64) -> Result<(), Stop> {
         self.change(|items| items.sort_by_key(|item| (item.id != id, Reverse(item.id))))
+    }
+}
+
+/// Ends the shown Play even if its thread is lost.
+struct Shown {
+    board: Board,
+    attempt: AttemptId,
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        let lost = Progress::Failed(i18n::SETUP_INTERRUPTED.into());
+        self.board.play_progress(self.attempt, lost);
     }
 }
 
@@ -318,6 +389,7 @@ impl Client {
         if !self.grants.allows(search.scope) {
             return Err(Refusal::Denied);
         }
+        self.inner.open()?;
         let sources = search.sources.list();
         let room = self.inner.queue.reserve(sources.len())?;
         if let Scope::Instance(instance) = search.scope {
@@ -356,18 +428,23 @@ impl Client {
                 support: false,
                 priority,
                 after: vec![],
-                run: Box::new(move |_| Ok(Value::Search(providers.search(source, &query)))),
+                run: Box::new(move |cancel| {
+                    let result = cancel.waiting(|| providers.search(source, &query));
+                    Ok(Value::Search(result))
+                }),
                 subscribe: Box::new(move || Subscriber {
                     task: inner
                         .board
-                        .start(&caller, work, Some(id), State::Queued, Control::None),
+                        .start(&caller, work, Some(id), State::Queued, Control::Queue),
                     notify: Box::new(move |task, value| {
                         let result = match value {
                             Ok(Value::Search(result)) => result,
+                            Err(Stop::Canceled) => Err(SourceError::Canceled),
                             _ => Err(SourceError::Interrupted),
                         };
                         task.finish(match &result {
                             Ok(_) => State::Succeeded,
+                            Err(SourceError::Canceled) => State::Canceled,
                             Err(e) => State::Failed(e.message().into()),
                         });
                         shared.finish(slot, source, result.clone());
@@ -478,6 +555,7 @@ impl Client {
         if !batch.iter().all(covered) {
             return Err(Refusal::Denied);
         }
+        self.inner.open()?;
         submit(&self.inner.queue, batch, reply)
     }
 
@@ -610,8 +688,9 @@ impl Client {
         if !self.grants.covers(&work) {
             return Err(Refusal::Denied);
         }
+        self.inner.open()?;
         let inner = self.inner.clone();
-        let run = Box::new(move |_: &AtomicBool| run(&inner));
+        let run = Box::new(move |_: &Cancel| run(&inner));
         let (mut request, reply) = self.request(work, Priority::Explicit, run, pick);
         request.key = None;
         submit(&self.inner.library, vec![request], reply)
@@ -628,6 +707,7 @@ impl Client {
         if !self.grants.play || !self.grants.instance(instance) {
             return Err(Refusal::Denied);
         }
+        self.inner.open()?;
         let playing = Playing::claim(&self.inner, instance)?;
         let name = {
             let loaded = self.inner.loaded.lock().unwrap();
@@ -647,12 +727,33 @@ impl Client {
             Control::Play(gate.clone()),
         );
         let task = setup.id();
+        let board = self.inner.board.clone();
+        let play = Play {
+            attempt,
+            instance,
+            task,
+            progress: Progress::Preparing(i18n::PREPARING_FILES, 0, 0),
+        };
+        let work = Work::Game {
+            instance,
+            name: name.clone(),
+        };
+        board.play(play, work, gate.clone());
+        // `close` may have run since the check above.
+        if self.inner.open().is_err() {
+            gate.cancel();
+        }
         let client = self.clone();
         std::thread::spawn(move || {
+            let _shown = Shown {
+                board: board.clone(),
+                attempt,
+            };
             let setup = Arc::new(Mutex::new(Some(setup)));
             let report = Arc::new(report);
             let (step, send) = (setup.clone(), report.clone());
             let queue = client.inner.queue.clone();
+            let shown = board.clone();
             let session = Session::new(
                 gate,
                 queue.play_limit(),
@@ -673,6 +774,7 @@ impl Client {
                         _ => return,
                     }
                     drop(setup);
+                    shown.play_progress(attempt, progress.clone());
                     send(progress);
                 }),
             );
@@ -698,6 +800,7 @@ impl Client {
             }
             // Whoever reads the last report can play again or close the library.
             drop((session, playing, client));
+            board.play_progress(attempt, last.clone());
             report(last);
         });
         Ok(task)
@@ -706,9 +809,12 @@ impl Client {
     fn run_game(&self, target: Target, session: &Session) -> Result<(), Stop> {
         let pending = self
             .resolve_instance(target)
-            .map_err(|refusal| Stop::Failed(refusal.message().into()))?;
+            .map_err(|refusal| match refusal {
+                Refusal::Closing => Stop::Canceled,
+                _ => Stop::Failed(refusal.message().into()),
+            })?;
         let item = pending.reply.wait()?;
-        if session.canceled().load(Ordering::Relaxed) {
+        if session.cancel().stopped() {
             return Err(Stop::Canceled);
         }
         self.inner.games.play(&item, session)
@@ -726,12 +832,11 @@ impl Client {
     }
 
     pub fn cancel(&self, task: TaskId) -> bool {
-        let covers = |work: &Work| self.grants.covers(work);
-        match self.inner.board.control(task, covers) {
-            Control::None => false,
-            Control::Play(gate) => gate.cancel(),
-            Control::Queue => self.inner.queue.cancel(task),
-        }
+        self.inner.cancel(task, |work| self.grants.covers(work))
+    }
+
+    pub fn last_play(&self) -> Option<Play> {
+        self.inner.board.last_play(|work| self.grants.covers(work))
     }
 }
 
@@ -802,6 +907,12 @@ impl Shared {
         let failed = results.iter().filter(|(_, r)| r.is_err()).count();
         let outcome = match failed {
             0 => Outcome::Succeeded,
+            _ if results
+                .iter()
+                .all(|(_, r)| *r == Err(SourceError::Canceled)) =>
+            {
+                Outcome::Canceled
+            }
             n if n == results.len() => Outcome::Failed,
             _ => Outcome::Partial,
         };
@@ -913,7 +1024,7 @@ mod tests {
             self.reads.fetch_add(1, Ordering::SeqCst);
             !self.unlisted.load(Ordering::SeqCst)
         }
-        fn load(&self, _: &AtomicBool) -> Result<Catalog, String> {
+        fn load(&self, _: &Cancel) -> Result<Catalog, String> {
             self.ran.lock().unwrap().push("list".into());
             if self.offline.load(Ordering::SeqCst) {
                 return Err("offline".into());
@@ -923,8 +1034,8 @@ mod tests {
                 cached: false,
             })
         }
-        fn check(&self, id: &str, cancel: &AtomicBool) -> Result<(), String> {
-            let stopped = cancel.load(Ordering::SeqCst);
+        fn check(&self, id: &str, cancel: &Cancel) -> Result<(), String> {
+            let stopped = cancel.stopped();
             let entry = if stopped { "stopped" } else { id };
             self.ran.lock().unwrap().push(entry.into());
             assert_ne!(id, "panic");
@@ -1384,10 +1495,10 @@ mod tests {
             fn listed(&self, _: &str) -> bool {
                 true
             }
-            fn load(&self, _: &AtomicBool) -> Result<Catalog, String> {
+            fn load(&self, _: &Cancel) -> Result<Catalog, String> {
                 Err("offline".into())
             }
-            fn check(&self, _: &str, _: &AtomicBool) -> Result<(), String> {
+            fn check(&self, _: &str, _: &Cancel) -> Result<(), String> {
                 let mut count = self.0.lock().unwrap();
                 count.0 += 1;
                 count.1 = count.1.max(count.0);
@@ -1721,10 +1832,10 @@ mod tests {
         fn listed(&self, _: &str) -> bool {
             true
         }
-        fn load(&self, _: &AtomicBool) -> Result<Catalog, String> {
+        fn load(&self, _: &Cancel) -> Result<Catalog, String> {
             Err("offline".into())
         }
-        fn check(&self, _: &str, _: &AtomicBool) -> Result<(), String> {
+        fn check(&self, _: &str, _: &Cancel) -> Result<(), String> {
             self.work(false);
             Ok(())
         }
@@ -1772,5 +1883,140 @@ mod tests {
         assert_eq!((peak(&usage.all), peak(&usage.play)), (4, 3));
         let jobs = window.inner.queue.usage();
         assert_eq!(jobs, (0, 0));
+    }
+
+    #[test]
+    fn one_source_can_be_canceled_alone() {
+        let spy = Spy::default();
+        let window = spy.coordinator(2, 0).client("window", Grants::owner());
+        let (attempt, mut parts) = window
+            .submit(search(Sources::All, Scope::Global), Explicit)
+            .unwrap();
+        let tasks = window.tasks();
+        assert!(tasks.iter().all(|t| t.cancelable));
+        assert!(window.cancel(tasks[1].id) && !window.cancel(tasks[1].id));
+        let canceled = parts.pop().unwrap().1.wait();
+        assert_eq!(canceled, Err(SourceError::Canceled));
+        assert!(attempt.report().is_none());
+        spy.run_all();
+        assert!(parts.pop().unwrap().1.wait().is_ok());
+        assert_eq!(attempt.report().unwrap().outcome, Outcome::Partial);
+        assert_eq!(states(&window), [State::Succeeded, State::Canceled]);
+    }
+
+    #[test]
+    fn closing_ends_work_once_and_lets_saves_finish() {
+        let spy = Spy::default();
+        let coordinator = library(&spy);
+        let window = coordinator.client("window", Grants::owner());
+        window.load_library().unwrap();
+        spy.run_all();
+        let b = target(&window, 2);
+        let running = window.check_version("1", Explicit).unwrap();
+        let (attempt, _) = window
+            .submit(search(Sources::All, Scope::Global), Explicit)
+            .unwrap();
+        let save = window.edit_instance(b, draft("B2")).unwrap();
+        let all = Activity {
+            game: false,
+            library: true,
+            other: true,
+        };
+        assert_eq!(coordinator.activity(), all);
+
+        coordinator.close();
+        assert_eq!(running.reply.wait(), Err(Stop::Canceled));
+        assert_eq!(attempt.report().unwrap().outcome, Outcome::Canceled);
+        let closing = Some(Refusal::Closing);
+        assert_eq!(window.load_versions(Explicit).err(), closing);
+        assert_eq!(window.select_instance(1).err(), closing);
+        assert_eq!(window.play(b, |_| {}).err(), closing);
+        let more = window.submit(search(Sources::All, Scope::Global), Explicit);
+        assert_eq!(more.err(), closing);
+
+        assert!(!coordinator.stopped());
+        spy.run_all();
+        assert!(coordinator.stopped());
+        assert_eq!(save.reply.wait().unwrap().name, "B2");
+        assert_eq!(coordinator.activity(), Activity::default());
+        let canceled = [State::Canceled, State::Canceled, State::Canceled];
+        assert_eq!(states(&window)[1..4], canceled);
+        assert_eq!(spy.counts().0, 0);
+
+        coordinator.reopen();
+        assert!(window.load_versions(Explicit).is_ok());
+    }
+
+    #[test]
+    fn a_lost_play_does_not_stay_active() {
+        let (_, coordinator, window) = scripted(Spy::default(), |_, _| panic!("lost"));
+        let (_, reports) = start(&window, target(&window, 1));
+        assert!(reports.iter().last().is_none());
+        eventually(|| coordinator.activity() == Activity::default());
+        let lost = Progress::Failed(i18n::SETUP_INTERRUPTED.into());
+        eventually(|| window.last_play().unwrap().progress == lost);
+        assert!(window.play(target(&window, 1), |_| {}).is_ok());
+    }
+
+    fn eventually(done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("never happened");
+    }
+
+    #[test]
+    fn closing_waits_for_writes_but_not_for_servers() {
+        for (server, launched) in [(true, false), (false, false), (false, true)] {
+            let (open, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let (_, coordinator, window) = scripted(Spy::default(), move |_, session| {
+                let slot = session.enter();
+                let hold = || wait.lock().unwrap().recv().unwrap();
+                if launched {
+                    assert!(session.launch());
+                    drop(slot);
+                    session.report(Progress::Running);
+                    hold();
+                    return Ok(());
+                }
+                session.report(Progress::Preparing("Held", 0, 1));
+                match server {
+                    true => session.cancel().waiting(hold),
+                    false => hold(),
+                }
+                Err(Stop::Canceled)
+            });
+            let (_, reports) = start(&window, target(&window, 1));
+            reports.recv().unwrap();
+            coordinator.close();
+            if server || launched {
+                eventually(|| coordinator.stopped());
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!coordinator.stopped());
+            }
+            assert_eq!(coordinator.activity().game, launched);
+            if server {
+                assert_eq!(plays(&window)[0].state, State::Canceled);
+            }
+            open.send(()).unwrap();
+            let last = reports.iter().last().unwrap();
+            let expected = match launched {
+                true => (Progress::Finished, State::Succeeded),
+                false => (Progress::Canceled, State::Canceled),
+            };
+            assert_eq!(last, expected.0);
+            assert_eq!(window.last_play().unwrap().progress, last);
+            let ended: Vec<_> = plays(&window).into_iter().map(|t| t.state).collect();
+            assert_eq!(ended, [expected.1]);
+            assert!(coordinator.stopped());
+            assert_eq!(coordinator.activity(), Activity::default());
+            let none = coordinator.client("test", Grants::default());
+            assert!(none.last_play().is_none());
+        }
     }
 }

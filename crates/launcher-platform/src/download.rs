@@ -2,6 +2,7 @@ use anyhow::{Error, Result, bail, ensure};
 use launcher_core::Progress;
 use launcher_core::i18n;
 use launcher_core::play::{Permit, Session};
+use launcher_core::queue::Cancel;
 use serde::Deserialize;
 use sha1_smol::Sha1;
 use std::{
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Condvar, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -50,7 +51,7 @@ impl Drop for Writer {
 pub struct Installer<'a> {
     client: ureq::Agent,
     pub(crate) offline: bool,
-    cancel: &'a AtomicBool,
+    cancel: &'a Cancel,
     report: &'a (dyn Fn(Progress) + Sync),
     /// Without a session, the caller already holds the only slot in use.
     session: Option<&'a Session>,
@@ -58,7 +59,7 @@ pub struct Installer<'a> {
 }
 
 impl<'a> Installer<'a> {
-    pub fn new(cancel: &'a AtomicBool, report: &'a (dyn Fn(Progress) + Sync)) -> Self {
+    pub fn new(cancel: &'a Cancel, report: &'a (dyn Fn(Progress) + Sync)) -> Self {
         let client = ureq::Agent::config_builder()
             // Tests serve files from this computer.
             .https_only(!cfg!(test))
@@ -80,7 +81,7 @@ impl<'a> Installer<'a> {
     }
 
     pub fn for_play(session: &'a Session, report: &'a (dyn Fn(Progress) + Sync)) -> Self {
-        let mut install = Self::new(session.canceled(), report);
+        let mut install = Self::new(session.cancel(), report);
         install.session = Some(session);
         install
     }
@@ -119,7 +120,7 @@ impl<'a> Installer<'a> {
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.cancel.load(Relaxed) {
+        if self.cancel.stopped() {
             bail!(Canceled);
         }
         Ok(())
@@ -141,17 +142,13 @@ impl<'a> Installer<'a> {
     pub(crate) fn metadata(&self, url: &str) -> Result<Vec<u8>> {
         self.check()?;
         ensure!(!self.offline, i18n::OFFLINE_METADATA);
-        let bytes = self
-            .client
-            .get(url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(180)))
-            .build()
-            .call()?
-            .body_mut()
-            .with_config()
-            .limit(8 * 1024 * 1024)
-            .read_to_vec()?;
+        let request = self.client.get(url).config();
+        let request = request.timeout_global(Some(Duration::from_secs(180)));
+        let bytes = self.cancel.waiting(|| {
+            let mut response = request.build().call()?;
+            let body = response.body_mut().with_config();
+            body.limit(8 * 1024 * 1024).read_to_vec()
+        })?;
         self.check()?;
         Ok(bytes)
     }
@@ -189,7 +186,7 @@ impl<'a> Installer<'a> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".part");
         let tmp = PathBuf::from(tmp);
-        let mut response = self.client.get(&spec.url).call()?;
+        let mut response = self.cancel.waiting(|| self.client.get(&spec.url).call())?;
         let mut reader = response.body_mut().as_reader().take(spec.size + 1);
         let mut out = File::create(&tmp)?;
         let mut hash = Sha1::new();
@@ -197,7 +194,7 @@ impl<'a> Installer<'a> {
         let mut total = 0;
         loop {
             self.check()?;
-            let n = reader.read(&mut buf)?;
+            let n = self.cancel.waiting(|| reader.read(&mut buf))?;
             if n == 0 {
                 break;
             }
@@ -287,7 +284,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::write(&path, b"old")?;
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let installer = Installer::new(&cancel, &|_| {});
         let mut spec = FileSpec {
             url: "invalid".into(),
@@ -298,7 +295,7 @@ mod tests {
         assert_eq!(fs::read(&path)?, b"old");
         spec.sha1 = Sha1::from(b"old").digest().to_string();
         installer.fetch(&path, &spec)?;
-        cancel.store(true, Relaxed);
+        cancel.stop();
         assert!(installer.fetch(&path, &spec).is_err());
         fs::remove_file(path)?;
         Ok(())
@@ -307,7 +304,7 @@ mod tests {
     #[test]
     fn one_writer_per_file_and_waiting_can_be_canceled() -> Result<()> {
         let path = std::env::temp_dir().join(format!("launcher-writer-{}", std::process::id()));
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let installer = Installer::new(&cancel, &|_| {});
         let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|scope| {
@@ -328,7 +325,7 @@ mod tests {
         drop(installer.writer(&path.with_extension("other"))?);
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| installer.writer(&path).is_err());
-            cancel.store(true, Relaxed);
+            cancel.stop();
             assert!(waiting.join().unwrap());
         });
         drop(held);
@@ -338,7 +335,7 @@ mod tests {
     #[test]
     fn a_waiting_consumer_uses_the_published_file() -> Result<()> {
         let path = std::env::temp_dir().join(format!("launcher-fetch-{}", std::process::id()));
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::default();
         let mut installer = Installer::new(&cancel, &|_| {});
         installer.offline = true;
         let spec = FileSpec {
@@ -489,7 +486,7 @@ mod tests {
             let install = Installer::for_play(session, &|_| {});
             let failed = install.batch("Files", &files).unwrap_err();
             session.report(Progress::Preparing("Failed", 0, 1));
-            while !session.canceled().load(Relaxed) {
+            while !session.cancel().stopped() {
                 std::thread::yield_now();
             }
             Err(failed)

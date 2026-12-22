@@ -1,3 +1,4 @@
+use crate::Progress;
 use crate::catalog::{Query, Source};
 use crate::coordinator::{AttemptId, Instances, Scope};
 use crate::i18n;
@@ -87,6 +88,37 @@ pub struct Task {
     pub cancelable: bool,
 }
 
+/// The latest Play, kept after it ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Play {
+    pub attempt: AttemptId,
+    pub instance: i64,
+    pub task: TaskId,
+    pub progress: Progress,
+}
+
+impl Play {
+    pub fn active(&self) -> bool {
+        matches!(self.progress, Progress::Preparing(..) | Progress::Running)
+    }
+}
+
+/// What still runs in this process, for every client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    pub game: bool,
+    pub library: bool,
+    /// Searches, version work and preparation.
+    pub other: bool,
+}
+
+struct Session {
+    play: Play,
+    work: Work,
+    gate: Arc<Gate>,
+    changed: u64,
+}
+
 struct Entry {
     task: Task,
     control: Control,
@@ -98,6 +130,7 @@ struct Entries {
     last: u64,
     list: Vec<Entry>,
     ended: VecDeque<TaskId>,
+    session: Option<Session>,
     changes: u64,
     waiting: Vec<Waker>,
 }
@@ -157,6 +190,13 @@ impl Board {
                 .iter()
                 .filter(|e| visible(&e.task.work))
                 .map(|e| e.changed)
+                .chain(
+                    entries
+                        .session
+                        .iter()
+                        .filter(|s| visible(&s.work))
+                        .map(|s| s.changed),
+                )
                 .max()
                 .unwrap_or(0);
             if last > *seen {
@@ -178,6 +218,77 @@ impl Board {
             .iter()
             .find(|e| e.task.id == id && e.task.state.active() && visible(&e.task.work))
             .map_or(Control::None, |e| e.control.clone())
+    }
+
+    pub(crate) fn play(&self, play: Play, work: Work, gate: Arc<Gate>) {
+        let mut entries = self.0.lock().unwrap();
+        entries.changes += 1;
+        entries.session = Some(Session {
+            play,
+            work,
+            gate,
+            changed: entries.changes,
+        });
+        wake(entries);
+    }
+
+    /// Ignored once another Play has started.
+    pub(crate) fn play_progress(&self, attempt: AttemptId, progress: Progress) {
+        let mut guard = self.0.lock().unwrap();
+        let entries = &mut *guard;
+        let Some(session) = &mut entries.session else {
+            return;
+        };
+        if session.play.attempt == attempt && session.play.active() {
+            entries.changes += 1;
+            session.changed = entries.changes;
+            session.play.progress = progress;
+            wake(guard);
+        }
+    }
+
+    pub(crate) fn last_play(&self, visible: impl Fn(&Work) -> bool) -> Option<Play> {
+        let entries = self.0.lock().unwrap();
+        let session = entries.session.as_ref()?;
+        visible(&session.work).then(|| session.play.clone())
+    }
+
+    /// Requests of the current Play that only wait for a server.
+    pub(crate) fn play_waits(&self) -> usize {
+        let entries = self.0.lock().unwrap();
+        entries.session.as_ref().map_or(0, |s| s.gate.waits())
+    }
+
+    pub(crate) fn activity(&self) -> Activity {
+        let entries = self.0.lock().unwrap();
+        let session = entries.session.as_ref().filter(|s| s.play.active());
+        let game = session.filter(|s| s.gate.launched());
+        let mut activity = Activity {
+            game: game.is_some(),
+            ..Activity::default()
+        };
+        for task in entries.list.iter().map(|e| &e.task) {
+            if !task.state.active() || game.is_some_and(|s| s.play.task == task.id) {
+                continue;
+            }
+            if task.work.library() {
+                activity.library = true;
+            } else {
+                activity.other = true;
+            }
+        }
+        activity
+    }
+
+    pub(crate) fn active(&self) -> Vec<TaskId> {
+        let entries = self.0.lock().unwrap();
+        let active = entries.list.iter().filter(|e| e.task.state.active());
+        active.map(|e| e.task.id).collect()
+    }
+
+    /// For canceled work that has not returned yet.
+    pub(crate) fn cancel(&self, id: TaskId) {
+        self.update(id, |task| task.state = State::Canceled);
     }
 
     fn update(&self, id: TaskId, change: impl FnOnce(&mut Task)) {

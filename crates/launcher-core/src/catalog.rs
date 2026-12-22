@@ -76,6 +76,7 @@ pub enum SourceError {
     Unreachable,
     InvalidResponse,
     Interrupted,
+    Canceled,
 }
 
 impl SourceError {
@@ -87,6 +88,7 @@ impl SourceError {
             Self::Unreachable => i18n::UNREACHABLE,
             Self::InvalidResponse => i18n::INVALID_RESPONSE,
             Self::Interrupted => i18n::INTERRUPTED,
+            Self::Canceled => i18n::SEARCH_CANCELED,
         }
     }
 }

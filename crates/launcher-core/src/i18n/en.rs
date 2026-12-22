@@ -30,9 +30,23 @@ pub const CANCEL: &str = "Cancel";
 pub const SAVE: &str = "Save changes";
 pub const CONFIRM_PACK: &str = "Confirm pack";
 pub const CREATE: &str = "Create instance";
-pub const CLOSE_GAME: &str = "Close Minecraft before quitting.";
-pub const CANCEL_BEFORE_QUITTING: &str = "Cancel setup before quitting.";
+pub const CLOSE_TITLE: &str = "Close the launcher?";
+pub const CLOSE_WORK: &str = "Tasks are still running.";
+pub const CLOSE_WITH_GAME: &str =
+    "Minecraft is open. Closing the launcher does not close the game.";
+pub const CLOSE_GAME_AND_WORK: &str =
+    "Minecraft is open and other tasks are still running. The game stays open either way.";
+pub const KEEP_WORKING: &str = "Keep working in background";
+pub const KEEP_RUNNING: &str = "Keep running in background";
+pub const CANCEL_AND_CLOSE: &str = "Cancel and close";
+pub const CANCEL_OTHER_AND_CLOSE: &str = "Cancel other work and close";
+pub const GO_BACK: &str = "Go back";
+pub const CANCELING: &str = "Canceling…";
+pub const CLOSING: &str = "The launcher is closing.";
 pub fn progress(label: &str, n: usize, total: usize) -> String {
+    if total == 0 {
+        return label.into();
+    }
     format!("{label}   ·   {n} of {total}")
 }
 pub fn instance_heading(config: impl Display) -> String {
@@ -141,7 +155,8 @@ pub fn with_loader(version: impl Display, family: impl Display, build: impl Disp
     format!("{version} · {family} {build}")
 }
 
-pub const LIBRARY_BUSY: &str = "The library is in use. Close the other launcher window.";
+pub const LIBRARY_BUSY: &str =
+    "Another launcher process is using the library. Wait for it to finish, then retry.";
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
 pub const STALE_INSTANCE: &str =
@@ -152,7 +167,6 @@ pub const LOADING_LIBRARY: &str = "Loading library…";
 pub const LIBRARY_FAILED: &str = "Could not load the library";
 pub const RELOAD: &str = "Reload";
 pub const SAVING: &str = "Saving…";
-pub const SAVE_BEFORE_QUITTING: &str = "Saving. Close the window again in a moment.";
 
 pub const UNKNOWN_LIBRARY: &str = "Unrecognized library. Expected an empty database.";
 pub const INVALID_BACKUP_PATH: &str = "Invalid backup path.";
@@ -178,6 +192,7 @@ pub const DENIED: &str = "Access denied. Check CURSEFORGE_API_KEY.";
 pub const RATE_LIMITED: &str = "Rate limited. Wait before retrying.";
 pub const UNREACHABLE: &str = "Could not reach the catalog. Check your connection and retry.";
 
+pub const SEARCH_CANCELED: &str = "Search canceled.";
 pub const INTERRUPTED: &str = "Search interrupted. Retry.";
 pub const SAME_PLAY: &str = "This instance is already being prepared or played.";
 pub const OTHER_PLAY: &str = "Another game is being prepared or played.";

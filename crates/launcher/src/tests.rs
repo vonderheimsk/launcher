@@ -2,6 +2,7 @@ use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};
 use launcher_core::{
     coordinator::{SourceResult, Versions},
+    queue::Cancel,
     tasks::{State, Work},
     versions::{Catalog, Kind, Version},
 };
@@ -28,7 +29,7 @@ impl launcher_core::coordinator::Providers for NoProviders {
 }
 
 #[derive(Clone, Default)]
-struct Gate {
+pub(super) struct Gate {
     open: Arc<AtomicBool>,
 }
 
@@ -36,7 +37,7 @@ impl Versions for Gate {
     fn listed(&self, _: &str) -> bool {
         true
     }
-    fn load(&self, _: &AtomicBool) -> Result<Catalog, String> {
+    fn load(&self, _: &Cancel) -> Result<Catalog, String> {
         let version = |id: &str| Version {
             id: id.into(),
             kind: Kind::Release,
@@ -46,7 +47,7 @@ impl Versions for Gate {
             cached: false,
         })
     }
-    fn check(&self, _: &str, _: &AtomicBool) -> Result<(), String> {
+    fn check(&self, _: &str, _: &Cancel) -> Result<(), String> {
         while !self.open.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -75,7 +76,7 @@ fn client(versions: Gate) -> Client {
     coordinator(versions, Err("no library".into())).client("window", Grants::owner())
 }
 
-async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {
+pub(super) async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {
     for _ in 0..2 {
         cx.background_executor()
             .timer(Duration::from_millis(60))
@@ -95,14 +96,17 @@ async fn until(
 ) {
     for _ in 0..50 {
         settle(window, cx).await;
-        if view.read_with(cx, |app, _| done(app)) {
+        if view.update(cx, |app, _| {
+            app.sync();
+            done(app)
+        }) {
             return;
         }
     }
     panic!("the window never reached the expected state");
 }
 
-async fn press(window: AnyWindowHandle, key: &'static str, cx: &mut AsyncApp) {
+pub(super) async fn press(window: AnyWindowHandle, key: &'static str, cx: &mut AsyncApp) {
     window
         .update(cx, |_, window, cx| {
             window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx)
@@ -320,7 +324,8 @@ fn keyboard_and_retry_guards() {
             ..Default::default()
         };
         let window = cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| Launcher::new(window, cx));
+            let shared = coordinator(Gate::default(), Err("no library".into()));
+            let view = cx.new(|cx| Launcher::new(shared, None, window, cx));
             assert!(matches!(view.read(cx).library, LibraryState::Loading));
             *created.borrow_mut() = Some(view.clone());
             cx.new(|cx| Root::new(view, window, cx))
