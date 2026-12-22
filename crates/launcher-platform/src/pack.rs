@@ -157,7 +157,7 @@ pub(super) fn prepare(
     }
     let profile = result?;
     fs::write(ready, b"21.1.172")?;
-    install.check()?;
+    install.step()?;
     publish(dir, &files)?;
     Ok(profile)
 }

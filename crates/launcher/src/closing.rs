@@ -203,6 +203,10 @@ impl Launcher {
         if self.wanted {
             self.stay(window, cx);
         } else if self.closing.is_some() {
+            // Nobody could resume it without a window.
+            if let Some(play) = &self.play {
+                self.client.resume(play.task);
+            }
             cx.global_mut::<Host>().seen = self.play.clone();
             window.remove_window();
         }
@@ -227,7 +231,11 @@ impl Launcher {
                 Some(i18n::CANCEL_OTHER_AND_CLOSE),
             ),
             _ => (
-                i18n::CLOSE_WORK,
+                if self.held.is_some() {
+                    i18n::CLOSE_PAUSED
+                } else {
+                    i18n::CLOSE_WORK
+                },
                 i18n::KEEP_WORKING,
                 Some(i18n::CANCEL_AND_CLOSE),
             ),
@@ -315,9 +323,16 @@ mod tests {
 
     impl Games for Scripted {
         fn play(&self, _: &Instance, session: &Session) -> Result<(), Stop> {
+            session.report(Progress::Preparing("Files", 1, 2));
+            // `Stale` in the script keeps it preparing until the next message.
+            let script = self.0.lock().unwrap();
+            if script.try_recv() == Ok(Err(Stop::Stale)) {
+                let _ = script.recv();
+                let _ = session.enter().ok_or(Stop::Canceled)?;
+            }
             assert!(session.launch());
             session.report(Progress::Running);
-            self.0.lock().unwrap().recv().unwrap()
+            script.recv().unwrap()
         }
     }
 
@@ -463,6 +478,54 @@ mod tests {
                     assert!(app.error && app.message == "exit 1");
                     assert!(app.ready() && app.items.len() == 1 && app.form.is_none());
                 });
+
+                // Closing in background resumes a paused preparation.
+                end.send(Err(Stop::Stale)).unwrap();
+                act(&second, cx, |app, _, cx| {
+                    app.start(app.items[0].clone(), cx)
+                });
+                settle(second.0, cx).await;
+                act(&second, cx, |app, _, _| {
+                    assert!(app.client.pause(app.job.unwrap()));
+                    app.sync();
+                });
+                settle(second.0, cx).await;
+                second.1.read_with(cx, |app, _| {
+                    assert_eq!(app.held, Some(i18n::TASK_PAUSED));
+                    assert_eq!(app.notice(), "Paused   ·   Files   ·   1 of 2");
+                });
+                choose(&second, 1, cx).await;
+                drop(second);
+                gone(cx).await;
+                end.send(Ok(())).unwrap();
+                cx.update(show);
+                let second = shown(cx).await;
+                second.1.read_with(cx, |app, _| {
+                    assert!(app.running && app.held.is_none());
+                });
+                end.send(Ok(())).unwrap();
+                settle(second.0, cx).await;
+
+                // Also one paused while the window was still closing.
+                end.send(Err(Stop::Stale)).unwrap();
+                act(&second, cx, |app, _, cx| {
+                    app.start(app.items[0].clone(), cx)
+                });
+                settle(second.0, cx).await;
+                act(&second, cx, |app, window, cx| {
+                    app.leave(false, window, cx);
+                    assert!(app.client.pause(app.job.unwrap()));
+                });
+                drop(second);
+                gone(cx).await;
+                end.send(Ok(())).unwrap();
+                cx.update(show);
+                let second = shown(cx).await;
+                second.1.read_with(cx, |app, _| {
+                    assert!(app.running && app.held.is_none());
+                });
+                end.send(Ok(())).unwrap();
+                settle(second.0, cx).await;
 
                 // Work stays while there is no window, and opening again shows it.
                 second.1.read_with(cx, |app, _| search(app));

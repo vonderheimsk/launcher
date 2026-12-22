@@ -121,6 +121,8 @@ struct Launcher {
     job: Option<TaskId>,
     playing: Option<i64>,
     running: bool,
+    /// Set while the preparation is pausing or paused.
+    held: Option<&'static str>,
     error: bool,
 }
 
@@ -162,6 +164,7 @@ impl Launcher {
             job: None,
             playing: None,
             running: false,
+            held: None,
             error: false,
         };
         app.focus.focus(window, cx);
@@ -377,6 +380,10 @@ impl Launcher {
         self.job = active.map(|play| play.task);
         self.playing = active.map(|play| play.instance);
         self.running = active.is_some_and(|play| play.progress == Progress::Running);
+        self.held = self.job.and_then(|job| {
+            let tasks = self.client.tasks();
+            tasks::held(&tasks.iter().find(|task| task.id == job)?.state)
+        });
         if play == self.play {
             return;
         }
@@ -397,6 +404,15 @@ impl Launcher {
                 }
             }
             None => {}
+        }
+    }
+
+    fn notice(&self) -> String {
+        match (self.held, self.play.as_ref().map(|play| &play.progress)) {
+            (Some(held), Some(Progress::Preparing(label, n, total))) if !self.error => {
+                i18n::held(held, &i18n::progress(label, *n, *total))
+            }
+            _ => self.message.clone(),
         }
     }
 
@@ -651,6 +667,7 @@ impl Render for Launcher {
         if self.tasks_open {
             screen = screen.child(self.task_panel(cx));
         }
+        let notice = self.notice();
         v_flex()
             .size_full()
             .relative()
@@ -672,7 +689,7 @@ impl Render for Launcher {
             }))
             .child(self.header(cx))
             .child(screen)
-            .when(!self.message.is_empty(), |el| {
+            .when(!notice.is_empty(), |el| {
                 el.child(
                     h_flex()
                         .px_6()
@@ -686,8 +703,11 @@ impl Render for Launcher {
                             div()
                                 .flex_1()
                                 .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
-                                .child(self.message.clone()),
+                                .child(notice),
                         )
+                        .when_some(self.job.filter(|_| !self.running), |el, job| {
+                            el.child(self.pause_button("pause", job, self.held.is_some(), cx))
+                        })
                         .when(self.job.is_some() && !self.running, |el| {
                             el.child(
                                 Button::new("stop")

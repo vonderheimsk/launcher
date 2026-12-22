@@ -33,16 +33,26 @@ fn title(work: &Work, items: &[Instance]) -> String {
     }
 }
 
+pub(super) fn held(state: &State) -> Option<&'static str> {
+    match state {
+        State::Pausing => Some(i18n::TASK_PAUSING),
+        State::Paused => Some(i18n::TASK_PAUSED),
+        _ => None,
+    }
+}
+
 fn status(task: &Task) -> (String, u32) {
+    let step = task
+        .progress
+        .map(|(step, done, total)| i18n::progress(step, done, total));
     match &task.state {
         State::Queued => (i18n::TASK_QUEUED.into(), MUTED),
-        State::Running => (
-            task.progress
-                .map_or(i18n::TASK_RUNNING.into(), |(step, done, total)| {
-                    i18n::progress(step, done, total)
-                }),
-            MINT,
-        ),
+        State::Running => (step.unwrap_or(i18n::TASK_RUNNING.into()), MINT),
+        State::Pausing | State::Paused => {
+            let label = held(&task.state).unwrap_or_default();
+            let text = step.map_or(label.into(), |step| i18n::held(label, &step));
+            (text, MUTED)
+        }
         State::Succeeded => (i18n::TASK_DONE.into(), MUTED),
         State::Failed(_) => (i18n::TASK_FAILED.into(), 0xff9f92),
         State::Canceled => (i18n::TASK_CANCELED.into(), MUTED),
@@ -67,7 +77,8 @@ impl Launcher {
     pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
         let tasks = self.client.tasks();
         let count = |of: fn(&State) -> bool| tasks.iter().filter(|t| of(&t.state)).count();
-        let running = count(|s| *s == State::Running);
+        let running = count(|s| matches!(s, State::Running | State::Pausing));
+        let paused = count(|s| *s == State::Paused);
         let queued = count(|s| *s == State::Queued);
         let failed = count(|s| matches!(s, State::Failed(_)));
         Button::new("task-summary")
@@ -83,7 +94,7 @@ impl Launcher {
                     } else {
                         MUTED
                     }))
-                    .child(i18n::task_summary(running, queued, failed)),
+                    .child(i18n::task_summary(running, paused, queued, failed)),
             )
             .on_click(cx.listener(|app, _, window, cx| app.toggle_tasks(window, cx)))
     }
@@ -155,6 +166,26 @@ impl Launcher {
             )
     }
 
+    pub(super) fn pause_button(
+        &self,
+        name: impl Into<gpui::ElementId>,
+        task: TaskId,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(name)
+            .label(if held { i18n::RESUME } else { i18n::PAUSE })
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if held {
+                    app.client.resume(task);
+                } else {
+                    app.client.pause(task);
+                }
+                app.sync();
+                cx.notify();
+            }))
+    }
+
     fn task_row(&self, task: Task, cx: &mut Context<Self>) -> Div {
         let id = task.id;
         let (label, color) = status(&task);
@@ -174,6 +205,13 @@ impl Launcher {
                             .child(title(&task.work, &self.items)),
                     )
                     .child(div().text_color(rgb(color)).child(label))
+                    .when(task.pausable() || task.state.held(), |row| {
+                        let held = task.state.held();
+                        row.child(
+                            self.pause_button(("task-pause", id.get() as usize), id, held, cx)
+                                .xsmall(),
+                        )
+                    })
                     .when(task.cancelable, |row| {
                         row.child(
                             Button::new(("task-cancel", id.get() as usize))

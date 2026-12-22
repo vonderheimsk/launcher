@@ -20,7 +20,7 @@ impl Launcher {
         let status = if self.running {
             i18n::IN_GAME
         } else if self.job.is_some() {
-            i18n::PREPARING
+            self.held.unwrap_or(i18n::PREPARING)
         } else {
             i18n::IDLE
         };
@@ -138,7 +138,7 @@ impl Launcher {
             if self.running {
                 i18n::IN_GAME
             } else {
-                i18n::PREPARING_ACTION
+                self.held.unwrap_or(i18n::PREPARING_ACTION)
             }
         } else {
             i18n::PLAY

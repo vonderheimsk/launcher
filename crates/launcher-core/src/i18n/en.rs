@@ -27,11 +27,14 @@ pub const PACK_DEFAULT_NAME: &str = "Waystones 1.21.1";
 pub const INSTANCE_NAME: &str = "Instance name";
 pub const LOCAL_PROFILE: &str = "Local profile";
 pub const CANCEL: &str = "Cancel";
+pub const PAUSE: &str = "Pause";
+pub const RESUME: &str = "Resume";
 pub const SAVE: &str = "Save changes";
 pub const CONFIRM_PACK: &str = "Confirm pack";
 pub const CREATE: &str = "Create instance";
 pub const CLOSE_TITLE: &str = "Close the launcher?";
 pub const CLOSE_WORK: &str = "Tasks are still running.";
+pub const CLOSE_PAUSED: &str = "The preparation is paused. Keep working in background resumes it.";
 pub const CLOSE_WITH_GAME: &str =
     "Minecraft is open. Closing the launcher does not close the game.";
 pub const CLOSE_GAME_AND_WORK: &str =
@@ -208,13 +211,23 @@ pub const TASKS_TO_BOTTOM: &str = "Move to bottom";
 pub const CLOSE: &str = "Close";
 pub const TASK_QUEUED: &str = "Queued";
 pub const TASK_RUNNING: &str = "Running";
+pub const TASK_PAUSING: &str = "Pausing…";
+pub const TASK_PAUSED: &str = "Paused";
 pub const TASK_DONE: &str = "Done";
 pub const TASK_FAILED: &str = "Failed";
 pub const TASK_CANCELED: &str = "Canceled";
 pub const TASK_INTERRUPTED: &str = "Interrupted. Retry.";
 pub const TASK_LOAD_VERSIONS: &str = "Load Minecraft versions";
-pub fn task_summary(running: usize, queued: usize, failed: usize) -> String {
-    let counts = [(running, "running"), (queued, "queued"), (failed, "failed")];
+pub fn held(state: &str, progress: &str) -> String {
+    format!("{state}   ·   {progress}")
+}
+pub fn task_summary(running: usize, paused: usize, queued: usize, failed: usize) -> String {
+    let counts = [
+        (running, "running"),
+        (paused, "paused"),
+        (queued, "queued"),
+        (failed, "failed"),
+    ];
     let shown: Vec<_> = counts
         .into_iter()
         .filter(|(count, _)| *count > 0)

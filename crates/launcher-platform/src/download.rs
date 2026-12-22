@@ -86,17 +86,17 @@ impl<'a> Installer<'a> {
         install
     }
 
-    fn slot(&self) -> Result<Option<Permit>> {
+    fn slot(&self, ended: &dyn Fn() -> bool) -> Result<Option<Permit>> {
         self.check()?;
         match self.session {
-            Some(session) => Ok(Some(session.enter().ok_or(Canceled)?)),
+            Some(session) => Ok(Some(session.enter_unless(ended).ok_or(Canceled)?)),
             None => Ok(None),
         }
     }
 
     /// Takes the slot for work done outside `batch`.
     pub(crate) fn enter(&self) -> Result<()> {
-        let slot = self.slot()?;
+        let slot = self.slot(&|| false)?;
         *self.held.lock().unwrap() = slot;
         Ok(())
     }
@@ -106,11 +106,20 @@ impl<'a> Installer<'a> {
         drop(slot);
     }
 
+    /// A safe point between steps. Waits here while paused, without the slot.
+    pub(crate) fn step(&self) -> Result<()> {
+        if self.session.is_some_and(Session::paused) {
+            self.leave();
+            return self.enter();
+        }
+        self.check()
+    }
+
     /// Call right before creating the game process.
     pub(crate) fn launch(&self) -> Result<()> {
-        self.check()?;
-        if self.session.is_some_and(|session| !session.launch()) {
-            bail!(Canceled);
+        self.step()?;
+        while self.session.is_some_and(|session| !session.launch()) {
+            self.step()?;
         }
         Ok(())
     }
@@ -211,9 +220,14 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    fn fetch_with_retry(&self, path: &Path, spec: &FileSpec) -> Result<()> {
+    fn fetch_with_retry(
+        &self,
+        path: &Path,
+        spec: &FileSpec,
+        ended: &dyn Fn() -> bool,
+    ) -> Result<()> {
         for left in (0..3).rev() {
-            let slot = self.slot()?;
+            let slot = self.slot(ended)?;
             let Err(err) = self.fetch(path, spec) else {
                 return Ok(());
             };
@@ -234,12 +248,13 @@ impl<'a> Installer<'a> {
         let failure: Mutex<Option<Error>> = Mutex::default();
         let len = files.len();
         (self.report)(Progress::Preparing(label, 0, len));
+        let failed = || failure.lock().unwrap().is_some();
         let work = || {
-            while failure.lock().unwrap().is_none() {
+            while !failed() {
                 let Some((path, spec)) = files.get(next.fetch_add(1, Relaxed)) else {
                     break;
                 };
-                if let Err(err) = self.fetch_with_retry(path, spec) {
+                if let Err(err) = self.fetch_with_retry(path, spec, &failed) {
                     let name = path.file_name().unwrap().to_string_lossy();
                     let mut failure = failure.lock().unwrap();
                     if failure.as_ref().is_none_or(|first| first.is::<Canceled>()) {
@@ -270,9 +285,11 @@ impl<'a> Installer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use launcher_core::coordinator::{Coordinator, Grants, ProjectContext, Projects};
+    use launcher_core::coordinator::{Client, Coordinator, Grants, ProjectContext, Projects};
     use launcher_core::library::Draft;
     use launcher_core::queue::{Limits, Stop};
+    use launcher_core::tasks::{State, TaskId};
+    use std::sync::{Arc, atomic::AtomicBool};
 
     #[test]
     fn invalid_cache_and_cancellation_preserve_original() -> Result<()> {
@@ -364,10 +381,10 @@ mod tests {
         }
     }
 
-    /// Runs `script` inside a real Play and returns the last report.
+    /// Runs `script` inside a real Play, with `act` on each report, and returns the last one.
     fn in_play(
         root: &Path,
-        cancel: bool,
+        act: impl Fn(&Client, TaskId, &Progress),
         script: impl Fn(&Session) -> Result<()> + Send + Sync + 'static,
     ) -> Progress {
         let client = Coordinator::new(
@@ -402,9 +419,7 @@ mod tests {
         let task = client.play(target, move |p| drop(tx.send(p))).unwrap();
         let mut last = Progress::Running;
         for progress in rx {
-            if cancel && matches!(&progress, Progress::Preparing("Failed", ..)) {
-                assert!(client.cancel(task));
-            }
+            act(&client, task, &progress);
             last = progress;
         }
         last
@@ -461,11 +476,15 @@ mod tests {
         let files = vec![(path.clone(), spec(&url, b"complete"))];
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"old").unwrap();
-        let last = in_play(&root, false, move |session| {
-            let install = Installer::for_play(session, &|_| {});
-            install.enter()?;
-            install.batch("Files", &files)
-        });
+        let last = in_play(
+            &root,
+            |_, _, _| {},
+            move |session| {
+                let install = Installer::for_play(session, &|_| {});
+                install.enter()?;
+                install.batch("Files", &files)
+            },
+        );
         assert!(matches!(last, Progress::Finished), "{last:?}");
         server.join().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
@@ -482,7 +501,12 @@ mod tests {
         fs::write(store.join("good.bin"), b"new").unwrap();
         let mut files = vec![(store.join("broken.bin"), spec(&url, b"new"))];
         files.push((store.join("good.bin"), spec("unused", b"new")));
-        let last = in_play(&root, true, move |session| {
+        let cancel = |client: &Client, task, progress: &Progress| {
+            if matches!(progress, Progress::Preparing("Failed", ..)) {
+                assert!(client.cancel(task));
+            }
+        };
+        let last = in_play(&root, cancel, move |session| {
             let install = Installer::for_play(session, &|_| {});
             let failed = install.batch("Files", &files).unwrap_err();
             session.report(Progress::Preparing("Failed", 0, 1));
@@ -529,14 +553,171 @@ mod tests {
         });
         let file = |n| (root.join(format!("files/{n}.bin")), spec(&url, b"new"));
         let files: Vec<_> = (0..12).map(file).collect();
-        let last = in_play(&root, false, move |session| {
-            let install = Installer::for_play(session, &|_| {});
-            install.enter()?;
-            install.batch("Files", &files)
-        });
+        let last = in_play(
+            &root,
+            |_, _, _| {},
+            move |session| {
+                let install = Installer::for_play(session, &|_| {});
+                install.enter()?;
+                install.batch("Files", &files)
+            },
+        );
         assert!(matches!(last, Progress::Finished), "{last:?}");
         server.join().unwrap();
         assert_eq!(peak.load(Relaxed), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Answers `/name` with `reply(name, request number)`, each request on its own thread.
+    fn serve_each(
+        reply: impl Fn(&str, usize) -> &'static [u8] + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (count, reply) = (asked.clone(), Arc::new(reply));
+        std::thread::spawn(move || {
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (seen, count, reply) = (seen.clone(), count.clone(), reply.clone());
+                std::thread::spawn(move || {
+                    let mut head = [0; 4096];
+                    let n = stream.read(&mut head).unwrap();
+                    let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                    let name = head.split(' ').nth(1).unwrap()[1..].to_string();
+                    let number = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(name.clone());
+                        seen.iter().filter(|s| **s == name).count()
+                    };
+                    count.fetch_add(1, Relaxed);
+                    let body = reply(&name, number);
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                });
+            }
+        });
+        (url, asked)
+    }
+
+    fn until(done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never happened");
+    }
+
+    fn state(client: &Client, task: TaskId) -> State {
+        let tasks = client.tasks();
+        tasks.into_iter().find(|t| t.id == task).unwrap().state
+    }
+
+    #[test]
+    fn a_pause_during_a_retry_wait_asks_nothing_until_resumed() {
+        let root = folder("pause");
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = open.clone();
+        let (url, asked) = serve_each(move |_, number| {
+            until(|| gate.load(Relaxed));
+            if number == 1 { b"bad" } else { b"new" }
+        });
+        let path = root.join("files/a.bin");
+        let files = vec![(path.clone(), spec(&format!("{url}/a"), b"new"))];
+        let act = |client: &Client, task, progress: &Progress| {
+            if !matches!(progress, Progress::Preparing("Files", 0, _)) {
+                return;
+            }
+            until(|| asked.load(Relaxed) == 1);
+            assert!(client.pause(task));
+            assert_eq!(state(client, task), State::Pausing);
+            open.store(true, Relaxed);
+            until(|| state(client, task) == State::Paused);
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(state(client, task), State::Paused);
+            assert!(asked.load(Relaxed) == 1 && !path.exists());
+            assert!(client.resume(task));
+        };
+        let last = in_play(&root, act, move |session| {
+            let report = |progress| session.report(progress);
+            let install = Installer::for_play(session, &report);
+            install.enter()?;
+            install.batch("Files", &files)?;
+            install.launch()
+        });
+        assert_eq!(last, Progress::Finished);
+        assert_eq!(asked.load(Relaxed), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failure_ends_a_paused_batch() {
+        let root = folder("pause-failure");
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = open.clone();
+        let (url, asked) = serve_each(move |name, number| {
+            if name == "slow" || number == 3 {
+                until(|| gate.load(Relaxed));
+            }
+            b"bad"
+        });
+        let file = |name: &str| {
+            let spec = spec(&format!("{url}/{name}"), b"new");
+            (root.join("files").join(name), spec)
+        };
+        let files = vec![file("broken"), file("slow")];
+        let act = |client: &Client, task, progress: &Progress| {
+            if matches!(progress, Progress::Preparing("Files", 0, _)) {
+                until(|| asked.load(Relaxed) == 4);
+                assert!(client.pause(task));
+                open.store(true, Relaxed);
+            }
+        };
+        let last = in_play(&root, act, move |session| {
+            let report = |progress| session.report(progress);
+            let install = Installer::for_play(session, &report);
+            install.enter()?;
+            install.batch("Files", &files)
+        });
+        let reason = format!("Files • broken: {}", i18n::INVALID_FILE);
+        assert_eq!(last, Progress::Failed(reason));
+        assert_eq!(asked.load(Relaxed), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_pause_during_a_long_step_takes_effect_after_it() {
+        let root = folder("pause-step");
+        let done = Arc::new(AtomicBool::new(false));
+        let (end, launched) = (done.clone(), Arc::new(AtomicBool::new(false)));
+        let opened = launched.clone();
+        let act = |client: &Client, task, progress: &Progress| {
+            if matches!(progress, Progress::Preparing("Installer", ..)) {
+                assert!(client.pause(task));
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(state(client, task), State::Pausing);
+                done.store(true, Relaxed);
+                until(|| state(client, task) == State::Paused);
+                assert!(!launched.load(Relaxed));
+                assert!(client.resume(task));
+            }
+        };
+        let last = in_play(&root, act, move |session| {
+            let install = Installer::for_play(session, &|_| {});
+            install.enter()?;
+            session.report(Progress::Preparing("Installer", 0, 0));
+            until(|| end.load(Relaxed));
+            install.step()?;
+            install.launch()?;
+            opened.store(true, Relaxed);
+            Ok(())
+        });
+        assert_eq!(last, Progress::Finished);
         fs::remove_dir_all(root).unwrap();
     }
 }

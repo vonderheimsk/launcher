@@ -16,9 +16,12 @@ mod tests {
         assert_eq!(version_count("Mojang", 1), "Mojang · 1 version");
         assert_eq!(version_count(CACHED, 2), "Cached catalog · 2 versions");
         assert!(version_count(CACHED, 0).contains("No matches"));
-        assert_eq!(task_summary(0, 0, 0), NO_TASKS);
-        assert_eq!(task_summary(2, 1, 0), "2 running  ·  1 queued");
-        assert_eq!(task_summary(0, 1, 3), "1 queued  ·  3 failed");
+        assert_eq!(task_summary(0, 0, 0, 0), NO_TASKS);
+        assert_eq!(task_summary(2, 0, 1, 0), "2 running  ·  1 queued");
+        assert_eq!(
+            task_summary(0, 1, 1, 3),
+            "1 paused  ·  1 queued  ·  3 failed"
+        );
     }
 
     #[test]

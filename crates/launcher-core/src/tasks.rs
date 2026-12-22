@@ -59,6 +59,9 @@ impl Work {
 pub enum State {
     Queued,
     Running,
+    /// Waits for the files in progress.
+    Pausing,
+    Paused,
     Succeeded,
     Failed(String),
     Canceled,
@@ -66,7 +69,14 @@ pub enum State {
 
 impl State {
     pub fn active(&self) -> bool {
-        matches!(self, Self::Queued | Self::Running)
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::Pausing | Self::Paused
+        )
+    }
+
+    pub fn held(&self) -> bool {
+        matches!(self, Self::Pausing | Self::Paused)
     }
 }
 
@@ -86,6 +96,12 @@ pub struct Task {
     pub state: State,
     pub progress: Option<(&'static str, usize, usize)>,
     pub cancelable: bool,
+}
+
+impl Task {
+    pub fn pausable(&self) -> bool {
+        matches!(self.work, Work::Prepare { .. }) && self.state == State::Running
+    }
 }
 
 /// The latest Play, kept after it ends.
@@ -284,6 +300,11 @@ impl Board {
         let entries = self.0.lock().unwrap();
         let active = entries.list.iter().filter(|e| e.task.state.active());
         active.map(|e| e.task.id).collect()
+    }
+
+    /// Shows whether a preparation is running, pausing or paused now.
+    pub(crate) fn settle(&self, id: TaskId, gate: &Gate) {
+        self.update(id, |task| task.state = gate.state());
     }
 
     /// For canceled work that has not returned yet.

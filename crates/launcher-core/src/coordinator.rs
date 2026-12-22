@@ -322,6 +322,22 @@ impl Inner {
         }
     }
 
+    fn hold(
+        &self,
+        task: TaskId,
+        change: fn(&Gate) -> bool,
+        visible: impl Fn(&Work) -> bool,
+    ) -> bool {
+        let Control::Play(gate) = self.board.control(task, visible) else {
+            return false;
+        };
+        let changed = change(&gate);
+        if changed {
+            self.board.settle(task, &gate);
+        }
+        changed
+    }
+
     fn attempt(&self) -> AttemptId {
         AttemptId(self.attempts.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -754,10 +770,12 @@ impl Client {
             let (step, send) = (setup.clone(), report.clone());
             let queue = client.inner.queue.clone();
             let shown = board.clone();
+            let (paused, held) = (board.clone(), gate.clone());
             let session = Session::new(
                 gate,
                 queue.play_limit(),
-                Box::new(move |cancel| queue.enter(cancel)),
+                Box::new(move |stop| queue.enter(stop)),
+                Arc::new(move || paused.settle(task, &held)),
                 Box::new(move |progress| {
                     let mut setup = step.lock().unwrap();
                     match &progress {
@@ -833,6 +851,17 @@ impl Client {
 
     pub fn cancel(&self, task: TaskId) -> bool {
         self.inner.cancel(task, |work| self.grants.covers(work))
+    }
+
+    /// Only a preparation can be paused. Files in progress finish first.
+    pub fn pause(&self, task: TaskId) -> bool {
+        let visible = |work: &Work| self.grants.covers(work);
+        self.inner.hold(task, Gate::pause, visible)
+    }
+
+    pub fn resume(&self, task: TaskId) -> bool {
+        let visible = |work: &Work| self.grants.covers(work);
+        self.inner.hold(task, Gate::resume, visible)
     }
 
     pub fn last_play(&self) -> Option<Play> {
@@ -1804,6 +1833,155 @@ mod tests {
                 (cancel.join().unwrap(), launched)
             });
             assert_ne!(canceled, launched);
+        }
+    }
+
+    #[test]
+    fn a_pause_returns_every_slot_and_blocks_the_launch() {
+        let (step, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        let (_, coordinator, window) = scripted(Usage::default(), move |_, session| {
+            let hold = || wait.lock().unwrap().recv().unwrap();
+            let slot = session.enter().unwrap();
+            session.report(Progress::Preparing("File", 0, 2));
+            hold();
+            drop(slot);
+            let slot = session.enter().ok_or(Stop::Canceled)?;
+            session.report(Progress::Preparing("File", 1, 2));
+            hold();
+            assert!(session.paused() && !session.launch());
+            drop(slot);
+            let _slot = session.enter().ok_or(Stop::Canceled)?;
+            assert!(session.launch());
+            count.fetch_add(1, Ordering::SeqCst);
+            session.report(Progress::Running);
+            hold();
+            Ok(())
+        });
+        let other = coordinator.client("test", only(&[2]));
+        let state = || plays(&window).pop().unwrap().state;
+        let (task, reports) = start(&window, target(&window, 1));
+        reports.recv().unwrap();
+        assert!(!other.pause(task) && !window.resume(task));
+        assert!(window.pause(task) && !window.pause(task));
+        assert_eq!(state(), State::Pausing);
+        step.send(()).unwrap();
+        eventually(|| state() == State::Paused);
+        assert_eq!(window.inner.queue.usage(), (0, 0));
+        let again = window.play(target(&window, 2), |_| {}).err();
+        assert_eq!(again, Some(Refusal::OtherPlay));
+        assert!(coordinator.activity().other);
+        assert!(!other.resume(task) && window.resume(task));
+        assert_eq!(state(), State::Running);
+        assert!(matches!(reports.recv(), Ok(Progress::Preparing(_, 1, 2))));
+
+        // Just before launch.
+        assert!(window.pause(task));
+        step.send(()).unwrap();
+        eventually(|| state() == State::Paused);
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        assert!(window.resume(task));
+        assert_eq!(reports.recv(), Ok(Progress::Running));
+        assert!(!window.pause(task) && !window.resume(task));
+        step.send(()).unwrap();
+        assert_eq!(reports.iter().last(), Some(Progress::Finished));
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert_eq!(state(), State::Succeeded);
+    }
+
+    #[test]
+    fn a_paused_play_obeys_with_a_full_queue() {
+        for cancel in [true, false] {
+            let usage = Usage::default();
+            let (ready, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let (_, _, window) = scripted(Full(usage.clone()), move |_, session| {
+                session.report(Progress::Preparing("Files", 0, 1));
+                wait.lock().unwrap().recv().unwrap();
+                let slot = session.enter().ok_or(Stop::Canceled)?;
+                assert!(session.launch());
+                drop(slot);
+                Ok(())
+            });
+            let (task, reports) = start(&window, target(&window, 1));
+            reports.recv().unwrap();
+            let mut checks = vec![];
+            let refused = loop {
+                match window.check_version(&checks.len().to_string(), Explicit) {
+                    Ok(check) => checks.push(check),
+                    Err(refusal) => break refusal,
+                }
+            };
+            assert_eq!(refused, Refusal::Busy);
+            ready.send(()).unwrap();
+            // Waiting for a slot holds none, so the pause takes effect at once.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(window.pause(task));
+            assert_eq!(plays(&window)[0].state, State::Paused);
+            if cancel {
+                assert!(window.cancel(task));
+                assert_eq!(reports.iter().last(), Some(Progress::Canceled));
+            } else {
+                assert!(window.resume(task));
+                assert_eq!(plays(&window)[0].state, State::Running);
+            }
+            usage.open.store(true, Ordering::SeqCst);
+            if !cancel {
+                assert_eq!(reports.iter().last(), Some(Progress::Finished));
+            }
+            checks.into_iter().for_each(|c| c.reply.wait().unwrap());
+            eventually(|| window.inner.queue.usage() == (0, 0));
+        }
+    }
+
+    #[test]
+    fn pause_or_launch_wins_never_both() {
+        for _ in 0..200 {
+            let gate = Gate::default();
+            let (paused, launched) = std::thread::scope(|scope| {
+                let pause = scope.spawn(|| gate.pause());
+                let launched = gate.launch();
+                (pause.join().unwrap(), launched)
+            });
+            assert_ne!(paused, launched);
+        }
+    }
+
+    #[test]
+    fn closing_cancels_a_paused_play() {
+        let (_, coordinator, window) = scripted(Spy::default(), |_, session| {
+            session.report(Progress::Preparing("Files", 0, 1));
+            while session.enter().is_some() {}
+            Err(Stop::Canceled)
+        });
+        let (task, reports) = start(&window, target(&window, 1));
+        reports.recv().unwrap();
+        assert!(window.pause(task));
+        eventually(|| plays(&window)[0].state == State::Paused);
+        coordinator.close();
+        eventually(|| coordinator.stopped());
+        assert_eq!(reports.iter().last(), Some(Progress::Canceled));
+        assert!(!window.resume(task));
+        assert_eq!(plays(&window)[0].state, State::Canceled);
+    }
+
+    /// Checks hold their slots until opened.
+    struct Full(Usage);
+
+    impl Versions for Full {
+        fn listed(&self, _: &str) -> bool {
+            true
+        }
+        fn load(&self, _: &Cancel) -> Result<Catalog, String> {
+            Err("offline".into())
+        }
+        fn check(&self, _: &str, _: &Cancel) -> Result<(), String> {
+            while !self.0.open.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            Ok(())
         }
     }
 

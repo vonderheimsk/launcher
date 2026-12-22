@@ -203,8 +203,8 @@ impl<T: Clone + Send + 'static> Queue<T> {
         jobs.playing > waits || jobs.started.iter().any(|(_, cancel)| cancel.waits() == 0)
     }
 
-    /// Waits for a slot in arrival order. `None` means canceled.
-    pub fn enter(&self, cancel: &Cancel) -> Option<Permit> {
+    /// Waits for a slot in arrival order, until `stop` returns true.
+    pub fn enter(&self, stop: &dyn Fn() -> bool) -> Option<Permit> {
         let mut jobs = self.0.jobs.lock().unwrap();
         jobs.last += 1;
         let id = jobs.last;
@@ -212,15 +212,15 @@ impl<T: Clone + Send + 'static> Queue<T> {
         loop {
             self.dispatch(jobs);
             jobs = self.0.jobs.lock().unwrap();
-            let canceled = cancel.stopped();
+            let stopped = stop();
             if let Some(i) = jobs.entered.iter().position(|&e| e == id) {
                 jobs.entered.remove(i);
                 drop(jobs);
                 let queue = self.clone();
                 let permit = Permit::new(move || queue.leave());
-                return (!canceled).then_some(permit);
+                return (!stopped).then_some(permit);
             }
-            if canceled {
+            if stopped {
                 jobs.waiting.retain(|&w| w != id);
                 return None;
             }

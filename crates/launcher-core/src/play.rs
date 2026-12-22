@@ -1,42 +1,122 @@
 use crate::queue::{Cancel, Stop};
+use crate::tasks::State;
 use crate::{Instance, Progress};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub trait Games: Send + Sync {
     /// Returns when the game closes.
     fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop>;
 }
 
-/// Decides once whether a Play was canceled or launched.
+/// Decides once whether a Play was canceled or launched, and holds it while paused.
 #[derive(Default)]
 pub(crate) struct Gate {
     cancel: Cancel,
-    launched: Mutex<bool>,
+    stage: Mutex<Stage>,
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct Stage {
+    launched: bool,
+    paused: bool,
+    slots: usize,
 }
 
 impl Gate {
     pub fn cancel(&self) -> bool {
-        let launched = self.launched.lock().unwrap();
-        if !*launched {
+        let stage = self.stage.lock().unwrap();
+        if !stage.launched {
             self.cancel.stop();
+            self.moved.notify_all();
         }
-        !*launched
+        !stage.launched
     }
 
     pub fn launch(&self) -> bool {
-        let mut launched = self.launched.lock().unwrap();
-        *launched = !self.cancel.stopped();
-        *launched
+        let mut stage = self.stage.lock().unwrap();
+        stage.launched = !self.cancel.stopped() && !stage.paused;
+        stage.launched
     }
 
     pub fn launched(&self) -> bool {
-        *self.launched.lock().unwrap()
+        self.stage.lock().unwrap().launched
+    }
+
+    pub fn pause(&self) -> bool {
+        let mut stage = self.stage.lock().unwrap();
+        let running = !stage.launched && !stage.paused && !self.cancel.stopped();
+        stage.paused |= running;
+        running
+    }
+
+    pub fn resume(&self) -> bool {
+        let mut stage = self.stage.lock().unwrap();
+        let paused = stage.paused && !self.cancel.stopped();
+        if paused {
+            stage.paused = false;
+            self.moved.notify_all();
+        }
+        paused
+    }
+
+    pub fn state(&self) -> State {
+        let stage = self.stage.lock().unwrap();
+        match (stage.paused, stage.slots) {
+            (false, _) => State::Running,
+            (true, 0) => State::Paused,
+            (true, _) => State::Pausing,
+        }
     }
 
     pub fn waits(&self) -> usize {
         self.cancel.waits()
     }
+
+    fn paused(&self) -> bool {
+        self.stage.lock().unwrap().paused
+    }
+
+    /// Waits while paused. False means canceled or `ended`.
+    fn pass(&self, ended: &dyn Fn() -> bool) -> bool {
+        let mut stage = self.stage.lock().unwrap();
+        loop {
+            if self.cancel.stopped() || ended() {
+                return false;
+            }
+            if !stage.paused {
+                return true;
+            }
+            let wait = Duration::from_millis(100);
+            stage = self.moved.wait_timeout(stage, wait).unwrap().0;
+        }
+    }
+
+    /// Refuses the slot if a pause came first.
+    fn hold(self: &Arc<Self>, slot: Permit, settled: Settled) -> Option<Permit> {
+        let mut stage = self.stage.lock().unwrap();
+        let held = !stage.paused;
+        stage.slots += usize::from(held);
+        // The queue checks this gate under its own lock, so return the slot unlocked.
+        drop(stage);
+        let gate = self.clone();
+        held.then(|| {
+            Permit::new(move || {
+                drop(slot);
+                let mut stage = gate.stage.lock().unwrap();
+                stage.slots -= 1;
+                let settles = stage.paused && stage.slots == 0;
+                drop(stage);
+                if settles {
+                    settled();
+                }
+            })
+        })
+    }
 }
+
+type Settled = Arc<dyn Fn() + Send + Sync>;
 
 /// One slot of the shared limit, returned on drop.
 pub struct Permit(Option<Box<dyn FnOnce() + Send>>);
@@ -55,12 +135,14 @@ impl Drop for Permit {
     }
 }
 
-type Enter = Box<dyn Fn(&Cancel) -> Option<Permit> + Send + Sync>;
+type Enter = Box<dyn Fn(&dyn Fn() -> bool) -> Option<Permit> + Send + Sync>;
 
 pub struct Session {
     gate: Arc<Gate>,
     workers: usize,
     enter: Enter,
+    /// Called when a pause takes effect.
+    settled: Settled,
     report: Box<dyn Fn(Progress) + Send + Sync>,
 }
 
@@ -69,12 +151,14 @@ impl Session {
         gate: Arc<Gate>,
         workers: usize,
         enter: Enter,
+        settled: Settled,
         report: Box<dyn Fn(Progress) + Send + Sync>,
     ) -> Self {
         Self {
             gate,
             workers,
             enter,
+            settled,
             report,
         }
     }
@@ -87,12 +171,31 @@ impl Session {
         self.workers
     }
 
-    /// Waits for a slot. `None` means the Play was canceled.
+    /// Waits for a slot, and while paused. `None` means the Play was canceled.
     pub fn enter(&self) -> Option<Permit> {
-        (self.enter)(&self.gate.cancel)
+        self.enter_unless(&|| false)
+    }
+
+    /// Like `enter`, but also gives up once `ended` returns true.
+    pub fn enter_unless(&self, ended: &dyn Fn() -> bool) -> Option<Permit> {
+        let gate = &self.gate;
+        while gate.pass(ended) {
+            let slot = (self.enter)(&|| gate.cancel.stopped() || gate.paused() || ended());
+            let held = slot.and_then(|slot| gate.hold(slot, self.settled.clone()));
+            if held.is_some() {
+                return held;
+            }
+        }
+        None
+    }
+
+    /// Whoever holds a slot should return it and call `enter` again.
+    pub fn paused(&self) -> bool {
+        self.gate.paused()
     }
 
     /// Call right before creating the game process, and create it only if this returns true.
+    /// False means canceled or paused.
     pub fn launch(&self) -> bool {
         self.gate.launch()
     }
