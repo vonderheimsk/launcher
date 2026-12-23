@@ -1,3 +1,5 @@
+mod access;
+
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
 use crate::library::{Draft, Store, Target};
@@ -11,7 +13,10 @@ use crate::{Instance, Progress};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use access::Access;
+pub use access::{AccessRequest, ClientId, Permission, RequestId};
 
 pub trait Providers: Send + Sync {
     /// Reads from a server and writes nothing.
@@ -61,6 +66,7 @@ impl Default for Instances {
 }
 
 impl Grants {
+    /// Everything. Only `Coordinator::owner` can also decide the permissions of others.
     pub fn owner() -> Self {
         Self {
             search: true,
@@ -151,6 +157,8 @@ pub enum Refusal {
     SamePlay,
     OtherPlay,
     Closing,
+    MissingRequest,
+    OwnerAccess,
 }
 
 impl Refusal {
@@ -163,6 +171,8 @@ impl Refusal {
             Self::SamePlay => i18n::SAME_PLAY,
             Self::OtherPlay => i18n::OTHER_PLAY,
             Self::Closing => i18n::CLOSING,
+            Self::MissingRequest => i18n::MISSING_REQUEST,
+            Self::OwnerAccess => i18n::OWNER_ACCESS,
         }
     }
 }
@@ -220,6 +230,9 @@ struct Inner {
     loaded: Mutex<Option<Vec<Instance>>>,
     created: Mutex<HashMap<(String, String), (Draft, i64)>>,
     attempts: AtomicU64,
+    /// For clients and their requests.
+    ids: AtomicU64,
+    clients: Mutex<Vec<Weak<Access>>>,
     board: Board,
     closing: AtomicBool,
 }
@@ -257,6 +270,8 @@ impl Coordinator {
             loaded: Mutex::default(),
             created: Mutex::default(),
             attempts: AtomicU64::new(0),
+            ids: AtomicU64::new(0),
+            clients: Mutex::default(),
             board: Board::default(),
             closing: AtomicBool::new(false),
         }))
@@ -270,7 +285,7 @@ impl Coordinator {
     pub fn close(&self) {
         self.0.closing.store(true, Ordering::SeqCst);
         for task in self.0.board.active() {
-            self.0.cancel(task, |_| true);
+            self.0.cancel(task, self.0.board.control(task, |_| true));
         }
     }
 
@@ -296,14 +311,6 @@ impl Coordinator {
         }
         true
     }
-
-    pub fn client(&self, caller: &str, grants: Grants) -> Client {
-        Client {
-            inner: self.0.clone(),
-            caller: caller.into(),
-            grants,
-        }
-    }
 }
 
 impl Inner {
@@ -314,21 +321,16 @@ impl Inner {
         }
     }
 
-    fn cancel(&self, task: TaskId, visible: impl Fn(&Work) -> bool) -> bool {
-        match self.board.control(task, visible) {
+    fn cancel(&self, task: TaskId, control: Control) -> bool {
+        match control {
             Control::None => false,
             Control::Play(gate) => gate.cancel(),
             Control::Queue => self.queue.cancel(task),
         }
     }
 
-    fn hold(
-        &self,
-        task: TaskId,
-        change: fn(&Gate) -> bool,
-        visible: impl Fn(&Work) -> bool,
-    ) -> bool {
-        let Control::Play(gate) = self.board.control(task, visible) else {
+    fn hold(&self, task: TaskId, change: fn(&Gate) -> bool, control: Control) -> bool {
+        let Control::Play(gate) = control else {
             return false;
         };
         let changed = change(&gate);
@@ -392,22 +394,40 @@ impl Drop for Playing {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
-    caller: String,
-    grants: Grants,
+    access: Arc<Access>,
 }
 
 impl Client {
+    /// Checks the permission and starts the work in one step, so a revocation comes before
+    /// or after both.
+    fn admit<T>(
+        &self,
+        allowed: impl FnOnce(&Grants) -> bool,
+        start: impl FnOnce() -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let rights = self.access.rights();
+        if !allowed(&rights.grants) {
+            return Err(Refusal::Denied);
+        }
+        self.inner.open()?;
+        let started = start();
+        drop(rights);
+        self.inner.queue.start();
+        self.inner.library.start();
+        started
+    }
+
     pub fn submit(
         &self,
         mut search: Search,
         priority: Priority,
     ) -> Result<(Attempt, Vec<Part>), Refusal> {
-        if !self.grants.allows(search.scope) {
-            return Err(Refusal::Denied);
-        }
-        self.inner.open()?;
+        let scope = search.scope;
         let sources = search.sources.list();
-        let room = self.inner.queue.reserve(sources.len())?;
+        let room = self.admit(
+            |grants| grants.allows(scope),
+            || self.inner.queue.reserve(sources.len()),
+        )?;
         if let Scope::Instance(instance) = search.scope {
             let context = self
                 .inner
@@ -420,7 +440,7 @@ impl Client {
         let id = self.inner.attempt();
         let shared = Arc::new(Shared {
             id,
-            caller: self.caller.clone(),
+            caller: self.access.caller.clone(),
             search,
             results: Mutex::new(sources.iter().map(|_| None).collect()),
             report: OnceLock::new(),
@@ -436,7 +456,7 @@ impl Client {
                 query: query.clone(),
                 scope: shared.search.scope,
             };
-            let (inner, caller) = (self.inner.clone(), self.caller.clone());
+            let (inner, access) = (self.inner.clone(), self.access.clone());
             let shared = shared.clone();
             let providers = self.inner.providers.clone();
             batch.push(Request {
@@ -449,27 +469,39 @@ impl Client {
                     Ok(Value::Search(result))
                 }),
                 subscribe: Box::new(move || Subscriber {
-                    task: inner
-                        .board
-                        .start(&caller, work, Some(id), State::Queued, Control::Queue),
+                    task: inner.board.start(
+                        access.id,
+                        &access.caller,
+                        work,
+                        Some(id),
+                        State::Queued,
+                        Control::Queue,
+                    ),
                     notify: Box::new(move |task, value| {
-                        let result = match value {
+                        let _rights = access.rights();
+                        let mut result = match value {
                             Ok(Value::Search(result)) => result,
                             Err(Stop::Canceled) => Err(SourceError::Canceled),
                             _ => Err(SourceError::Interrupted),
                         };
-                        task.finish(match &result {
+                        let ended = task.finish(match &result {
                             Ok(_) => State::Succeeded,
                             Err(SourceError::Canceled) => State::Canceled,
                             Err(e) => State::Failed(e.message().into()),
                         });
+                        if !ended {
+                            result = Err(SourceError::Canceled);
+                        }
                         shared.finish(slot, source, result.clone());
                         answer.send(result);
                     }),
                 }),
             });
         }
-        self.inner.queue.submit(batch, Some(room))?;
+        self.admit(
+            |grants| grants.allows(scope),
+            || self.inner.queue.submit(batch, Some(room)),
+        )?;
         Ok((Attempt(shared), parts))
     }
 
@@ -483,7 +515,7 @@ impl Client {
 
     pub fn check_version(&self, id: &str, priority: Priority) -> Result<Pending<()>, Refusal> {
         let work = Work::CheckVersion(id.into());
-        if !self.grants.covers(&work) {
+        if !self.access.rights().grants.covers(&work) {
             return Err(Refusal::Denied);
         }
         let mut batch = vec![];
@@ -530,7 +562,7 @@ impl Client {
         pick: fn(Value) -> Option<T>,
     ) -> (Request<Value>, Reply<Result<T, Stop>>) {
         let (answer, reply) = reply();
-        let (inner, caller) = (self.inner.clone(), self.caller.clone());
+        let (inner, access) = (self.inner.clone(), self.access.clone());
         let control = if work.library() {
             Control::None
         } else {
@@ -543,18 +575,27 @@ impl Client {
             after: vec![],
             run,
             subscribe: Box::new(move || Subscriber {
-                task: inner
-                    .board
-                    .start(&caller, work, None, State::Queued, control),
+                task: inner.board.start(
+                    access.id,
+                    &access.caller,
+                    work,
+                    None,
+                    State::Queued,
+                    control,
+                ),
                 notify: Box::new(move |task, value| {
-                    let result = value.and_then(|value| {
+                    let _rights = access.rights();
+                    let mut result = value.and_then(|value| {
                         pick(value).ok_or_else(|| Stop::Failed(i18n::TASK_INTERRUPTED.into()))
                     });
-                    task.finish(match &result {
+                    let ended = task.finish(match &result {
                         Ok(_) => State::Succeeded,
                         Err(Stop::Canceled) => State::Canceled,
                         Err(stop) => State::Failed(stop.clone().message()),
                     });
+                    if !ended {
+                        result = Err(Stop::Canceled);
+                    }
                     answer.send(result);
                 }),
             }),
@@ -567,17 +608,20 @@ impl Client {
         batch: Vec<Request<Value>>,
         reply: Reply<Result<T, Stop>>,
     ) -> Result<Pending<T>, Refusal> {
-        let covered = |r: &Request<Value>| r.key.as_ref().is_some_and(|w| self.grants.covers(w));
-        if !batch.iter().all(covered) {
-            return Err(Refusal::Denied);
-        }
-        self.inner.open()?;
-        submit(&self.inner.queue, batch, reply)
+        let works: Vec<_> = batch.iter().map(|r| r.key.clone()).collect();
+        self.admit(
+            |grants| {
+                works
+                    .iter()
+                    .all(|w| w.as_ref().is_some_and(|w| grants.covers(w)))
+            },
+            || submit(&self.inner.queue, batch, reply),
+        )
     }
 
     /// Reads only the instances this client may read.
     pub fn load_library(&self) -> Result<Pending<Vec<Instance>>, Refusal> {
-        let scope = self.grants.instances.clone();
+        let scope = self.access.rights().grants.instances.clone();
         self.library_work(
             Work::LoadLibrary(scope.clone()),
             move |inner| {
@@ -603,7 +647,8 @@ impl Client {
 
     /// The loaded library, without a database read. Only for clients that may read all of it.
     pub fn library(&self) -> Option<Vec<Instance>> {
-        if !self.grants.covers(&Work::LoadLibrary(Instances::All)) {
+        let rights = self.access.rights();
+        if !rights.grants.covers(&Work::LoadLibrary(Instances::All)) {
             return None;
         }
         self.inner.loaded.lock().unwrap().clone()
@@ -611,8 +656,8 @@ impl Client {
 
     /// Repeating a request with the same key returns the first instance.
     pub fn create_instance(&self, key: &str, draft: Draft) -> Result<Pending<i64>, Refusal> {
-        let key = (self.caller.clone(), key.to_owned());
-        let select = self.grants.select;
+        let key = (self.access.caller.clone(), key.to_owned());
+        let access = self.access.clone();
         self.library_work(
             Work::CreateInstance,
             move |inner| {
@@ -624,6 +669,7 @@ impl Client {
                     }
                     return Ok(Value::Created(*id));
                 }
+                let select = access.rights().grants.select;
                 let item = inner.store.create(&draft, select)?;
                 let id = item.id;
                 created.insert(key, (draft, id));
@@ -680,11 +726,12 @@ impl Client {
 
     /// Returns the exact instance to play, or fails if it changed.
     pub fn resolve_instance(&self, target: Target) -> Result<Pending<Instance>, Refusal> {
-        let select = self.grants.select;
+        let access = self.access.clone();
         self.library_work(
             Work::ResolveInstance(target.instance),
             move |inner| {
                 inner.change(|_| ())?;
+                let select = access.rights().grants.select;
                 let item = inner.store.resolve(target, select)?;
                 if select {
                     inner.select_loaded(item.id)?;
@@ -701,29 +748,37 @@ impl Client {
         run: impl FnOnce(&Inner) -> Result<Value, Stop> + Send + 'static,
         pick: fn(Value) -> Option<T>,
     ) -> Result<Pending<T>, Refusal> {
-        if !self.grants.covers(&work) {
-            return Err(Refusal::Denied);
-        }
-        self.inner.open()?;
         let inner = self.inner.clone();
         let run = Box::new(move |_: &Cancel| run(&inner));
-        let (mut request, reply) = self.request(work, Priority::Explicit, run, pick);
+        let (mut request, reply) = self.request(work.clone(), Priority::Explicit, run, pick);
         request.key = None;
-        submit(&self.inner.library, vec![request], reply)
+        self.admit(
+            |grants| grants.covers(&work),
+            || submit(&self.inner.library, vec![request], reply),
+        )
     }
 
     /// Prepares the instance, opens the game and waits for it on a separate thread.
-    /// The last report is always `Finished`, `Canceled` or `Failed`.
+    /// The last report is always `Finished`, `Canceled` or `Failed`, except that nothing is
+    /// reported after the permission is revoked with the game open.
     pub fn play(
         &self,
         target: Target,
         report: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Result<TaskId, Refusal> {
         let instance = target.instance;
-        if !self.grants.play || !self.grants.instance(instance) {
-            return Err(Refusal::Denied);
-        }
-        self.inner.open()?;
+        self.admit(
+            |grants| grants.play && grants.instance(instance),
+            || self.start_play(target, report),
+        )
+    }
+
+    fn start_play(
+        &self,
+        target: Target,
+        report: impl Fn(Progress) + Send + Sync + 'static,
+    ) -> Result<TaskId, Refusal> {
+        let instance = target.instance;
         let playing = Playing::claim(&self.inner, instance)?;
         let name = {
             let loaded = self.inner.loaded.lock().unwrap();
@@ -733,7 +788,8 @@ impl Client {
         let attempt = self.inner.attempt();
         let gate = Arc::new(Gate::default());
         let setup = self.inner.board.start(
-            &self.caller,
+            self.access.id,
+            &self.access.caller,
             Work::Prepare {
                 instance,
                 name: name.clone(),
@@ -754,7 +810,7 @@ impl Client {
             instance,
             name: name.clone(),
         };
-        board.play(play, work, gate.clone());
+        board.play(self.access.id, play, work, gate.clone());
         // `close` may have run since the check above.
         if self.inner.open().is_err() {
             gate.cancel();
@@ -771,6 +827,7 @@ impl Client {
             let queue = client.inner.queue.clone();
             let shown = board.clone();
             let (paused, held) = (board.clone(), gate.clone());
+            let (told, ended) = (gate.clone(), gate.clone());
             let session = Session::new(
                 gate,
                 queue.play_limit(),
@@ -793,10 +850,17 @@ impl Client {
                     }
                     drop(setup);
                     shown.play_progress(attempt, progress.clone());
-                    send(progress);
+                    if !told.revoked() {
+                        send(progress);
+                    }
                 }),
             );
-            let result = client.run_game(target, &session);
+            let mut result = client.run_game(target, &session);
+            let rights = client.access.rights();
+            let opened = ended.launched();
+            if ended.revoked() && !opened {
+                result = Err(Stop::Canceled);
+            }
             let setup = setup.lock().unwrap().take();
             let (state, last) = match result {
                 Ok(()) => (State::Succeeded, Progress::Finished),
@@ -810,25 +874,40 @@ impl Client {
                 task.finish(state);
             } else if matches!(state, State::Failed(_)) {
                 let work = Work::Game { instance, name };
-                let Client { inner, caller, .. } = &client;
-                inner
-                    .board
-                    .start(caller, work, Some(attempt), State::Running, Control::None)
+                let access = &client.access;
+                board
+                    .start(
+                        access.id,
+                        &access.caller,
+                        work,
+                        Some(attempt),
+                        State::Running,
+                        Control::None,
+                    )
                     .finish(state);
             }
+            drop(rights);
             // Whoever reads the last report can play again or close the library.
             drop((session, playing, client));
             board.play_progress(attempt, last.clone());
-            report(last);
+            if !ended.revoked() {
+                report(last);
+            } else if !opened {
+                report(Progress::Canceled);
+            }
         });
         Ok(task)
     }
 
     fn run_game(&self, target: Target, session: &Session) -> Result<(), Stop> {
+        if session.cancel().stopped() {
+            return Err(Stop::Canceled);
+        }
         let pending = self
             .resolve_instance(target)
             .map_err(|refusal| match refusal {
-                Refusal::Closing => Stop::Canceled,
+                // Play was allowed when it started, so `Denied` means revoked.
+                Refusal::Closing | Refusal::Denied => Stop::Canceled,
                 _ => Stop::Failed(refusal.message().into()),
             })?;
         let item = pending.reply.wait()?;
@@ -839,7 +918,8 @@ impl Client {
     }
 
     pub fn tasks(&self) -> Vec<Task> {
-        self.inner.board.snapshot(|work| self.grants.covers(work))
+        let rights = self.access.rights();
+        self.inner.board.snapshot(|work| rights.grants.covers(work))
     }
 
     pub fn changes(&self) -> Changes {
@@ -850,22 +930,28 @@ impl Client {
     }
 
     pub fn cancel(&self, task: TaskId) -> bool {
-        self.inner.cancel(task, |work| self.grants.covers(work))
+        self.inner.cancel(task, self.control(task))
+    }
+
+    fn control(&self, task: TaskId) -> Control {
+        let rights = self.access.rights();
+        let visible = |work: &Work| rights.grants.covers(work);
+        self.inner.board.control(task, visible)
     }
 
     /// Only a preparation can be paused. Files in progress finish first.
     pub fn pause(&self, task: TaskId) -> bool {
-        let visible = |work: &Work| self.grants.covers(work);
-        self.inner.hold(task, Gate::pause, visible)
+        self.inner.hold(task, Gate::pause, self.control(task))
     }
 
     pub fn resume(&self, task: TaskId) -> bool {
-        let visible = |work: &Work| self.grants.covers(work);
-        self.inner.hold(task, Gate::resume, visible)
+        self.inner.hold(task, Gate::resume, self.control(task))
     }
 
     pub fn last_play(&self) -> Option<Play> {
-        self.inner.board.last_play(|work| self.grants.covers(work))
+        let rights = self.access.rights();
+        let visible = |work: &Work| rights.grants.covers(work);
+        self.inner.board.last_play(visible)
     }
 }
 
@@ -897,11 +983,14 @@ pub struct Changes {
 
 impl Changes {
     pub async fn next(&mut self) {
-        let Client { inner, grants, .. } = &self.client;
-        inner
-            .board
-            .changed(&mut self.seen, |work| grants.covers(work))
-            .await
+        let Client { inner, access } = &self.client;
+        let seen = &mut self.seen;
+        std::future::poll_fn(|cx| {
+            let rights = access.rights();
+            let visible = |work: &Work| rights.grants.covers(work);
+            inner.board.poll_changed(cx, seen, rights.changed, visible)
+        })
+        .await
     }
 }
 
@@ -957,6 +1046,8 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    mod access;
+
     use super::*;
     use crate::tasks::Tracked;
     use std::collections::VecDeque;
@@ -1431,7 +1522,7 @@ mod tests {
         assert_eq!(client.tasks()[2].state, State::Queued);
         spy.run_all();
         assert_eq!(again.reply.wait(), Ok(()));
-        assert_eq!(spy.ran(), ["stopped", "1.20.6"]);
+        assert_eq!(spy.ran(), ["1.20.6"]);
         assert_eq!(client.tasks()[0].state, State::Canceled);
     }
 
@@ -1584,7 +1675,7 @@ mod tests {
         let name = "x".into();
         let work = Work::Prepare { instance, name };
         let board = &client.inner.board;
-        board.start(&client.caller, work, None, State::Running, control)
+        board.start(client.id(), "test", work, None, State::Running, control)
     }
 
     #[test]
@@ -1697,7 +1788,7 @@ mod tests {
             LIMITS,
             Box::new(|job| drop(std::thread::spawn(job))),
         );
-        let window = coordinator.client("window", Grants::owner());
+        let window = coordinator.owner("window");
         window.load_library().unwrap().reply.wait().unwrap();
         spy.ran();
         (spy, coordinator, window)

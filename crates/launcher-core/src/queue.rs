@@ -246,6 +246,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
         })
     }
 
+    /// Call `start` afterwards, without locks: a job may run right there.
     pub fn submit(
         &self,
         batch: Vec<Request<T>>,
@@ -314,8 +315,11 @@ impl<T: Clone + Send + 'static> Queue<T> {
             let priority = job.priority;
             jobs.raise(id, priority);
         }
-        self.dispatch(jobs);
         Ok(tasks)
+    }
+
+    pub fn start(&self) {
+        self.dispatch(self.0.jobs.lock().unwrap());
     }
 
     pub fn cancel(&self, task: TaskId) -> bool {
@@ -375,7 +379,11 @@ impl<T: Clone + Send + 'static> Queue<T> {
                 id,
             };
             (self.0.spawn)(Box::new(move || {
-                let result = run(&cancel);
+                // Canceled between its turn and its thread.
+                let result = match cancel.stopped() {
+                    true => Err(Stop::Canceled),
+                    false => run(&cancel),
+                };
                 slot.finish(result);
             }));
         }
@@ -397,7 +405,8 @@ impl Limits {
     fn admit<T>(&self, jobs: &Jobs<T>, new: usize, ready: usize) -> Result<(), Refusal> {
         let queued = jobs.list.iter().filter(|j| j.run.is_some()).count();
         let free = self.running.saturating_sub(jobs.running);
-        let starting = free.min(jobs.reserved + ready);
+        let unstarted = jobs.list.iter().filter(|j| j.ready()).count();
+        let starting = free.min(jobs.reserved + ready + unstarted);
         if new > 0 && queued + jobs.reserved + new - starting > self.waiting {
             return Err(Refusal::Busy);
         }

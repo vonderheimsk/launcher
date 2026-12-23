@@ -202,6 +202,8 @@ pub const OTHER_PLAY: &str = "Another game is being prepared or played.";
 pub const QUEUE_FULL: &str = "Too many tasks are waiting. Retry in a moment.";
 pub const CYCLIC_WORK: &str = "This work depends on itself.";
 pub const ACTION_DENIED: &str = "This client is not allowed to run this action.";
+pub const MISSING_REQUEST: &str = "This permission request is no longer open.";
+pub const OWNER_ACCESS: &str = "The owner's permissions cannot be revoked.";
 
 pub const NO_TASKS: &str = "No active tasks";
 pub const TASKS: &str = "Tasks";

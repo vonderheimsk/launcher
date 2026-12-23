@@ -20,7 +20,7 @@ use gpui_component::{
 use launcher_core::{
     Instance, Progress,
     config::Configuration,
-    coordinator::{Client, Coordinator, Grants, Pending, ProjectContext, Projects},
+    coordinator::{Client, Coordinator, Pending, ProjectContext, Projects},
     i18n,
     library::{Draft, Target},
     metadata,
@@ -142,7 +142,7 @@ impl Launcher {
         })
         .detach();
         let mut app = Self {
-            client: coordinator.client("window", Grants::owner()),
+            client: coordinator.owner("window"),
             coordinator,
             closing: None,
             wanted: false,

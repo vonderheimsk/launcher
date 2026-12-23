@@ -21,6 +21,7 @@ pub(crate) struct Gate {
 struct Stage {
     launched: bool,
     paused: bool,
+    revoked: bool,
     slots: usize,
 }
 
@@ -32,6 +33,16 @@ impl Gate {
             self.moved.notify_all();
         }
         !stage.launched
+    }
+
+    /// Cancels like `cancel`, and stops telling the client even if the game is open.
+    pub fn revoke(&self) {
+        self.stage.lock().unwrap().revoked = true;
+        self.cancel();
+    }
+
+    pub fn revoked(&self) -> bool {
+        self.stage.lock().unwrap().revoked
     }
 
     pub fn launch(&self) -> bool {

@@ -93,7 +93,7 @@ fn next(client: &Client, cx: &mut App) -> Next {
 }
 
 fn owner(coordinator: &Coordinator) -> Client {
-    coordinator.client("window", Grants::owner())
+    coordinator.owner("window")
 }
 
 /// Someone opened the launcher again.

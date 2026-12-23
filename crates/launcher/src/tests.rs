@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};
 use launcher_core::{
-    coordinator::{SourceResult, Versions},
+    coordinator::{Grants, SourceResult, Versions},
     queue::Cancel,
     tasks::{State, Work},
     versions::{Catalog, Kind, Version},
@@ -73,7 +73,7 @@ fn coordinator(versions: Gate, root: Result<PathBuf, String>) -> Coordinator {
 }
 
 fn client(versions: Gate) -> Client {
-    coordinator(versions, Err("no library".into())).client("window", Grants::owner())
+    coordinator(versions, Err("no library".into())).owner("window")
 }
 
 pub(super) async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {
@@ -164,7 +164,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     let shared = coordinator(Gate::default(), Ok(root.clone()));
     let other = shared.client("other", Grants::owner());
     act(window, view, cx, |app, window, cx| {
-        app.client = shared.client("window", Grants::owner());
+        app.client = shared.owner("window");
         app.load_library(window, cx);
     });
     until(window, view, cx, |app| app.ready() && app.form.is_some()).await;

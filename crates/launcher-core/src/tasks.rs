@@ -1,11 +1,11 @@
 use crate::Progress;
 use crate::catalog::{Query, Source};
-use crate::coordinator::{AttemptId, Instances, Scope};
+use crate::coordinator::{AttemptId, ClientId, Instances, Scope};
 use crate::i18n;
 use crate::play::Gate;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 pub const KEPT: usize = 20;
 
@@ -91,6 +91,7 @@ pub(crate) enum Control {
 pub struct Task {
     pub id: TaskId,
     pub attempt: Option<AttemptId>,
+    pub client: ClientId,
     pub caller: String,
     pub work: Work,
     pub state: State,
@@ -129,6 +130,7 @@ pub struct Activity {
 }
 
 struct Session {
+    client: ClientId,
     play: Play,
     work: Work,
     gate: Arc<Gate>,
@@ -157,6 +159,7 @@ pub(crate) struct Board(Arc<Mutex<Entries>>);
 impl Board {
     pub(crate) fn start(
         &self,
+        client: ClientId,
         caller: &str,
         work: Work,
         attempt: Option<AttemptId>,
@@ -172,6 +175,7 @@ impl Board {
             task: Task {
                 id,
                 attempt,
+                client,
                 caller: caller.into(),
                 work,
                 state,
@@ -198,33 +202,29 @@ impl Board {
             .collect()
     }
 
-    pub(crate) async fn changed(&self, seen: &mut u64, visible: impl Fn(&Work) -> bool) {
-        std::future::poll_fn(|cx| {
-            let mut entries = self.0.lock().unwrap();
-            let last = entries
-                .list
-                .iter()
-                .filter(|e| visible(&e.task.work))
-                .map(|e| e.changed)
-                .chain(
-                    entries
-                        .session
-                        .iter()
-                        .filter(|s| visible(&s.work))
-                        .map(|s| s.changed),
-                )
-                .max()
-                .unwrap_or(0);
-            if last > *seen {
-                *seen = last;
-                return Poll::Ready(());
-            }
-            if !entries.waiting.iter().any(|w| w.will_wake(cx.waker())) {
-                entries.waiting.push(cx.waker().clone());
-            }
-            Poll::Pending
-        })
-        .await
+    /// `other` is the last change outside the tasks that this reader may know about.
+    pub(crate) fn poll_changed(
+        &self,
+        cx: &Context,
+        seen: &mut u64,
+        other: u64,
+        visible: impl Fn(&Work) -> bool,
+    ) -> Poll<()> {
+        let mut entries = self.0.lock().unwrap();
+        let tasks = entries.list.iter().filter(|e| visible(&e.task.work));
+        let session = entries.session.iter().filter(|s| visible(&s.work));
+        let last = tasks
+            .map(|e| e.changed)
+            .chain(session.map(|s| s.changed))
+            .fold(other, u64::max);
+        if last > *seen {
+            *seen = last;
+            return Poll::Ready(());
+        }
+        if !entries.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+            entries.waiting.push(cx.waker().clone());
+        }
+        Poll::Pending
     }
 
     pub(crate) fn control(&self, id: TaskId, visible: impl Fn(&Work) -> bool) -> Control {
@@ -236,10 +236,11 @@ impl Board {
             .map_or(Control::None, |e| e.control.clone())
     }
 
-    pub(crate) fn play(&self, play: Play, work: Work, gate: Arc<Gate>) {
+    pub(crate) fn play(&self, client: ClientId, play: Play, work: Work, gate: Arc<Gate>) {
         let mut entries = self.0.lock().unwrap();
         entries.changes += 1;
         entries.session = Some(Session {
+            client,
             play,
             work,
             gate,
@@ -307,12 +308,50 @@ impl Board {
         self.update(id, |task| task.state = gate.state());
     }
 
+    /// Stops the active work of a client that `covers` no longer includes. Returns what is
+    /// still in a queue. A preparation ends when its thread returns.
+    pub(crate) fn revoke(&self, client: ClientId, covers: impl Fn(&Work) -> bool) -> Vec<TaskId> {
+        let entries = self.0.lock().unwrap();
+        if let Some(session) = &entries.session
+            && session.client == client
+            && session.play.active()
+            && !covers(&session.work)
+        {
+            session.gate.revoke();
+        }
+        let queued = |e: &&Entry| {
+            e.task.client == client
+                && e.task.state.active()
+                && !matches!(e.control, Control::Play(_))
+                && !covers(&e.task.work)
+        };
+        let stopped: Vec<_> = entries
+            .list
+            .iter()
+            .filter(queued)
+            .map(|e| e.task.id)
+            .collect();
+        drop(entries);
+        stopped.iter().for_each(|&id| self.cancel(id));
+        stopped
+    }
+
+    /// Counts a change outside the tasks and wakes the readers.
+    pub(crate) fn touch(&self) -> u64 {
+        let mut entries = self.0.lock().unwrap();
+        entries.changes += 1;
+        let changes = entries.changes;
+        wake(entries);
+        changes
+    }
+
     /// For canceled work that has not returned yet.
     pub(crate) fn cancel(&self, id: TaskId) {
         self.update(id, |task| task.state = State::Canceled);
     }
 
-    fn update(&self, id: TaskId, change: impl FnOnce(&mut Task)) {
+    /// False means the task had already ended.
+    fn update(&self, id: TaskId, change: impl FnOnce(&mut Task)) -> bool {
         let mut guard = self.0.lock().unwrap();
         let entries = &mut *guard;
         // Each task ends once.
@@ -321,7 +360,7 @@ impl Board {
             .iter_mut()
             .find(|e| e.task.id == id && e.task.state.active())
         else {
-            return;
+            return false;
         };
         change(&mut entry.task);
         entries.changes += 1;
@@ -337,6 +376,7 @@ impl Board {
             }
         }
         wake(guard);
+        true
     }
 }
 
@@ -366,8 +406,9 @@ impl Tracked {
             .update(self.id, |task| task.progress = Some((step, done, total)));
     }
 
-    pub fn finish(self, state: State) {
-        self.board.update(self.id, |task| task.state = state);
+    /// False means it had already ended, so its result must not be delivered.
+    pub fn finish(self, state: State) -> bool {
+        self.board.update(self.id, |task| task.state = state)
     }
 }
 
@@ -383,6 +424,8 @@ impl Drop for Tracked {
 mod tests {
     use super::*;
 
+    const CLIENT: ClientId = ClientId(1);
+
     fn all(_: &Work) -> bool {
         true
     }
@@ -395,6 +438,7 @@ mod tests {
             name: "A".into(),
         };
         let setup = board.start(
+            CLIENT,
             "window",
             prepare,
             None,
@@ -402,6 +446,7 @@ mod tests {
             Control::Play(Arc::default()),
         );
         let load = board.start(
+            CLIENT,
             "window",
             Work::LoadVersions,
             None,
@@ -430,6 +475,7 @@ mod tests {
     fn only_finished_tasks_are_dropped() {
         let board = Board::default();
         let running = board.start(
+            CLIENT,
             "window",
             Work::LoadVersions,
             None,
@@ -439,6 +485,7 @@ mod tests {
         for n in 0..KEPT + 5 {
             board
                 .start(
+                    CLIENT,
                     "window",
                     Work::CheckVersion(n.to_string()),
                     None,
