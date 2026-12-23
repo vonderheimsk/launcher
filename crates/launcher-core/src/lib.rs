@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod config;
 pub mod i18n;
+pub mod jvm;
 pub mod library;
 use config::Configuration;
 pub mod catalog;

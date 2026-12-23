@@ -4,6 +4,7 @@ use launcher_core::{
     Instance,
     accounts::Roster,
     config::{Configuration, Overrides},
+    jvm::JvmSettings,
     nickname,
 };
 use rusqlite::{Connection, Row, params};
@@ -12,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// `settings.overrides` is for the global defaults, which nothing reads yet.
+/// `settings.overrides` has the defaults of every instance, in the same format as theirs.
 const ACCOUNTS: &str = "
     CREATE TABLE accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
     CREATE TABLE settings(
@@ -126,6 +127,31 @@ pub(super) fn accounts(db: &Connection) -> Result<Roster> {
     }
     let default = db.query_row("SELECT account FROM settings", [], |row| row.get(0))?;
     Ok(Roster { accounts, default })
+}
+
+fn overrides(db: &Connection) -> Result<Overrides> {
+    let text: String = db.query_row("SELECT overrides FROM settings", [], |row| row.get(0))?;
+    serde_json::from_str(&text).context(i18n::INVALID_SETTINGS)
+}
+
+/// A group that was never set has the values built into the launcher.
+pub(super) fn defaults(db: &Connection) -> Result<JvmSettings> {
+    let stored = overrides(db)?;
+    stored
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context(i18n::INVALID_SETTINGS)?;
+    Ok(JvmSettings::default().with(&stored))
+}
+
+pub(super) fn edit_defaults(db: &Connection, values: &JvmSettings) -> Result<()> {
+    values.validate().map_err(anyhow::Error::msg)?;
+    let mut stored = overrides(db)?;
+    stored.set_memory(Some(values.memory));
+    stored.jvm_args = Some(values.options.clone());
+    let text = serde_json::to_string(&stored)?;
+    db.execute("UPDATE settings SET overrides=?", [text])?;
+    Ok(())
 }
 
 /// The nickname behind a choice. `None` follows the default.

@@ -57,7 +57,12 @@ impl Picker {
 }
 
 impl Launcher {
-    pub(super) fn open_versions(&mut self, by: &Client, cx: &mut Context<Self>) -> Done {
+    pub(super) fn open_versions(
+        &mut self,
+        by: &Client,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
         let vanilla = |form: &&Form| form.item.is_none() && form.config.loader.is_none();
         let form = self.form.as_ref().filter(vanilla);
         if form.is_none_or(|form| form.saving) {
@@ -66,6 +71,9 @@ impl Launcher {
         let load = self.versions.catalog.is_none() && self.versions.can_load();
         if load && !by.has(Permission::Versions) {
             return Err(Refusal::Denied);
+        }
+        if self.ask_to_leave(by, WindowAction::OpenVersions, window, cx)? {
+            return Ok(());
         }
         self.versions.open = true;
         self.show_home();

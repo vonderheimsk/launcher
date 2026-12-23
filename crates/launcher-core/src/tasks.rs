@@ -34,6 +34,7 @@ pub enum Work {
     SelectInstance(i64),
     ResolveInstance(i64),
     ChangeAccount(AccountChange),
+    EditSettings,
     Prepare {
         instance: i64,
         name: String,
@@ -54,6 +55,7 @@ impl Work {
                 | Self::SelectInstance(_)
                 | Self::ResolveInstance(_)
                 | Self::ChangeAccount(_)
+                | Self::EditSettings
         )
     }
 }

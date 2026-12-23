@@ -104,6 +104,7 @@ fn each_permission_changes_alone() {
         Edit,
         Create,
         Select,
+        Java,
         Window,
         Instance(2),
         Instance(9),

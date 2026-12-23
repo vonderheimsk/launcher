@@ -376,7 +376,12 @@ mod tests {
     struct Script<F>(F);
 
     impl<F: Fn(&Session) -> Result<()> + Send + Sync> launcher_core::play::Games for Script<F> {
-        fn play(&self, _: &launcher_core::Instance, session: &Session) -> Result<(), Stop> {
+        fn play(
+            &self,
+            _: &launcher_core::Instance,
+            _: &launcher_core::jvm::JvmSettings,
+            session: &Session,
+        ) -> Result<(), Stop> {
             (self.0)(session).map_err(|err| Stop::Failed(format!("{err:#}")))
         }
     }

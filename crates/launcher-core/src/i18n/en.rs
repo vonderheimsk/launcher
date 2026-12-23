@@ -64,6 +64,50 @@ pub fn change_warning(names: &str, player: impl Display) -> String {
         "{names} will play as {player}. Existing worlds will treat it as a different player, with its own inventory and position."
     )
 }
+pub const SETTINGS: &str = "Settings";
+pub const SETTINGS_HINT: &str =
+    "Defaults for the instances that follow them. A change applies from the next Play.";
+pub const MEMORY: &str = "Memory";
+pub const MIN_MEMORY: &str = "Minimum (MB)";
+pub const MAX_MEMORY: &str = "Maximum (MB)";
+pub const JAVA_DECIDES: &str = "Java decides";
+pub const JVM_OPTIONS: &str = "JVM options";
+pub const JVM_OPTIONS_HINT: &str =
+    "Separate options with spaces. Put double quotes around one that contains a space.";
+pub const NO_JVM_OPTIONS: &str = "None";
+pub const FOLLOWS_DEFAULT: &str = "Follows the default";
+pub const OWN_VALUES: &str = "Own values";
+pub const SET_OWN: &str = "Set own values";
+pub const USE_DEFAULT: &str = "Use default";
+pub fn memory(min: Option<u32>, max: u32) -> String {
+    match min {
+        Some(min) => format!("Minimum {min} MB  ·  Maximum {max} MB"),
+        None => format!("Maximum {max} MB  ·  Java decides the minimum"),
+    }
+}
+pub fn above_pc_memory(total: impl Display) -> String {
+    format!(
+        "This is more than the {total} MB of memory in this PC. The game can become slow or fail to open."
+    )
+}
+pub fn memory_replaced(options: &str) -> String {
+    format!("The JVM options set {options}, which wins over these values.")
+}
+pub fn option_memory(option: &str) -> String {
+    format!("{option} wins over the Memory section.")
+}
+pub fn option_start(option: &str) -> String {
+    format!("{option} replaces the files or the class that start Minecraft.")
+}
+pub fn option_property(option: &str) -> String {
+    format!("{option} replaces a value that the launcher sets.")
+}
+pub fn option_file(option: &str) -> String {
+    format!("{option} brings options from a file, which the launcher does not read.")
+}
+pub fn option_exit(option: &str) -> String {
+    format!("{option} makes Java close without opening the game.")
+}
 pub const CANCEL: &str = "Cancel";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
@@ -73,6 +117,7 @@ pub const UNSAVED_TITLE: &str = "Save your changes?";
 pub fn unsaved_text(name: impl Display) -> String {
     format!("{name} has changes that are not saved.")
 }
+pub const UNSAVED_SETTINGS: &str = "The settings have changes that are not saved.";
 pub const SAVE_NOW: &str = "Save";
 pub const SAVE_TO_PLAY: &str = "Save or discard your changes to play.";
 pub const NICKNAME_HINT: &str = "3–16 characters (A–Z, a–z, 0–9, _)";
@@ -195,7 +240,15 @@ pub const INVALID_NICKNAME: &str =
 pub const INVALID_IDENTIFIER: &str = "Invalid Minecraft or loader identifier.";
 pub const PRESET_REQUIRES: &str =
     "The Waystones preset requires Minecraft 1.21.1 and NeoForge 21.1.172.";
-pub const INVALID_MEMORY: &str = "Invalid memory limits.";
+pub const MEMORY_NUMBER: &str = "Enter memory as a whole number of MB, such as 4096.";
+pub const MEMORY_MAXIMUM: &str = "The maximum memory must be between 512 and 1048576 MB.";
+pub const MEMORY_MINIMUM: &str = "The minimum memory must be at least 1 MB and not above the maximum. Leave it empty to let Java decide.";
+pub const MEMORY_NEEDS_MAXIMUM: &str = "Set a maximum memory together with the minimum.";
+pub const OPTION_QUOTE: &str = "Close every double quote in the JVM options.";
+pub const OPTION_CONTROL: &str =
+    "The JVM options contain a tab, a line break or another control character. Remove it.";
+pub const OPTION_SPACE: &str = "A JVM option cannot start or end with a space.";
+pub const OPTION_LOOSE: &str = "The JVM options contain a word that is not an option, so Java would run it in place of Minecraft. Options start with a dash.";
 pub const INVALID_JAVA: &str = "Invalid Java settings.";
 pub fn vanilla(version: impl Display) -> String {
     format!("Vanilla {version}")
@@ -216,6 +269,8 @@ pub const ACCOUNT_IS_DEFAULT: &str =
     "This is the default account. Make another one the default first.";
 pub const ACCOUNT_IN_USE: &str =
     "This would change an instance that is being prepared or played. Try again when that ends.";
+pub const STALE_SETTINGS: &str =
+    "The settings changed since you opened them. Review the current values and try again.";
 pub const STALE_ACCOUNTS: &str = "The accounts changed meanwhile. Check them and confirm again.";
 pub const MIGRATION_CHANGED_PLAYER: &str = "The migration would change a player.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
@@ -248,6 +303,7 @@ pub fn invalid_account(id: impl Display) -> String {
 pub fn no_account_for(id: impl Display) -> String {
     format!("Instance {id} has no account.")
 }
+pub const INVALID_SETTINGS: &str = "Invalid default settings in the library.";
 pub fn invalid_config(id: impl Display) -> String {
     format!("Invalid configuration for instance {id}.")
 }
@@ -338,6 +394,7 @@ pub fn task_account_rename(name: impl Display) -> String {
 }
 pub const TASK_ACCOUNT_REMOVE: &str = "Remove account";
 pub const TASK_ACCOUNT_DEFAULT: &str = "Change default account";
+pub const TASK_SETTINGS: &str = "Save settings";
 pub fn unnamed_instance(id: impl Display) -> String {
     format!("instance {id}")
 }

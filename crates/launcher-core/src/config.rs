@@ -1,4 +1,7 @@
-use crate::i18n;
+use crate::{
+    i18n,
+    jvm::{self, Memory},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -28,7 +31,38 @@ pub struct Overrides {
     pub java: Option<Java>,
     pub min_mib: Option<u32>,
     pub max_mib: Option<u32>,
+    /// An empty list means none, even if the default has some.
     pub jvm_args: Option<Vec<String>>,
+}
+
+impl Overrides {
+    /// Minimum and maximum are one choice. `None` follows the default.
+    pub fn memory(&self) -> Option<Memory> {
+        let min_mib = self.min_mib;
+        self.max_mib.map(|max_mib| Memory { min_mib, max_mib })
+    }
+
+    pub fn set_memory(&mut self, own: Option<Memory>) {
+        self.max_mib = own.map(|memory| memory.max_mib);
+        self.min_mib = own.and_then(|memory| memory.min_mib);
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self.memory() {
+            Some(memory) => memory.validate()?,
+            None if self.min_mib.is_some() => return Err(i18n::MEMORY_NEEDS_MAXIMUM),
+            None => {}
+        }
+        let java_ok = match &self.java {
+            None | Some(Java::Automatic) => true,
+            Some(Java::Distribution { name, version }) => valid(name) && valid(version),
+            Some(Java::Local(path)) => valid(path) && std::path::Path::new(path).is_absolute(),
+        };
+        if !java_ok {
+            return Err(i18n::INVALID_JAVA);
+        }
+        jvm::check(self.jvm_args.as_deref().unwrap_or_default())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -65,8 +99,8 @@ impl Configuration {
 
     pub fn playable(&self) -> bool {
         self.validate().is_ok()
-            && self.overrides == Overrides::default()
-            && (self.loader.is_none() || *self == Self::reference(true))
+            && self.overrides.java.is_none()
+            && (self.loader.is_none() || self.preset.is_some())
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -83,25 +117,6 @@ impl Configuration {
                 return Err(i18n::PRESET_REQUIRES);
             }
         }
-        let o = &self.overrides;
-        let max = o
-            .max_mib
-            .unwrap_or(u32::from(crate::metadata::MAX_HEAP_GIB) * 1024);
-        if max == 0 || o.min_mib.is_some_and(|m| m == 0 || m > max) {
-            return Err(i18n::INVALID_MEMORY);
-        }
-        let java_ok = match &o.java {
-            None | Some(Java::Automatic) => true,
-            Some(Java::Distribution { name, version }) => valid(name) && valid(version),
-            Some(Java::Local(path)) => valid(path) && std::path::Path::new(path).is_absolute(),
-        };
-        if !java_ok
-            || o.jvm_args
-                .as_ref()
-                .is_some_and(|args| args.iter().any(|arg| !valid(arg)))
-        {
-            return Err(i18n::INVALID_JAVA);
-        }
-        Ok(())
+        self.overrides.validate()
     }
 }

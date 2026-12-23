@@ -19,6 +19,10 @@ pub enum WindowAction {
     /// Asks before changing an account. A default that nobody follows changes at once.
     AskAccount(AccountQuestion),
     AnswerAccount(bool),
+    /// The defaults, on their screen.
+    SetSettings(JvmField),
+    ReloadSettings,
+    DiscardSettings,
     /// For the question about an unsaved change.
     AnswerLeave(LeaveAnswer),
     Show(View),
@@ -64,6 +68,21 @@ pub enum Field {
     Account(Option<i64>),
     /// The reference pack, or Vanilla.
     Pack(bool),
+    /// Own memory, starting from the values in use, or the default.
+    OwnMemory(bool),
+    /// Own JVM options, starting from the ones in use, or the default.
+    OwnOptions(bool),
+    /// Only for a group with own values.
+    Jvm(JvmField),
+}
+
+/// As typed. It is read when it is saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JvmField {
+    /// Empty lets Java decide.
+    Minimum(String),
+    Maximum(String),
+    Options(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +90,7 @@ pub enum View {
     Home,
     Discover,
     Accounts,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +164,9 @@ impl WindowAction {
             Self::SetAccountName(_) => "accounts.name",
             Self::AskAccount(_) => "accounts.ask",
             Self::AnswerAccount(_) => "accounts.answer",
+            Self::SetSettings(_) => "settings.set",
+            Self::ReloadSettings => "settings.reload",
+            Self::DiscardSettings => "settings.discard",
             Self::OpenVersions => "versions.open",
             Self::CloseVersions => "versions.back",
             Self::LoadVersions => "versions.load",
@@ -172,7 +195,8 @@ impl WindowAction {
         grants.window
             && match self {
                 Self::OpenDraft(Some(id)) => grants.instance(*id),
-                Self::AnswerLeave(LeaveAnswer::Save) => grants.edit,
+                // The question is about an instance or about the defaults.
+                Self::AnswerLeave(LeaveAnswer::Save) => grants.edit || grants.edits_settings(),
                 Self::AskAccount(_) | Self::AnswerAccount(true) => grants.manages_accounts(),
                 Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
                     grants.search

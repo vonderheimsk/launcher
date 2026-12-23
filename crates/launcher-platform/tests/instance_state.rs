@@ -7,6 +7,8 @@ use launcher_core::{
         Client, Coordinator, Grants, Instances, ProjectContext, Projects, Providers, Refusal,
         SourceResult,
     },
+    i18n,
+    jvm::{JvmSettings, Memory},
     library::Draft,
     queue::{Limits, Stop},
 };
@@ -392,6 +394,72 @@ fn invalid_stored_configuration_does_not_fall_back_to_vanilla() -> Result<()> {
     assert!(library.list().is_err());
     drop(db);
     drop(library);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn defaults_are_kept_without_a_migration() -> Result<()> {
+    let root = temp()?;
+    let mut library = Library::open(&root)?;
+    assert_eq!(library.defaults()?, JvmSettings::default());
+    library.change_accounts(&AccountChange::Create("Alex".into()))?;
+    let mut own = Configuration::reference(true);
+    own.overrides.max_mib = Some(4096);
+    own.overrides.jvm_args = Some(vec![]);
+    let a = library.create(&draft("A", None, &own), true)?;
+    let values = JvmSettings {
+        memory: Memory {
+            min_mib: Some(1024),
+            max_mib: 8192,
+        },
+        options: vec!["-XX:+UseZGC".into(), r"-Da=C:\my files".into()],
+    };
+    library.edit_defaults(&values)?;
+    let mut wrong = values.clone();
+    wrong.memory.min_mib = Some(9000);
+    assert!(library.edit_defaults(&wrong).is_err());
+    let mut half = own.clone();
+    half.overrides.max_mib = None;
+    half.overrides.min_mib = Some(512);
+    let refused = library.edit(a.target(), &draft("A", None, &half));
+    let reason = i18n::MEMORY_NEEDS_MAXIMUM.to_string();
+    assert_eq!(refused, Err(Stop::Failed(reason)));
+    drop(library);
+
+    let library = Library::open(&root)?;
+    assert_eq!(library.defaults()?, values);
+    let a = library.list()?.remove(0);
+    assert!(a.config == own && a.config.playable());
+    let resolved = values.with(&a.config.overrides);
+    assert_eq!(
+        (resolved.memory.min_mib, resolved.memory.max_mib),
+        (None, 4096)
+    );
+    assert!(resolved.options.is_empty());
+    let db = Connection::open(root.join("library.sqlite3"))?;
+    let read = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0));
+    assert_eq!(read("PRAGMA user_version")?, 4);
+    assert_eq!(fs::read_dir(&root)?.count(), 2);
+
+    // What this version does not know about is kept, and a broken value is not replaced.
+    let stored = r#"{"java":"Automatic","min_mib":null,"max_mib":null,"jvm_args":null}"#;
+    db.execute("UPDATE settings SET overrides=?1", [stored])?;
+    assert_eq!(library.defaults()?, JvmSettings::default());
+    library.edit_defaults(&values)?;
+    let java = "SELECT overrides LIKE '%Automatic%' FROM settings";
+    assert_eq!(read(java)?, 1);
+    db.execute(
+        "UPDATE settings SET overrides=replace(overrides,'8192','5')",
+        [],
+    )?;
+    drop(library);
+    let window = self::library(&root).client("window", Grants::owner());
+    let Err(Stop::Failed(reason)) = load(&window) else {
+        panic!("broken defaults were accepted");
+    };
+    assert!(reason.contains(i18n::INVALID_SETTINGS), "{reason}");
+    drop((window, db));
     fs::remove_dir_all(root)?;
     Ok(())
 }

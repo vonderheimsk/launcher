@@ -1,5 +1,6 @@
 use super::*;
 use gpui::Div;
+use launcher_core::config::Overrides;
 
 /// Where to go once the unsaved change is answered.
 pub(super) struct Leaving {
@@ -11,8 +12,32 @@ impl Form {
     /// The instance screen has something to save.
     pub fn changed(&self, cx: &gpui::App) -> bool {
         self.item.as_ref().is_some_and(|item| {
-            self.name.read(cx).value() != item.name || self.account != item.account
+            self.name.read(cx).value() != item.name
+                || self.account != item.account
+                || self.jvm_changed(&item.config.overrides, cx)
         })
+    }
+
+    fn jvm_changed(&self, own: &Overrides, cx: &gpui::App) -> bool {
+        let memory = match own.memory() {
+            Some(memory) => !self.own_memory || self.jvm.memory(cx) != Ok(memory),
+            None => self.own_memory,
+        };
+        let options = match &own.jvm_args {
+            Some(options) => !self.own_options || self.jvm.options(cx).as_ref() != Ok(options),
+            None => self.own_options,
+        };
+        memory || options
+    }
+
+    /// The configuration with the own values as typed.
+    pub fn read_config(&self, cx: &gpui::App) -> Result<Configuration, &'static str> {
+        let mut config = self.config.clone();
+        let memory = self.own_memory.then(|| self.jvm.memory(cx));
+        config.overrides.set_memory(memory.transpose()?);
+        let options = self.own_options.then(|| self.jvm.options(cx));
+        config.overrides.jvm_args = options.transpose()?;
+        Ok(config)
     }
 
     pub fn untouched(&self, cx: &gpui::App) -> bool {
@@ -42,10 +67,50 @@ impl Launcher {
     }
 
     pub(super) fn asks_to_leave(&self) -> bool {
-        self.leaving.is_some() && self.form.as_ref().is_some_and(|form| !form.saving)
+        let saving = match self.settings.open {
+            true => self.settings.saving,
+            false => self.form.as_ref().is_none_or(|form| form.saving),
+        };
+        self.leaving.is_some() && !saving
+    }
+
+    /// Own values as saved, and the ones in use for a group that follows the default.
+    pub(super) fn fill_jvm(
+        &mut self,
+        item: &Instance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let values = self.settings.values().with(&item.config.overrides);
+        let Some(form) = &mut self.form else { return };
+        form.own_memory = item.config.overrides.memory().is_some();
+        form.own_options = item.config.overrides.jvm_args.is_some();
+        form.jvm.fill(&values, window, cx);
+    }
+
+    /// Starts from the values in use, so turning it off and on again changes nothing.
+    pub(super) fn set_own(
+        &mut self,
+        memory: bool,
+        own: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let defaults = self.settings.values();
+        let Some(form) = &mut self.form else { return };
+        let Some(item) = &form.item else { return };
+        let values = defaults.with(&item.config.overrides);
+        if memory && form.own_memory != own {
+            form.own_memory = own;
+            form.jvm.fill_memory(values.memory, window, cx);
+        } else if !memory && form.own_options != own {
+            form.own_options = own;
+            form.jvm.fill_options(&values.options, window, cx);
+        }
     }
 
     fn fill(&mut self, item: Instance, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_jvm(&item, window, cx);
         let Some(form) = &mut self.form else { return };
         actions::set_text(&form.name, item.name.clone(), window, cx);
         form.account = item.account;
@@ -77,6 +142,7 @@ impl Launcher {
 
     /// Follows changes made elsewhere while nothing is typed here.
     pub(super) fn refresh_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_settings(window, cx);
         let form = self.form.as_ref().filter(|form| form.untouched(cx));
         let Some(item) = form.and_then(|form| form.item.as_ref()) else {
             return;
@@ -100,15 +166,22 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool, Refusal> {
-        let Some(form) = self.form.as_ref().filter(|form| form.item.is_some()) else {
-            return Ok(false);
-        };
-        if form.untouched(cx) {
-            return Ok(false);
-        }
-        self.guard_form(by, cx)?;
-        if form.saving {
-            return Err(Refusal::Unavailable);
+        if self.settings.open {
+            if self.settings.untouched(cx) {
+                return Ok(false);
+            }
+            self.settings_for(by, cx)?;
+        } else {
+            let Some(form) = self.form.as_ref().filter(|form| form.item.is_some()) else {
+                return Ok(false);
+            };
+            if form.untouched(cx) {
+                return Ok(false);
+            }
+            self.guard_form(by, cx)?;
+            if form.saving {
+                return Err(Refusal::Unavailable);
+            }
         }
         let by = by.clone();
         self.leaving = Some(Leaving { by, to });
@@ -126,9 +199,19 @@ impl Launcher {
         if self.leaving.is_none() {
             return Err(Refusal::Unavailable);
         }
-        self.form_for(by, cx)?;
+        let settings = self.settings.open;
+        if settings {
+            self.settings_for(by, cx)?;
+        } else {
+            self.form_for(by, cx)?;
+        }
         match answer {
+            LeaveAnswer::Save if settings => self.save_settings(by, window, cx)?,
             LeaveAnswer::Save => self.submit(by, window, cx)?,
+            LeaveAnswer::Discard if settings => {
+                self.restore_settings(window, cx);
+                self.finish_leaving(window, cx);
+            }
             LeaveAnswer::Discard => {
                 self.restore_screen(window, cx);
                 self.finish_leaving(window, cx);
@@ -139,7 +222,7 @@ impl Launcher {
         Ok(())
     }
 
-    fn finish_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Leaving { by, to }) = self.leaving.take() else {
             return;
         };
@@ -157,21 +240,22 @@ impl Launcher {
         if !self.asks_to_leave() {
             return None;
         }
-        let form = self.form.as_ref()?;
-        let item = form.item.as_ref()?;
+        let (off, text) = if self.settings.open {
+            (self.settings.stale, i18n::UNSAVED_SETTINGS.into())
+        } else {
+            let form = self.form.as_ref()?;
+            let item = form.item.as_ref()?;
+            let off = form.stale || self.playing == Some(item.id);
+            (off, i18n::unsaved_text(&item.name))
+        };
         let answer = |id: &'static str, label, answer, cx: &mut Context<Self>| {
             Button::new(id).label(label).on_click(
                 cx.listener(move |app, _, w, cx| app.act(WindowAction::AnswerLeave(answer), w, cx)),
             )
         };
-        let off = form.stale || self.playing == Some(item.id);
         let content = v_flex()
             .child(heading(i18n::UNSAVED_TITLE))
-            .child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child(i18n::unsaved_text(&item.name)),
-            )
+            .child(div().text_color(rgb(MUTED)).child(text))
             .child(
                 v_flex()
                     .gap_2()
@@ -278,7 +362,8 @@ impl Launcher {
                             .child(section().child(top))
                             .when(used, |el| el.child(muted(i18n::INSTANCE_IN_USE)))
                             .child(section().child(name_field(form, off)))
-                            .child(section().child(self.account_field(form, off, cx))),
+                            .child(section().child(self.account_field(form, off, cx)))
+                            .children(self.jvm_sections(form, item, off, cx)),
                     ),
             )
             .child(

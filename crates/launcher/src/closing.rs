@@ -237,7 +237,9 @@ impl Launcher {
         let Some(Closing::Leaving { cancel }) = self.closing else {
             return true;
         };
-        let saving = self.accounts.saving || self.form.as_ref().is_some_and(|f| f.saving);
+        let saving = self.accounts.saving
+            || self.settings.saving
+            || self.form.as_ref().is_some_and(|f| f.saving);
         if saving || self.coordinator.activity().library || cancel && !self.coordinator.stopped() {
             return false;
         }
@@ -343,6 +345,7 @@ pub(super) mod tests {
     use launcher_core::{
         catalog::{Page, Query, Source},
         coordinator::{Providers, Scope, Search, SourceResult, Sources},
+        jvm::JvmSettings,
         play::{Games, Session},
         tasks::State,
     };
@@ -369,7 +372,7 @@ pub(super) mod tests {
     struct Scripted(Mutex<Receiver<Result<(), Stop>>>);
 
     impl Games for Scripted {
-        fn play(&self, _: &Instance, session: &Session) -> Result<(), Stop> {
+        fn play(&self, _: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
             session.report(Progress::Preparing("Files", 1, 2));
             // `Stale` in the script keeps it preparing until the next message.
             let script = self.0.lock().unwrap();

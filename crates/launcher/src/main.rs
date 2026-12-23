@@ -6,6 +6,7 @@ mod cover;
 mod discover;
 mod home;
 mod instance;
+mod settings;
 mod tasks;
 mod versions;
 
@@ -24,7 +25,7 @@ use launcher_core::{
     Instance, Progress,
     config::Configuration,
     coordinator::{
-        Client, ClientId, CloseAnswer, Coordinator, Done, Field, LeaveAnswer, Pending,
+        Client, ClientId, CloseAnswer, Coordinator, Done, Field, LeaveAnswer, Pending, Permission,
         ProjectContext, Projects, Refusal, View, WindowAction,
     },
     i18n,
@@ -88,6 +89,10 @@ struct Form {
     name: Entity<InputState>,
     /// `None` follows the default.
     account: Option<i64>,
+    /// Without own values, each group follows the default.
+    own_memory: bool,
+    own_options: bool,
+    jvm: settings::Fields,
 }
 
 fn coordinator(data: Result<PathBuf, String>, cx: &gpui::App) -> Coordinator {
@@ -121,6 +126,7 @@ struct Launcher {
     versions: versions::Picker,
     discover: discover::Discover,
     accounts: accounts::Screen,
+    settings: settings::Screen,
     search: Entity<InputState>,
     list_view: bool,
     library: LibraryState,
@@ -170,6 +176,7 @@ impl Launcher {
             versions: versions::Picker::new(window, cx),
             discover: discover::Discover::new(window, cx),
             accounts: accounts::Screen::new(window, cx),
+            settings: settings::Screen::new(window, cx),
             search,
             list_view: false,
             library: LibraryState::Loading,
@@ -267,6 +274,10 @@ impl Launcher {
             }
         })
         .detach();
+        let jvm = settings::Fields::new(window, cx, |app, cx| {
+            app.touch_form(cx);
+            app.forget_refusal();
+        });
         self.form = Some(Form {
             key: format!("form-{}", self.forms),
             saving: false,
@@ -279,7 +290,13 @@ impl Launcher {
             item: item.cloned(),
             name: input,
             account: item.and_then(|item| item.account),
+            own_memory: false,
+            own_options: false,
+            jvm,
         });
+        if let Some(item) = item {
+            self.fill_jvm(item, window, cx);
+        }
         self.clear_message();
         cx.notify();
     }
@@ -339,10 +356,19 @@ impl Launcher {
         let first = self.no_account();
         let form = self.form.as_mut().filter(|f| !f.saving && !f.stale);
         let form = form.ok_or(Refusal::Unavailable)?;
+        let config = match form.read_config(cx) {
+            Ok(config) => config,
+            Err(_) if !by.has(Permission::Edit) => return Err(Refusal::Denied),
+            Err(reason) => {
+                self.leaving = None;
+                self.refuse(reason.into());
+                return Ok(());
+            }
+        };
         let draft = Draft {
             name: form.name.read(cx).value().to_string(),
             account: form.account,
-            config: form.config.clone(),
+            config,
         };
         let reply = match &form.item {
             Some(_) if !form.changed(cx) => return Err(Refusal::Unavailable),
@@ -436,6 +462,9 @@ impl Launcher {
         }
         if let Some(accounts) = self.client.accounts() {
             self.accounts.list = Some(accounts);
+        }
+        if let Some(settings) = self.client.settings() {
+            self.settings.current = Some(settings);
         }
         let play = self.client.last_play();
         let active = play.as_ref().filter(|play| play.active());
@@ -657,6 +686,7 @@ impl Render for Launcher {
             .relative()
             .when(self.discover.open, |el| el.child(self.catalog(window, cx)))
             .when(self.accounts.open, |el| el.child(self.accounts_screen(cx)))
+            .when(self.settings.open, |el| el.child(self.settings_screen(cx)))
             .when(self.versions.open && self.at_home(), |el| {
                 el.child(
                     v_flex()

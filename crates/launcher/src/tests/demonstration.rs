@@ -7,6 +7,7 @@ use launcher_core::{
     accounts::{AccountChange, Roster},
     catalog::{Listing, Page, Query, Source, SourceError},
     coordinator::{Permission, Providers, Scope, Search, Sources},
+    jvm::JvmSettings,
     library::{Revision, Store, Target},
     play::{Games, Session},
     tasks::Task,
@@ -103,7 +104,7 @@ impl Versions for World {
 }
 
 impl Games for World {
-    fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop> {
+    fn play(&self, item: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
         let files = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..session.workers() {
@@ -159,6 +160,12 @@ impl Store for Counted {
     }
     fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String> {
         self.count().change_accounts(change)
+    }
+    fn defaults(&self) -> Result<JvmSettings, String> {
+        self.count().defaults()
+    }
+    fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
+        self.count().edit_defaults(values)
     }
 }
 

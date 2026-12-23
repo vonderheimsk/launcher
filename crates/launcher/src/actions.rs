@@ -1,5 +1,7 @@
 use super::*;
-use launcher_core::coordinator::{CloseAnswer, Done, Field, Layout, Permission, Side, WindowArea};
+use launcher_core::coordinator::{
+    CloseAnswer, Done, Field, JvmField, Layout, Permission, Side, WindowArea,
+};
 use launcher_platform::window::{Area, normal, place, restore};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -93,12 +95,15 @@ impl Launcher {
                 self.form = None;
                 self.clear_message();
             }
+            SetSettings(field) => return self.set_settings(by, field, window, cx),
+            ReloadSettings => return self.drop_settings(by, true, window, cx),
+            DiscardSettings => return self.drop_settings(by, false, window, cx),
             AnswerLeave(answer) => return self.answer_leave(by, answer, window, cx),
             Show(view) => return self.show_view(by, view, window, cx),
             SetAccountName(text) => return self.set_account_name(by, text, window, cx),
             AskAccount(about) => return self.ask_account(by, about, window, cx),
             AnswerAccount(yes) => return self.answer_account(by, yes, window, cx),
-            OpenVersions => return self.open_versions(by, cx),
+            OpenVersions => return self.open_versions(by, window, cx),
             CloseVersions => {
                 self.release_check(by, cx)?;
                 self.versions.open = false;
@@ -127,8 +132,10 @@ impl Launcher {
                 if !by.owner() {
                     self.guard_accounts(by)?;
                     self.guard_form(by, cx)?;
+                    self.guard_settings(by, cx)?;
                 }
-                let saving = self.form.as_ref().is_some_and(|form| form.saving);
+                let form = self.form.as_ref();
+                let saving = self.settings.saving || form.is_some_and(|form| form.saving);
                 if saving || !self.ask_to_leave(by, CloseWindow, window, cx)? {
                     self.request_close(window, cx);
                 }
@@ -241,8 +248,6 @@ impl Launcher {
                     return Err(Refusal::MissingAccount);
                 }
                 form.account = choice;
-                form.release(cx);
-                self.forget_refusal();
             }
             Field::Pack(pack) => {
                 if form.item.is_some() || form.config.minecraft != metadata::GAME_VERSION {
@@ -266,7 +271,27 @@ impl Launcher {
                 // The version list is only for Vanilla.
                 self.leave_versions();
             }
+            Field::OwnMemory(_) | Field::OwnOptions(_) | Field::Jvm(_) if form.item.is_none() => {
+                return Err(Refusal::Unavailable);
+            }
+            Field::OwnMemory(own) => self.set_own(true, own, window, cx),
+            Field::OwnOptions(own) => self.set_own(false, own, window, cx),
+            Field::Jvm(field) => {
+                let own = match field {
+                    JvmField::Options(_) => form.own_options,
+                    JvmField::Minimum(_) | JvmField::Maximum(_) => form.own_memory,
+                };
+                if !own {
+                    form.release(cx);
+                    return Err(Refusal::Unavailable);
+                }
+                form.jvm.set(field, window, cx);
+            }
         }
+        if let Some(form) = &mut self.form {
+            form.release(cx);
+        }
+        self.forget_refusal();
         Ok(())
     }
 

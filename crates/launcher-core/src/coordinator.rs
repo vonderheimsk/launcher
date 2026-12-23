@@ -3,7 +3,9 @@ mod window;
 
 use crate::accounts::{AccountChange, Accounts, Roster};
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
+use crate::config::Overrides;
 use crate::i18n;
+use crate::jvm::{JvmSettings, Settings};
 use crate::library::{Draft, Revision, Store, Target};
 use crate::play::{Games, Gate, Session};
 use crate::queue::{
@@ -20,8 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
 pub use window::{
-    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, Layout, LeaveAnswer, Order, Side,
-    Turn, VersionFilter, View, WindowAction, WindowArea,
+    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JvmField, Layout, LeaveAnswer, Order,
+    Side, Turn, VersionFilter, View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {
@@ -58,6 +60,9 @@ pub struct Grants {
     pub select: bool,
     /// Manages the accounts, together with access to every instance.
     pub accounts: bool,
+    /// Changes memory and JVM options, which can run other code on the PC. Creating or editing
+    /// an instance with them needs it too, and the defaults also need every instance.
+    pub java: bool,
     /// Lets it use the screen, filters and forms, and move or close the window.
     pub window: bool,
     pub instances: Instances,
@@ -87,6 +92,7 @@ impl Grants {
             create: true,
             select: true,
             accounts: true,
+            java: true,
             window: true,
             instances: Instances::All,
         }
@@ -112,6 +118,11 @@ impl Grants {
         self.accounts && self.instances == Instances::All
     }
 
+    /// The defaults reach every instance that follows them.
+    fn edits_settings(&self) -> bool {
+        self.java && self.instances == Instances::All
+    }
+
     fn covers(&self, work: &Work) -> bool {
         match work {
             Work::Search { scope, .. } => self.allows(*scope),
@@ -128,6 +139,7 @@ impl Grants {
             Work::SelectInstance(id) => self.select && self.instance(*id),
             Work::ResolveInstance(id) => self.play && self.instance(*id),
             Work::ChangeAccount(_) => self.manages_accounts(),
+            Work::EditSettings => self.edits_settings(),
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.play && self.instance(*instance)
             }
@@ -257,6 +269,7 @@ impl Value {
 struct Loaded {
     items: Vec<Instance>,
     roster: Roster,
+    defaults: JvmSettings,
 }
 
 struct Inner {
@@ -401,6 +414,14 @@ impl Inner {
         }
     }
 
+    fn defaults(&self) -> Result<JvmSettings, Stop> {
+        let loaded = self.loaded.lock().unwrap();
+        let loaded = loaded.as_ref();
+        loaded
+            .map(|loaded| loaded.defaults.clone())
+            .ok_or_else(|| Stop::Failed(i18n::LIBRARY_CLOSED.into()))
+    }
+
     fn accounts(&self) -> Result<Accounts, Stop> {
         let loaded = self.loaded.lock().unwrap();
         let loaded = loaded.as_ref();
@@ -418,7 +439,7 @@ impl Inner {
     fn may_choose(&self, access: &Access, instance: Option<i64>, draft: &Draft) -> bool {
         let grants = access.rights().grants.clone();
         let loaded = self.loaded.lock().unwrap();
-        let Some(Loaded { items, roster }) = &*loaded else {
+        let Some(Loaded { items, roster, .. }) = &*loaded else {
             return true;
         };
         if grants.instances == Instances::All || instance.is_none() && draft.account.is_none() {
@@ -433,6 +454,23 @@ impl Inner {
                 Some(item.id) == instance && item.account == draft.account
                     || chosen.is_some() && account(item.account) == chosen
             })
+    }
+
+    /// A draft that changes memory or JVM options needs the permission for them. One made from an
+    /// older version passes here, because the store refuses it as stale.
+    fn may_set_java(&self, access: &Access, target: Option<Target>, draft: &Draft) -> bool {
+        if access.rights().grants.java {
+            return true;
+        }
+        let own = &draft.config.overrides;
+        let Some(target) = target else {
+            return *own == Overrides::default();
+        };
+        let loaded = self.loaded.lock().unwrap();
+        let mut items = loaded.iter().flat_map(|loaded| &loaded.items);
+        items
+            .find(|item| item.id == target.instance)
+            .is_none_or(|item| item.revision() != target.revision || item.config.overrides == *own)
     }
 
     fn select_loaded(&self, id: i64) -> Result<(), Stop> {
@@ -713,9 +751,11 @@ impl Client {
                     Instances::All => {
                         let items = inner.store.load(None)?;
                         let roster = inner.store.accounts()?;
+                        let defaults = inner.store.defaults()?;
                         *inner.loaded.lock().unwrap() = Some(Loaded {
                             items: items.clone(),
                             roster,
+                            defaults,
                         });
                         items
                     }
@@ -751,7 +791,7 @@ impl Client {
             return None;
         }
         let loaded = self.inner.loaded.lock().unwrap();
-        let Loaded { items, roster } = loaded.as_ref()?;
+        let Loaded { items, roster, .. } = loaded.as_ref()?;
         if grants.instances == Instances::All {
             return Some(roster.view(items));
         }
@@ -799,8 +839,50 @@ impl Client {
                     return Err(Stop::Failed(i18n::ACCOUNT_IN_USE.into()));
                 }
                 let (items, roster) = inner.store.change_accounts(&change)?;
-                *inner.loaded.lock().unwrap() = Some(Loaded { items, roster });
+                if let Some(loaded) = &mut *inner.loaded.lock().unwrap() {
+                    (loaded.items, loaded.roster) = (items, roster);
+                }
                 inner.announce_instances(&accounts.affected(&change));
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
+    }
+
+    /// The defaults, naming only the instances this client may use.
+    pub fn settings(&self) -> Option<Settings> {
+        let rights = self.access.rights();
+        let grants = &rights.grants;
+        if !grants.read {
+            return None;
+        }
+        let loaded = self.inner.loaded.lock().unwrap();
+        let Loaded {
+            items, defaults, ..
+        } = loaded.as_ref()?;
+        Some(defaults.view(items.iter().filter(|item| grants.instance(item.id))))
+    }
+
+    /// `seen` is the revision of the defaults that the change was made from. A game being
+    /// prepared or played keeps the values it started with.
+    pub fn edit_settings(
+        &self,
+        values: JvmSettings,
+        seen: Revision,
+    ) -> Result<Pending<()>, Refusal> {
+        self.library_work(
+            Work::EditSettings,
+            move |inner| {
+                let current = inner.defaults()?;
+                if Revision::of(&current) != seen {
+                    return Err(Stop::Failed(i18n::STALE_SETTINGS.into()));
+                }
+                values.validate().map_err(str::to_string)?;
+                inner.store.edit_defaults(&values)?;
+                if let Some(loaded) = &mut *inner.loaded.lock().unwrap() {
+                    loaded.defaults = values;
+                }
+                inner.announce_settings();
                 Ok(Value::Done)
             },
             |value| matches!(value, Value::Done).then_some(()),
@@ -809,6 +891,9 @@ impl Client {
 
     /// Repeating a request with the same key returns the first instance.
     pub fn create_instance(&self, key: &str, draft: Draft) -> Result<Pending<i64>, Refusal> {
+        if !self.inner.may_set_java(&self.access, None, &draft) {
+            return Err(Refusal::Denied);
+        }
         let key = (self.access.caller.clone(), key.to_owned());
         let access = self.access.clone();
         self.library_work(
@@ -821,6 +906,10 @@ impl Client {
                         return Err(Stop::Failed(i18n::REUSED_REQUEST.into()));
                     }
                     return Ok(Value::Created(*id));
+                }
+                // The permission may have been revoked while this waited.
+                if !inner.may_set_java(&access, None, &draft) {
+                    return Err(Stop::Failed(i18n::ACTION_DENIED.into()));
                 }
                 if !inner.may_choose(&access, None, &draft) {
                     return Err(Stop::Failed(i18n::ACCOUNT_MISSING.into()));
@@ -856,6 +945,9 @@ impl Client {
         if allowed && self.inner.in_use(target.instance) {
             return Err(Refusal::InUse);
         }
+        if !self.inner.may_set_java(&self.access, Some(target), &draft) {
+            return Err(Refusal::Denied);
+        }
         let access = self.access.clone();
         self.library_work(
             work,
@@ -864,6 +956,9 @@ impl Client {
                 // Play may have started while this waited.
                 if inner.in_use(target.instance) {
                     return Err(Stop::Failed(i18n::INSTANCE_IN_USE.into()));
+                }
+                if !inner.may_set_java(&access, Some(target), &draft) {
+                    return Err(Stop::Failed(i18n::ACTION_DENIED.into()));
                 }
                 if !inner.may_choose(&access, Some(target.instance), &draft) {
                     return Err(Stop::Failed(i18n::ACCOUNT_MISSING.into()));
@@ -949,11 +1044,12 @@ impl Client {
     ) -> Result<TaskId, Refusal> {
         let instance = target.instance;
         let playing = Playing::claim(&self.inner, instance)?;
-        let name = {
+        let (name, defaults) = {
             let loaded = self.inner.loaded.lock().unwrap();
-            let mut items = loaded.iter().flat_map(|loaded| &loaded.items);
-            let item = items.find(|item| item.id == instance);
-            item.ok_or(Refusal::MissingProject)?.name.clone()
+            let loaded = loaded.as_ref().ok_or(Refusal::MissingProject)?;
+            let item = loaded.items.iter().find(|item| item.id == instance);
+            let name = item.ok_or(Refusal::MissingProject)?.name.clone();
+            (name, loaded.defaults.clone())
         };
         let attempt = self.inner.attempt();
         let gate = Arc::new(Gate::default());
@@ -1025,7 +1121,7 @@ impl Client {
                     }
                 }),
             );
-            let mut result = client.run_game(target, &session);
+            let mut result = client.run_game(target, &defaults, &session);
             let rights = client.access.rights();
             let opened = ended.launched();
             if ended.revoked() && !opened {
@@ -1069,7 +1165,12 @@ impl Client {
         Ok(task)
     }
 
-    fn run_game(&self, target: Target, session: &Session) -> Result<(), Stop> {
+    fn run_game(
+        &self,
+        target: Target,
+        defaults: &JvmSettings,
+        session: &Session,
+    ) -> Result<(), Stop> {
         if session.cancel().stopped() {
             return Err(Stop::Canceled);
         }
@@ -1084,7 +1185,9 @@ impl Client {
         if session.cancel().stopped() {
             return Err(Stop::Canceled);
         }
-        self.inner.games.play(&item, session)
+        // The target fixes the own values.
+        let jvm = defaults.with(&item.config.overrides);
+        self.inner.games.play(&item, &jvm, session)
     }
 
     pub fn tasks(&self) -> Vec<Task> {
@@ -1218,6 +1321,7 @@ impl Shared {
 mod tests {
     mod access;
     mod accounts;
+    mod settings;
     mod window;
 
     use super::*;
@@ -1237,6 +1341,7 @@ mod tests {
         offline: Arc<AtomicBool>,
         items: Arc<Mutex<Vec<Instance>>>,
         roster: Arc<Mutex<Roster>>,
+        defaults: Arc<Mutex<JvmSettings>>,
     }
 
     impl Store for Spy {
@@ -1282,6 +1387,14 @@ mod tests {
         fn accounts(&self) -> Result<Roster, String> {
             Ok(self.roster.lock().unwrap().clone())
         }
+        fn defaults(&self) -> Result<JvmSettings, String> {
+            Ok(self.defaults.lock().unwrap().clone())
+        }
+        fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
+            self.ran.lock().unwrap().push("settings".into());
+            *self.defaults.lock().unwrap() = values.clone();
+            Ok(())
+        }
         fn change_accounts(
             &self,
             change: &AccountChange,
@@ -1307,7 +1420,7 @@ mod tests {
     struct NoGames;
 
     impl Games for NoGames {
-        fn play(&self, _: &Instance, _: &Session) -> Result<(), Stop> {
+        fn play(&self, _: &Instance, _: &JvmSettings, _: &Session) -> Result<(), Stop> {
             unreachable!()
         }
     }
@@ -1976,7 +2089,7 @@ mod tests {
     struct Scripted(Script);
 
     impl Games for Scripted {
-        fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop> {
+        fn play(&self, item: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
             (self.0)(item, session)
         }
     }

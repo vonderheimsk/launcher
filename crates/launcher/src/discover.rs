@@ -165,12 +165,15 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Done {
         let discover = view == View::Discover;
-        if view == View::Accounts && !self.ready() {
+        if matches!(view, View::Accounts | View::Settings) && !self.ready() {
             return Err(Refusal::Unavailable);
         }
         let search = discover && self.discover.shown().any(|(_, feed)| feed.idle());
         if search && !by.has(Permission::Search) {
             return Err(Refusal::Denied);
+        }
+        if view == View::Settings && self.settings.open {
+            return Ok(());
         }
         if self.ask_to_leave(by, WindowAction::Show(view), window, cx)? {
             return Ok(());
@@ -181,6 +184,7 @@ impl Launcher {
         }
         self.discover.open = discover;
         self.accounts.open = view == View::Accounts;
+        self.settings.open = view == View::Settings;
         self.fetch_catalog(Priority::Automatic, cx)
     }
 

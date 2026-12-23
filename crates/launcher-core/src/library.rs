@@ -2,6 +2,7 @@ use crate::{
     Instance,
     accounts::{AccountChange, Roster},
     config::Configuration,
+    jvm::JvmSettings,
     queue::Stop,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -67,4 +68,6 @@ pub trait Store: Send + Sync {
     fn accounts(&self) -> Result<Roster, String>;
     /// Returns everything as it is after the change.
     fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String>;
+    fn defaults(&self) -> Result<JvmSettings, String>;
+    fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String>;
 }

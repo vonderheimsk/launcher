@@ -115,12 +115,13 @@ fn reason(text: String) -> Div {
 
 impl Launcher {
     pub(super) fn at_home(&self) -> bool {
-        !self.discover.open && !self.accounts.open
+        !self.discover.open && !self.accounts.open && !self.settings.open
     }
 
     pub(super) fn show_home(&mut self) {
         self.discover.open = false;
         self.accounts.open = false;
+        self.settings.open = false;
     }
 
     /// Nothing can be created before the first account.
@@ -321,7 +322,7 @@ impl Launcher {
         }
     }
 
-    fn names(&self, ids: &[i64]) -> String {
+    pub(super) fn names(&self, ids: &[i64]) -> String {
         let names = ids.iter().map(|id| match self.item(*id) {
             Some(item) => item.name,
             None => i18n::unnamed_instance(id),

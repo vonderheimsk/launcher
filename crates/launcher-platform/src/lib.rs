@@ -1,6 +1,7 @@
 pub mod catalog;
 mod download;
 mod endpoints;
+pub mod memory;
 mod pack;
 mod schema;
 pub mod signal;
@@ -14,6 +15,7 @@ use launcher_core::{
     Instance,
     accounts::{AccountChange, Roster},
     i18n,
+    jvm::JvmSettings,
     library::{Draft, Store, Target},
     nickname,
     queue::Stop,
@@ -118,6 +120,14 @@ impl Library {
 
     pub fn accounts(&self) -> Result<Roster> {
         schema::accounts(&self.db)
+    }
+
+    pub fn defaults(&self) -> Result<JvmSettings> {
+        schema::defaults(&self.db)
+    }
+
+    pub fn edit_defaults(&self, values: &JvmSettings) -> Result<()> {
+        schema::edit_defaults(&self.db, values)
     }
 
     /// Returns everything as it is after the change.
@@ -274,6 +284,14 @@ impl Store for LibraryStore {
 
     fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String> {
         self.with(|library| library.change_accounts(change).map_err(text))
+    }
+
+    fn defaults(&self) -> Result<JvmSettings, String> {
+        self.with(|library| library.defaults().map_err(text))
+    }
+
+    fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
+        self.with(|library| library.edit_defaults(values).map_err(text))
     }
 }
 

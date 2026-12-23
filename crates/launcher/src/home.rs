@@ -91,6 +91,19 @@ impl Launcher {
                                 app.act(WindowAction::Show(View::Accounts), w, cx)
                             })),
                     )
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .tooltip(i18n::SETTINGS)
+                            .child(icon("\u{e713}").text_color(rgb(if self.settings.open {
+                                MINT
+                            } else {
+                                MUTED
+                            })))
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::Show(View::Settings), w, cx)
+                            })),
+                    )
             })
     }
 

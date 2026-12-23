@@ -1,3 +1,4 @@
+use crate::jvm::JvmSettings;
 use crate::queue::{Cancel, Stop};
 use crate::tasks::State;
 use crate::{Instance, Progress};
@@ -5,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub trait Games: Send + Sync {
-    /// Returns when the game closes.
-    fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop>;
+    /// `jvm` has the values from when Play was accepted. Returns when the game closes.
+    fn play(&self, item: &Instance, jvm: &JvmSettings, session: &Session) -> Result<(), Stop>;
 }
 
 /// Decides once whether a Play was canceled or launched, and holds it while paused.

@@ -7,7 +7,8 @@ use arguments::{Arguments, Layout, Rule, allowed};
 use launcher_core::i18n;
 use launcher_core::{
     Instance,
-    metadata::{ASSET_INDEX, GAME_VERSION, JAVA_MAJOR, MAX_HEAP_GIB, NAME, VERSION},
+    jvm::{BRAND_PROPERTY, JvmSettings, NATIVES_PROPERTIES, VERSION_PROPERTY},
+    metadata::{ASSET_INDEX, GAME_VERSION, JAVA_MAJOR, NAME, VERSION},
     play::{Games, Session},
     queue::Stop,
 };
@@ -284,9 +285,15 @@ pub struct MinecraftGames {
 }
 
 impl Games for MinecraftGames {
-    fn play(&self, item: &Instance, session: &Session) -> Result<(), Stop> {
+    fn play(&self, item: &Instance, jvm: &JvmSettings, session: &Session) -> Result<(), Stop> {
         let report = |progress| session.report(progress);
-        launch(&self.root, item, &Installer::for_play(session, &report)).map_err(|err| {
+        launch(
+            &self.root,
+            item,
+            jvm,
+            &Installer::for_play(session, &report),
+        )
+        .map_err(|err| {
             if err.is::<Canceled>() {
                 Stop::Canceled
             } else {
@@ -296,7 +303,27 @@ impl Games for MinecraftGames {
     }
 }
 
-fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
+/// They would add options that no screen shows. `_JAVA_OPTIONS` even wins over the command line.
+const JAVA_VARIABLES: [&str; 3] = ["_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"];
+
+fn launch(root: &Path, item: &Instance, jvm: &JvmSettings, install: &Installer) -> Result<()> {
+    let mut cmd = command(root, item, jvm, install)?;
+    install.launch()?;
+    let mut child = cmd.spawn().with_context(i18n::java_failed)?;
+    install.leave();
+    install.running();
+    let status = child.wait()?;
+    ensure!(status.success(), i18n::game_exit(status, item.id));
+    Ok(())
+}
+
+/// Prepares every file and returns the command that opens the game.
+fn command(
+    root: &Path,
+    item: &Instance,
+    jvm: &JvmSettings,
+    install: &Installer,
+) -> Result<Command> {
     ensure!(item.config.playable(), i18n::UNSUPPORTED_CONFIG);
     install.enter()?;
     let id = &item.config.minecraft;
@@ -311,6 +338,9 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
     fs::create_dir_all(&natives)?;
     let mut cmd = Command::new(java_executable(root));
     cmd.env_remove(crate::catalog::KEY);
+    for name in JAVA_VARIABLES {
+        cmd.env_remove(name);
+    }
     #[cfg(test)]
     cmd.arg("--dry-run");
     let profile = if item.config.preset.is_some() {
@@ -337,23 +367,18 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .stdin(Stdio::null())
-        .arg(format!("-Xmx{MAX_HEAP_GIB}G"))
+        .arg(format!("-Xmx{}M", jvm.memory.max_mib))
+        .args(jvm.memory.min_mib.map(|min| format!("-Xms{min}M")))
         .args(layout.heap_option())
-        .arg(format!(
-            "-Dminecraft.launcher.brand={}",
-            NAME.to_ascii_lowercase()
-        ))
-        .arg(format!("-Dminecraft.launcher.version={VERSION}"));
-    for key in [
-        "java.library.path",
-        "jna.tmpdir",
-        "org.lwjgl.system.SharedLibraryExtractPath",
-        "io.netty.native.workdir",
-    ] {
+        .arg(format!("-D{BRAND_PROPERTY}={}", NAME.to_ascii_lowercase()))
+        .arg(format!("-D{VERSION_PROPERTY}={VERSION}"));
+    for key in NATIVES_PROPERTIES {
         cmd.arg(format!("-D{key}={}", natives.display()));
     }
     cmd.arg("-cp")
         .arg(std::env::join_paths(jars)?)
+        // Last, so that they win.
+        .args(&jvm.options)
         .args([
             profile
                 .as_ref()
@@ -385,13 +410,7 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
     if let Some(profile) = profile {
         cmd.args(profile.arguments.game);
     }
-    install.launch()?;
-    let mut child = cmd.spawn().with_context(i18n::java_failed)?;
-    install.leave();
-    install.running();
-    let status = child.wait()?;
-    ensure!(status.success(), i18n::game_exit(status, item.id));
-    Ok(())
+    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -442,7 +461,7 @@ mod tests {
             }
             let saved = db.list()?.into_iter().find(|i| i.name == version).unwrap();
             assert_eq!(saved.config, item.config);
-            launch(&root, &saved, &install)?;
+            launch(&root, &saved, &JvmSettings::default(), &install)?;
             println!("{version} prepared and Java dry run passed");
         }
         drop(db);
@@ -451,7 +470,7 @@ mod tests {
         let items = reopened.list()?;
         for version in ["1.21.1", "1.20.6"] {
             let item = items.iter().find(|i| i.name == version).unwrap();
-            launch(&root, item, &install)?;
+            launch(&root, item, &JvmSettings::default(), &install)?;
             println!("{version} verified offline");
         }
         let client = root.join("client/05b6f1c6b46a29d6ea82b4e0d42190e42402030f.jar");
@@ -483,8 +502,97 @@ mod tests {
         assert_eq!(items.len(), 2);
         for item in items {
             let cancel = Cancel::default();
-            launch(&root, &item, &Installer::new(&cancel, &|_| {}))?;
+            launch(
+                &root,
+                &item,
+                &JvmSettings::default(),
+                &Installer::new(&cancel, &|_| {}),
+            )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a disposable copy of the reference cache in B02_TEST_ROOT"]
+    fn a_vanilla_dry_run_gets_the_resolved_values() -> Result<()> {
+        check_values(9001, false, "net.minecraft.client.main.Main")
+    }
+
+    #[test]
+    #[ignore = "Requires a disposable copy of the reference cache in B02_TEST_ROOT"]
+    fn a_pack_dry_run_gets_the_resolved_values() -> Result<()> {
+        check_values(9002, true, "cpw.mods.bootstraplauncher.BootstrapLauncher")
+    }
+
+    fn check_values(id: i64, pack: bool, main: &str) -> Result<()> {
+        use launcher_core::{
+            config::{Configuration, Overrides},
+            jvm,
+        };
+        let root = PathBuf::from(std::env::var("B02_TEST_ROOT")?);
+        let cancel = Cancel::default();
+        let mut install = Installer::new(&cancel, &|_| {});
+        install.offline = true;
+        let text = |cmd: &Command| -> Vec<String> {
+            let args = cmd.get_args();
+            args.map(|arg| arg.to_string_lossy().into()).collect()
+        };
+        let mut item = Instance::validated(id, "Dry run", "Player").unwrap();
+        item.config = Configuration::reference(pack);
+        let defaults = JvmSettings::default();
+        let base = text(&command(&root, &item, &defaults, &install)?);
+        let start = base.iter().position(|arg| arg == main).unwrap();
+        assert_eq!(base[start - 2], "-cp");
+        assert!(!base.iter().any(|arg| arg.starts_with("-Xms")));
+
+        let options = r#"-XX:+PrintFlagsFinal "-Djava.library.path=C:\my files" -Xmx1536M"#;
+        item.config.overrides = Overrides {
+            java: None,
+            min_mib: Some(1024),
+            max_mib: Some(3072),
+            jvm_args: Some(jvm::parse(options).unwrap()),
+        };
+        let own = defaults.with(&item.config.overrides);
+        let mut cmd = command(&root, &item, &own, &install)?;
+        let mut expected = base.clone();
+        expected.splice(start..start, own.options.clone());
+        let heap = base.iter().position(|arg| arg == "-Xmx2048M").unwrap();
+        expected.splice(heap..=heap, ["-Xmx3072M".into(), "-Xms1024M".into()]);
+        assert_eq!(text(&cmd), expected);
+        for name in JAVA_VARIABLES {
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == name && value.is_none())
+            );
+        }
+
+        let log = root.join(format!("instances/{id}/launcher.log"));
+        let read = |flag: &str| -> Result<u64> {
+            let log = fs::read_to_string(&log)?;
+            ensure!(!log.contains("Picked up"), "A Java variable reached Java.");
+            let line = log
+                .lines()
+                .find(|line| line.split_whitespace().nth(1) == Some(flag));
+            let value = line.and_then(|line| line.split_whitespace().nth(3));
+            Ok(value.context("No such flag")?.parse::<u64>()? >> 20)
+        };
+        ensure!(cmd.status()?.success(), "The dry run failed.");
+        let limits = (read("MaxHeapSize")?, read("InitialHeapSize")?);
+        assert_eq!(limits, (1536, 1024));
+
+        // The same command without the option that wins over the memory.
+        fs::remove_file(&log)?;
+        let mut plain = Command::new(cmd.get_program());
+        plain
+            .args(expected.iter().filter(|arg| *arg != "-Xmx1536M"))
+            .current_dir(cmd.get_current_dir().unwrap())
+            .stdout(fs::File::create(&log)?);
+        for name in JAVA_VARIABLES {
+            plain.env_remove(name);
+        }
+        ensure!(plain.status()?.success(), "The plain dry run failed.");
+        let limits = (read("MaxHeapSize")?, read("InitialHeapSize")?);
+        assert_eq!(limits, (3072, 1024));
         Ok(())
     }
 

@@ -38,6 +38,7 @@ pub(super) fn title(work: &Work, items: &[Instance]) -> String {
             AccountChange::Remove(_) => i18n::TASK_ACCOUNT_REMOVE.into(),
             AccountChange::SetDefault(_) => i18n::TASK_ACCOUNT_DEFAULT.into(),
         },
+        Work::EditSettings => i18n::TASK_SETTINGS.into(),
         Work::Prepare { name, .. } => i18n::task_prepare(name),
         Work::Game { name, .. } => i18n::task_game(name),
     }
@@ -268,7 +269,10 @@ impl Launcher {
         match work {
             Work::Search { .. } => self.discover.can_retry(work),
             Work::LoadVersions => self.versions.can_load(),
-            Work::CheckVersion(_) => self.form.is_some() && self.versions.can_check(),
+            // It leaves the current screen.
+            Work::CheckVersion(_) => {
+                self.form.is_some() && self.versions.can_check() && self.settings.untouched(cx)
+            }
             Work::LoadLibrary(Instances::All) => matches!(self.library, LibraryState::Failed(_)),
             // Repeating these needs the current contents, so the user starts them again.
             Work::LoadLibrary(_)
@@ -276,7 +280,8 @@ impl Launcher {
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
             | Work::ResolveInstance(_)
-            | Work::ChangeAccount(_) => false,
+            | Work::ChangeAccount(_)
+            | Work::EditSettings => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.job.is_none()
                     && self.form.as_ref().is_none_or(|form| form.item.is_some())
@@ -318,7 +323,8 @@ impl Launcher {
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
             | Work::ResolveInstance(_)
-            | Work::ChangeAccount(_) => Err(Refusal::Unavailable),
+            | Work::ChangeAccount(_)
+            | Work::EditSettings => Err(Refusal::Unavailable),
         }
     }
 }

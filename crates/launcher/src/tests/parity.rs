@@ -7,9 +7,10 @@ use launcher_core::{
     accounts::{AccountChange, Accounts, Roster},
     catalog::{Category, Listing, Loader, Page, Query, Source, SourceError},
     coordinator::{
-        AccountQuestion, CatalogFilter, Done, Instances, Layout, Permission, Providers, Side, Turn,
-        VersionFilter, WindowArea,
+        AccountQuestion, CatalogFilter, Done, Instances, JvmField, Layout, Permission, Providers,
+        Side, Turn, VersionFilter, WindowArea,
     },
+    jvm::{JvmSettings, Memory},
     library::{Store, Target},
     play::{Games, Session},
 };
@@ -77,7 +78,7 @@ impl Versions for Fake {
 }
 
 impl Games for Fake {
-    fn play(&self, _: &Instance, session: &Session) -> Result<(), Stop> {
+    fn play(&self, _: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
         if self.hold_game.load(Ordering::Relaxed) {
             assert!(session.launch());
             session.report(Progress::Running);
@@ -125,6 +126,12 @@ impl Store for Hiding {
         items.retain(|item| !self.hides(item.id));
         Ok((items, roster))
     }
+    fn defaults(&self) -> Result<JvmSettings, String> {
+        self.0.defaults()
+    }
+    fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
+        self.0.edit_defaults(values)
+    }
 }
 
 fn describe(app: &Launcher, cx: &gpui::App) -> String {
@@ -136,15 +143,18 @@ fn describe(app: &Launcher, cx: &gpui::App) -> String {
         let label = form.config.label();
         let (saving, stale) = (form.saving, form.stale);
         let (refused, asks) = (&form.refused, app.asks_to_leave());
-        format!("{name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks}")
+        let (memory, options, jvm) = (form.own_memory, form.own_options, form.jvm.describe(cx));
+        format!(
+            "{name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks} {memory} {options} {jvm}"
+        )
     });
     let library = app.search.read(cx).value();
     let (discover, versions) = (app.discover.describe(cx), app.versions.describe(cx));
-    let accounts = app.accounts.describe(cx);
+    let (accounts, settings) = (app.accounts.describe(cx), app.settings.describe(cx));
     let (list, tasks, top) = (app.list_view, app.tasks_open, app.tasks_top);
     let (asking, message) = (app.closing.is_some(), &app.message);
     format!(
-        "{library} {list} {form:?} | {versions} | {discover} | {accounts} | {tasks} {top} {asking} {message}"
+        "{library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {top} {asking} {message}"
     )
 }
 
@@ -158,7 +168,13 @@ enum Step {
     Retry(fn(&Work) -> bool),
     /// Someone else saves the instance while its form is open here.
     Outdate,
+    /// Someone else saves the defaults while a change is unsaved here.
+    OutdateSettings,
     Play,
+}
+
+fn maximum(text: &str) -> WindowAction {
+    WindowAction::SetSettings(JvmField::Maximum(text.into()))
 }
 
 /// One session that reaches every action, with the controls that are hidden or disabled.
@@ -171,6 +187,10 @@ fn session() -> Vec<Step> {
     let name = |text: &str| SetDraft(Field::Name(text.into()));
     let pack = |on| SetDraft(Field::Pack(on));
     let ask = AskAccount;
+    let own_memory = |own| SetDraft(Field::OwnMemory(own));
+    let own_options = |own| SetDraft(Field::OwnOptions(own));
+    let memory = |text: &str| SetDraft(Field::Jvm(JvmField::Maximum(text.into())));
+    let options = |text: &str| SetDraft(Field::Jvm(JvmField::Options(text.into())));
     let typed = |text: &str| SetAccountName(text.into());
     let project = |id: &str| OpenProject {
         source: Source::Modrinth,
@@ -237,6 +257,63 @@ fn session() -> Vec<Step> {
         ok(name("B")),
         ok(DiscardDraft),
         ok(Show(View::Home)),
+        // Each group follows the default until it has its own values.
+        ok(OpenDraft(Some(1))),
+        no(memory("4096")),
+        no(options("-Da=1")),
+        ok(own_memory(true)),
+        ok(memory("4096")),
+        ok(SetDraft(Field::Jvm(JvmField::Minimum("512".into())))),
+        ok(own_memory(false)),
+        no(DiscardDraft),
+        ok(own_options(true)),
+        ok(options("-Da=\"b c\"")),
+        ok(own_memory(true)),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(OpenDraft(Some(1))),
+        ok(options("loose")),
+        ok(Show(View::Home)),
+        // It cannot be read, so the screen stays.
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(own_options(false)),
+        ok(own_memory(false)),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        no(maximum("4096")),
+        no(DiscardSettings),
+        no(ReloadSettings),
+        ok(Show(View::Settings)),
+        no(DiscardSettings),
+        ok(maximum("4096")),
+        no(ReloadSettings),
+        ok(Show(View::Settings)),
+        ok(Show(View::Home)),
+        no(maximum("1")),
+        no(DiscardSettings),
+        ok(AnswerLeave(LeaveAnswer::Back)),
+        ok(DiscardSettings),
+        ok(maximum("100")),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(maximum("4096")),
+        ok(SetSettings(JvmField::Minimum("1024".into()))),
+        ok(SetSettings(JvmField::Options("-Da=1".into()))),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(Show(View::Settings)),
+        ok(maximum("5000")),
+        OutdateSettings,
+        no(DiscardSettings),
+        ok(Show(View::Home)),
+        no(AnswerLeave(LeaveAnswer::Save)),
+        ok(AnswerLeave(LeaveAnswer::Back)),
+        ok(ReloadSettings),
+        no(DiscardSettings),
+        ok(maximum("2048")),
+        ok(OpenDraft(Some(1))),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(Show(View::Home)),
         // B follows the default, which is the first account.
         no(ask(AccountQuestion::Rename(2))),
         no(typed("X")),
@@ -269,6 +346,8 @@ fn session() -> Vec<Step> {
         ok(AnswerAccount(true)),
         ok(Show(View::Home)),
         ok(OpenDraft(None)),
+        no(own_memory(true)),
+        no(memory("4096")),
         Do(SetDraft(Field::Account(Some(9))), Err(MissingAccount)),
         ok(SetDraft(Field::Account(Some(2)))),
         ok(SetDraft(Field::Account(None))),
@@ -362,7 +441,7 @@ async fn run(
 }
 
 fn saving(app: &Launcher, _: &gpui::App) -> bool {
-    app.accounts.saving || app.form.as_ref().is_some_and(|form| form.saving)
+    app.accounts.saving || app.settings.saving || app.form.as_ref().is_some_and(|form| form.saving)
 }
 
 async fn play_session(
@@ -387,7 +466,9 @@ async fn play_session(
                 let saves = action == WindowAction::AnswerLeave(LeaveAnswer::Save);
                 assert_eq!(run(shown, client, action, cx).await, expected, "{label}");
                 if saves && expected.is_ok() {
-                    let edits = |t: &launcher_core::tasks::Task| t.work == Work::EditInstance(1);
+                    let edits = |t: &launcher_core::tasks::Task| {
+                        matches!(t.work, Work::EditInstance(1) | Work::EditSettings)
+                    };
                     let edit = owner.tasks().into_iter().rfind(edits).unwrap();
                     assert_eq!(edit.caller, client.map_or("window", |_| "test"));
                 }
@@ -423,6 +504,25 @@ async fn play_session(
                 shown.1.read_with(cx, |app, _| {
                     assert!(app.form.as_ref().unwrap().stale);
                 });
+                "outdated".into()
+            }
+            Step::OutdateSettings => {
+                let values = JvmSettings {
+                    memory: Memory {
+                        min_mib: None,
+                        max_mib: 3000,
+                    },
+                    options: vec![],
+                };
+                let seen = owner.settings().unwrap().revision;
+                let edit = owner.edit_settings(values, seen).unwrap();
+                edit.reply.await.unwrap();
+                act(shown, cx, |app, window, cx| {
+                    let client = app.client.clone();
+                    app.save_settings(&client, window, cx).unwrap();
+                });
+                pause(cx).await;
+                assert!(shown.1.read_with(cx, |app, _| app.settings.stale));
                 "outdated".into()
             }
             Step::Play => {
@@ -514,7 +614,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     // Tab reaches the first shortcut after the header, then the cards.
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
-    for _ in 0..5 {
+    for _ in 0..6 {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
@@ -522,7 +622,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
-    for _ in 0..7 {
+    for _ in 0..8 {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
@@ -823,6 +923,108 @@ async fn accounts(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut As
     go(None, Show(View::Home), cx).await;
 }
 
+/// The defaults: who owns a change, a change made elsewhere and one during a game.
+async fn settings(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut AsyncApp) {
+    use WindowAction::*;
+    let [client, other] = clients;
+    let owner = shown.1.read_with(cx, |app, _| app.client.clone());
+    let in_use = Err(Refusal::FormInUse);
+    let fields = |cx: &mut AsyncApp| {
+        shown
+            .1
+            .read_with(cx, |app, cx| app.settings.fields.describe(cx))
+    };
+    let asks = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.asks_to_leave());
+    let go = async |by: Option<&Client>, action: WindowAction, cx: &mut AsyncApp| {
+        let label = format!("{action:?}");
+        assert_eq!(run(shown, by, action, cx).await, Ok(()), "{label}");
+    };
+    let elsewhere = async |max_mib| {
+        let mut values = owner.settings().unwrap().values;
+        values.memory.max_mib = max_mib;
+        let seen = owner.settings().unwrap().revision;
+        let pending = client.edit_settings(values, seen).unwrap();
+        pending.reply.await.unwrap();
+    };
+    let refused = async |by: &Client, cx: &mut AsyncApp| {
+        let before = seen(shown, cx);
+        for action in [
+            maximum("1"),
+            DiscardSettings,
+            Show(View::Home),
+            OpenDraft(Some(1)),
+            CloseWindow,
+        ] {
+            let label = format!("{action:?}");
+            assert_eq!(run(shown, Some(by), action, cx).await, in_use, "{label}");
+            assert_eq!(seen(shown, cx), before, "{label}");
+        }
+    };
+
+    // A change made elsewhere shows while nothing is typed.
+    go(Some(client), Show(View::Settings), cx).await;
+    elsewhere(3000).await;
+    pause(cx).await;
+    assert_eq!(fields(cx), "/3000/");
+
+    // What the user types belongs to the user.
+    act(shown, cx, |app, window, cx| {
+        app.settings.fields.focus_maximum(window, cx)
+    });
+    settle(shown.0, cx).await;
+    press(shown.0, "end", cx).await;
+    press(shown.0, "1", cx).await;
+    assert_eq!(fields(cx), "/30001/");
+    refused(client, cx).await;
+    go(None, Show(View::Home), cx).await;
+    for reply in [LeaveAnswer::Save, LeaveAnswer::Discard, LeaveAnswer::Back] {
+        let done = run(shown, Some(client), AnswerLeave(reply), cx).await;
+        assert_eq!(done, in_use);
+    }
+    press(shown.0, "escape", cx).await;
+    assert!(!asks(cx));
+    go(None, DiscardSettings, cx).await;
+    go(Some(client), maximum("4000"), cx).await;
+    refused(other, cx).await;
+    go(Some(client), CloseWindow, cx).await;
+    assert!(asks(cx));
+    go(None, AnswerLeave(LeaveAnswer::Back), cx).await;
+    go(Some(client), DiscardSettings, cx).await;
+    go(None, Show(View::Home), cx).await;
+
+    // The version list opens over Settings, so it asks too.
+    go(None, OpenDraft(None), cx).await;
+    go(None, Show(View::Settings), cx).await;
+    go(None, maximum("4000"), cx).await;
+    go(None, OpenVersions, cx).await;
+    assert!(asks(cx));
+    go(None, AnswerLeave(LeaveAnswer::Discard), cx).await;
+    let versions = |app: &Launcher, _: &gpui::App| app.versions.open && !app.settings.open;
+    assert!(shown.1.read_with(cx, versions));
+    go(None, DiscardDraft, cx).await;
+
+    // The defaults may change during a game. The instance in use may not.
+    fake.hold_game.store(true, Ordering::Relaxed);
+    act(shown, cx, |app, _, cx| {
+        let item = app.items[0].clone();
+        app.start(&app.client.clone(), &item, cx).unwrap();
+    });
+    pause(cx).await;
+    let playing = shown.1.read_with(cx, |app, _| app.playing.unwrap());
+    go(None, OpenDraft(Some(playing)), cx).await;
+    let own = SetDraft(Field::OwnMemory(true));
+    let set = run(shown, Some(client), own, cx).await;
+    assert_eq!(set, Err(Refusal::InUse));
+    go(Some(client), Show(View::Settings), cx).await;
+    go(Some(client), maximum("2048"), cx).await;
+    go(Some(client), Show(View::Home), cx).await;
+    go(Some(client), AnswerLeave(LeaveAnswer::Save), cx).await;
+    let values = owner.settings().unwrap().values;
+    assert_eq!(values, JvmSettings::default());
+    fake.hold_game.store(false, Ordering::Relaxed);
+    pause(cx).await;
+}
+
 /// The form that opens by itself is free until the user changes it.
 async fn first_form(shown: &Shown, client: &Client, cx: &mut AsyncApp) {
     let name = |text: &str| WindowAction::SetDraft(Field::Name(text.into()));
@@ -921,6 +1123,7 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     act(shown, cx, |app, window, cx| {
         *app = Launcher::new(app.coordinator.clone(), app.client.last_play(), window, cx);
     });
+    pause(cx).await;
     let limited = Grants {
         window: true,
         instances: Instances::Only(vec![2]),
@@ -954,7 +1157,11 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     expect(Show(View::Accounts), Ok(()), cx).await;
     let ask = AskAccount(AccountQuestion::Rename(1));
     expect(ask, denied, cx).await;
+    expect(Show(View::Settings), Ok(()), cx).await;
+    expect(maximum("4096"), Ok(()), cx).await;
     expect(Show(View::Home), Ok(()), cx).await;
+    expect(AnswerLeave(LeaveAnswer::Save), denied, cx).await;
+    expect(AnswerLeave(LeaveAnswer::Discard), Ok(()), cx).await;
     expect(OpenVersions, denied, cx).await;
     expect(DiscardDraft, Ok(()), cx).await;
     // With the results already there, no search starts.
@@ -975,6 +1182,23 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     expect(RetryTask(failed.unwrap().id), hidden, cx).await;
     assert!(limited.tasks().is_empty());
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+    // Editing alone does not reach the memory or the options.
+    let editor = Grants {
+        java: false,
+        ..Grants::owner()
+    };
+    let editor = coordinator.client("editor", editor);
+    for (action, expected) in [
+        (OpenDraft(Some(2)), Ok(())),
+        (SetDraft(Field::OwnMemory(true)), Ok(())),
+        (Show(View::Home), Ok(())),
+        (AnswerLeave(LeaveAnswer::Save), denied),
+        (AnswerLeave(LeaveAnswer::Discard), Ok(())),
+    ] {
+        let label = format!("{action:?}");
+        let done = run(shown, Some(&editor), action, cx).await;
+        assert_eq!(done, expected, "{label}");
+    }
 }
 
 async fn closing(first: Shown, fake: &Fake, client: &Client, cx: &mut AsyncApp) {
@@ -1131,6 +1355,7 @@ fn both_clients_use_the_same_window_actions() {
         cards(&first, &fake, cx).await;
         screens(&first, &fake, [&client, &other], cx).await;
         accounts(&first, &fake, [&client, &other], cx).await;
+        settings(&first, &fake, [&client, &other], cx).await;
         forms(&first, &fake, [&client, &other], cx).await;
         permissions(&first, &shared, cx).await;
         closing(first, &fake, &client, cx).await;
