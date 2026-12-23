@@ -158,10 +158,10 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         !matches!(app.library, LibraryState::Loading)
     })
     .await;
-    view.read_with(cx, |app, _| {
+    view.read_with(cx, |app, cx| {
         assert!(matches!(&app.library, LibraryState::Failed(e) if e == "no library"));
         assert!(app.form.is_none());
-        assert!(app.can_retry(&app.client.tasks()[0].work));
+        assert!(app.can_retry(&app.client.tasks()[0].work, cx));
     });
 
     let root = std::env::temp_dir().join(format!("launcher-window-{}", std::process::id()));
@@ -239,12 +239,16 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         name.update(cx, |input, cx| input.set_value("Mine", window, cx));
         app.save(window, cx);
     });
-    until(window, view, cx, |app| app.form.is_none()).await;
-    view.read_with(cx, |app, _| {
-        assert_eq!((ids(app), app.items[1].name.as_str()), (vec![2, 1], "Mine"));
+    until(window, view, cx, |app| app.items[1].name == "Mine").await;
+    act(window, view, cx, |app, window, cx| {
+        // The screen stays, and B is still the active instance.
+        assert_eq!(ids(app), [2, 1]);
+        let form = app.form.as_ref().unwrap();
+        assert!(form.untouched(cx) && form.item.as_ref() == Some(&app.items[1]));
+        app.act(WindowAction::Show(View::Home), window, cx);
         assert!(app.form.is_none());
+        app.client.select_instance(1).unwrap();
     });
-    act(window, view, cx, |app, _, cx| app.select(1, cx));
     until(window, view, cx, |app| ids(app) == [1, 2]).await;
 
     let mut unsupported = draft("Old");
@@ -381,7 +385,7 @@ fn keyboard_and_retry_guards() {
                         assert!(app.ready());
                         app.items = vec![Instance::validated(1, "A", "Player").unwrap()];
                         app.act(WindowAction::OpenDraft(None), window, cx);
-                        assert!(!app.can_retry(&retry));
+                        assert!(!app.can_retry(&retry, cx));
                         let name = app.form.as_ref().unwrap().name.clone();
                         name.update(cx, |input, cx| input.focus(window, cx));
                     })
@@ -391,7 +395,7 @@ fn keyboard_and_retry_guards() {
 
             view.update(cx, |app, cx| {
                 app.form = None;
-                assert!(app.can_retry(&retry));
+                assert!(app.can_retry(&retry, cx));
                 cx.notify();
             });
             settle(window, cx).await;

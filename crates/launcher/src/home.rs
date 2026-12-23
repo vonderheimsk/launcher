@@ -1,6 +1,6 @@
 use super::*;
-use gpui::Div;
-use launcher_core::coordinator::{Layout, View};
+use gpui::{Div, Role, Stateful};
+use launcher_core::coordinator::Layout;
 
 pub(super) fn icon(code: &'static str) -> Div {
     div()
@@ -9,7 +9,7 @@ pub(super) fn icon(code: &'static str) -> Div {
         .child(code)
 }
 
-fn art(item: &Instance) -> Div {
+pub(super) fn art(item: &Instance) -> Div {
     div()
         .overflow_hidden()
         .rounded_md()
@@ -121,21 +121,28 @@ impl Launcher {
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(name.clone()).build(w, cx)
                             })
-                            .when(!selected && self.job.is_none(), |el| {
-                                el.cursor_pointer()
-                                    .hover(|el| el.border_color(rgb(MUTED)))
-                                    .on_click(cx.listener(move |app, _, _, cx| app.select(id, cx)))
-                            })
+                            .tab_index(0)
+                            .role(Role::Button)
+                            .aria_label(item.name.clone())
+                            .cursor_pointer()
+                            .when(!selected, |el| el.hover(|el| el.border_color(rgb(MUTED))))
+                            .focus_visible(|el| el.border_color(rgb(0xffffff)))
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                app.act(WindowAction::OpenDraft(Some(id)), w, cx)
+                            }))
                     })),
             )
     }
 
-    fn actions(&self, item: &Instance, featured: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn play_button(
+        &self,
+        item: &Instance,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
         let busy = self.job.is_some();
         let active = self.playing == Some(item.id);
         let launch = item.clone();
-        let instance = item.id;
-        let id = instance as usize;
         let label = if !item.config.playable() {
             i18n::UNSUPPORTED
         } else if active {
@@ -147,36 +154,37 @@ impl Launcher {
         } else {
             i18n::PLAY
         };
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new((if featured { "jump" } else { "play" }, id))
-                    .primary()
-                    .disabled(busy || !item.config.playable())
-                    .when(!featured && !self.list_view, |b| b.flex_1())
-                    .when(featured, |b| b.min_w(px(100.)))
-                    .child(icon("\u{e768}").text_size(px(13.)))
-                    .child(label)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let client = app.client.clone();
-                        let _ = app.start(&client, &launch, cx);
-                    })),
-            )
-            .child(
-                Button::new((if featured { "customize" } else { "edit" }, id))
-                    .disabled(busy)
-                    .tooltip(i18n::EDIT_INSTANCE)
-                    .child(icon("\u{e70f}"))
-                    .on_click(cx.listener(move |app, _, w, cx| {
-                        app.act(WindowAction::OpenDraft(Some(instance)), w, cx)
-                    })),
-            )
+        Button::new((id, item.id as usize))
+            .primary()
+            .disabled(busy || !item.config.playable() || self.unsaved(item.id, cx))
+            .child(icon("\u{e768}").text_size(px(13.)))
+            .child(label)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let client = app.client.clone();
+                let _ = app.start(&client, &launch, cx);
+            }))
     }
 
-    fn entry(&self, item: &Instance, featured: bool, width: f32, cx: &mut Context<Self>) -> Div {
+    fn entry(
+        &self,
+        item: &Instance,
+        featured: bool,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = item.id;
         let row = featured || self.list_view;
         let side = if featured { 64. } else { 48. };
         div()
+            .id((if featured { "featured" } else { "card" }, id as usize))
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(item.name.clone())
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |app, _, w, cx| app.act(WindowAction::OpenDraft(Some(id)), w, cx)),
+            )
+            .focus_visible(|el| el.border_color(rgb(MINT)))
             .flex()
             .gap_3()
             .p_3()
@@ -212,7 +220,17 @@ impl Launcher {
                             .child(i18n::instance_details(item.config.label(), &item.player)),
                     ),
             )
-            .child(self.actions(item, featured, cx))
+            .child(
+                // A click on a disabled Play must not open the card.
+                h_flex()
+                    .id("play-area")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        self.play_button(item, if featured { "jump" } else { "play" }, cx)
+                            .when(!row, |b| b.flex_1())
+                            .when(featured, |b| b.min_w(px(100.))),
+                    ),
+            )
     }
 
     pub(super) fn library(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

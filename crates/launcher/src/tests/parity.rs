@@ -6,9 +6,10 @@ use crate::closing::{
 use launcher_core::{
     catalog::{Category, Listing, Loader, Page, Query, Source, SourceError},
     coordinator::{
-        CatalogFilter, Done, Layout, Permission, Providers, Side, Turn, VersionFilter, View,
+        CatalogFilter, Done, Instances, Layout, Permission, Providers, Side, Turn, VersionFilter,
         WindowArea,
     },
+    library::{Store, Target},
     play::{Games, Session},
 };
 use std::sync::mpsc::channel;
@@ -18,6 +19,9 @@ use std::sync::mpsc::channel;
 struct Fake {
     hold_search: Arc<AtomicBool>,
     hold_check: Arc<AtomicBool>,
+    hold_game: Arc<AtomicBool>,
+    /// The second instance disappears from the library.
+    hide: Arc<AtomicBool>,
 }
 
 fn hold(flag: &AtomicBool) {
@@ -72,18 +76,56 @@ impl Versions for Fake {
 }
 
 impl Games for Fake {
-    fn play(&self, _: &Instance, _: &Session) -> Result<(), Stop> {
+    fn play(&self, _: &Instance, session: &Session) -> Result<(), Stop> {
+        if self.hold_game.load(Ordering::Relaxed) {
+            assert!(session.launch());
+            session.report(Progress::Running);
+            hold(&self.hold_game);
+            return Ok(());
+        }
         Err(Stop::Failed("no game".into()))
+    }
+}
+
+struct Hiding(LibraryStore, Arc<AtomicBool>);
+
+impl Hiding {
+    fn hides(&self, id: i64) -> bool {
+        id == 2 && self.1.load(Ordering::Relaxed)
+    }
+}
+
+impl Store for Hiding {
+    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+        let mut items = self.0.load(only)?;
+        items.retain(|item| !self.hides(item.id));
+        Ok(items)
+    }
+    fn create(&self, draft: &Draft, select: bool) -> Result<Instance, String> {
+        self.0.create(draft, select)
+    }
+    fn edit(&self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
+        if self.hides(target.instance) {
+            return Err(Stop::Failed(i18n::INSTANCE_MISSING.into()));
+        }
+        self.0.edit(target, draft)
+    }
+    fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop> {
+        self.0.resolve(target, select)
+    }
+    fn select(&self, instance: i64) -> Result<(), String> {
+        self.0.select(instance)
     }
 }
 
 fn describe(app: &Launcher, cx: &gpui::App) -> String {
     let form = app.form.as_ref().map(|form| {
         let (name, player) = (form.name.read(cx).value(), form.player.read(cx).value());
-        let target = form.target.map(|target| target.instance);
+        let target = form.item.as_ref().map(|item| item.id);
         let label = form.config.label();
         let (saving, stale) = (form.saving, form.stale);
-        format!("{name} {player} {label} {target:?} {saving} {stale}")
+        let (refused, asks) = (&form.refused, app.asks_to_leave());
+        format!("{name} {player} {label} {target:?} {saving} {stale} {refused:?} {asks}")
     });
     let library = app.search.read(cx).value();
     let (discover, versions) = (app.discover.describe(cx), app.versions.describe(cx));
@@ -135,15 +177,52 @@ fn session() -> Vec<Step> {
         no(DiscardDraft),
         no(name("B")),
         no(OpenVersions),
+        no(AnswerLeave(LeaveAnswer::Back)),
         Do(OpenDraft(Some(9)), Err(MissingProject)),
         ok(OpenDraft(Some(1))),
         no(OpenVersions),
         no(pack(true)),
+        no(DiscardDraft),
+        ok(Show(View::Home)),
+        ok(OpenDraft(Some(2))),
+        ok(OpenDraft(Some(1))),
         ok(name("B")),
         no(ReloadDraft),
+        no(AnswerLeave(LeaveAnswer::Save)),
+        Do(OpenDraft(Some(9)), Err(MissingProject)),
+        ok(Show(View::Home)),
+        no(name("C")),
+        no(DiscardDraft),
+        no(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Back)),
+        ok(OpenDraft(Some(2))),
+        ok(AnswerLeave(LeaveAnswer::Discard)),
+        ok(OpenDraft(Some(1))),
+        ok(name("B")),
+        ok(OpenDraft(None)),
+        ok(AnswerLeave(LeaveAnswer::Back)),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(OpenDraft(Some(1))),
+        ok(name("Second")),
+        ok(Show(View::Home)),
+        // The name is taken, so the screen stays.
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(name("A")),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(OpenDraft(Some(1))),
+        ok(name("B")),
         Outdate,
+        no(DiscardDraft),
+        ok(Show(View::Home)),
+        no(AnswerLeave(LeaveAnswer::Save)),
+        ok(AnswerLeave(LeaveAnswer::Back)),
         ok(ReloadDraft),
+        no(DiscardDraft),
+        ok(name("B")),
         ok(DiscardDraft),
+        ok(Show(View::Home)),
         ok(OpenDraft(None)),
         ok(SetDraft(Field::Player("Someone".into()))),
         ok(pack(true)),
@@ -229,7 +308,14 @@ async fn run(
         }
     };
     pause(cx).await;
+    while shown.1.read_with(cx, saving) {
+        pause(cx).await;
+    }
     done
+}
+
+fn saving(app: &Launcher, _: &gpui::App) -> bool {
+    app.form.as_ref().is_some_and(|form| form.saving)
 }
 
 async fn play_session(
@@ -251,7 +337,13 @@ async fn play_session(
             Step::Do(action, expected) => {
                 let entry = action.id().to_string();
                 let label = format!("{action:?}");
+                let saves = action == WindowAction::AnswerLeave(LeaveAnswer::Save);
                 assert_eq!(run(shown, client, action, cx).await, expected, "{label}");
+                if saves && expected.is_ok() {
+                    let edits = |t: &launcher_core::tasks::Task| t.work == Work::EditInstance(1);
+                    let edit = owner.tasks().into_iter().rfind(edits).unwrap();
+                    assert_eq!(edit.caller, client.map_or("window", |_| "test"));
+                }
                 entry
             }
             Step::Retry(of) => {
@@ -270,7 +362,7 @@ async fn play_session(
                 "task.retry".into()
             }
             Step::Outdate => {
-                let item = owner.library().unwrap()[0].clone();
+                let item = named(owner, 1);
                 let player = if item.player == "First" {
                     "Other"
                 } else {
@@ -304,6 +396,256 @@ async fn play_session(
         log.push(format!("{entry}: {state} {opened}"));
     }
     log
+}
+
+fn named(owner: &Client, id: i64) -> Instance {
+    let mut items = owner.library().unwrap().into_iter();
+    items.find(|item| item.id == id).unwrap()
+}
+
+async fn edit(owner: &Client, id: i64, name: &str) {
+    let item = named(owner, id);
+    let draft = Draft {
+        name: name.into(),
+        player: item.player.clone(),
+        config: item.config.clone(),
+    };
+    let edit = owner.edit_instance(item.target(), draft).unwrap();
+    edit.reply.await.unwrap();
+}
+
+fn click(shown: &Shown, x: f32, y: f32, cx: &mut AsyncApp) {
+    let position = gpui::point(px(x), px(y));
+    let button = gpui::MouseButton::Left;
+    let down = gpui::MouseDownEvent {
+        position,
+        button,
+        click_count: 1,
+        ..Default::default()
+    };
+    let up = gpui::MouseUpEvent {
+        position,
+        button,
+        click_count: 1,
+        ..Default::default()
+    };
+    let send = |_, window: &mut Window, cx: &mut gpui::App| {
+        window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+    };
+    shown.0.update(cx, send).unwrap();
+}
+
+/// The mouse and the keyboard on the cards and shortcuts of a 1060×700 window.
+async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
+    use WindowAction::*;
+    assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+    settle(shown.0, cx).await;
+    let open = |cx: &mut AsyncApp| {
+        shown.1.read_with(cx, |app, _| {
+            let form = app.form.as_ref();
+            form.map(|form| form.item.as_ref().unwrap().id)
+        })
+    };
+    let ids = shown.1.read_with(cx, |app, _| {
+        app.items.iter().map(|item| item.id).collect::<Vec<_>>()
+    });
+    let play = (974., 173.);
+    for (x, y, id) in [(500., 173., ids[0]), (34., 222., ids[1])] {
+        click(shown, x, y, cx);
+        assert_eq!(open(cx), Some(id));
+        assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+        settle(shown.0, cx).await;
+    }
+    // Play starts the game and does not open the screen, also while it is off.
+    fake.hold_game.store(true, Ordering::Relaxed);
+    click(shown, play.0, play.1, cx);
+    pause(cx).await;
+    assert!(shown.1.read_with(cx, |app, _| app.playing == Some(ids[0])));
+    settle(shown.0, cx).await;
+    click(shown, play.0, play.1, cx);
+    assert_eq!(open(cx), None);
+    fake.hold_game.store(false, Ordering::Relaxed);
+    pause(cx).await;
+
+    // Tab reaches the first shortcut after Home, Discover and the tasks, then the cards.
+    act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
+    settle(shown.0, cx).await;
+    for _ in 0..4 {
+        press(shown.0, "tab", cx).await;
+    }
+    enter(shown, cx);
+    assert_eq!(open(cx), Some(ids[0]));
+    assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+    act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
+    settle(shown.0, cx).await;
+    for _ in 0..6 {
+        press(shown.0, "tab", cx).await;
+    }
+    enter(shown, cx);
+    assert_eq!(open(cx), Some(ids[0]));
+    assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+}
+
+fn enter(shown: &Shown, cx: &mut AsyncApp) {
+    let send = |_, window: &mut Window, cx: &mut gpui::App| {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        window.dispatch_keystroke(keystroke.clone(), cx);
+        let up = gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke });
+        window.dispatch_event(up, cx);
+    };
+    shown.0.update(cx, send).unwrap();
+}
+
+/// The instance screen: who owns a change, the instance in use, changed and missing ones.
+async fn screens(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut AsyncApp) {
+    use WindowAction::*;
+    let [client, other] = clients;
+    let owner = shown.1.read_with(cx, |app, _| app.client.clone());
+    let name = |text: &str| SetDraft(Field::Name(text.into()));
+    let answer = AnswerLeave;
+    let in_use = Err(Refusal::FormInUse);
+    let active = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.items[0].id);
+    let typed = |cx: &mut AsyncApp| {
+        shown.1.read_with(cx, |app, cx| {
+            let form = app.form.as_ref();
+            form.map(|form| form.name.read(cx).value().to_string())
+        })
+    };
+    let go = async |by: Option<&Client>, action: WindowAction, cx: &mut AsyncApp| {
+        let label = format!("{action:?}");
+        assert_eq!(run(shown, by, action, cx).await, Ok(()), "{label}");
+    };
+
+    // Opening and saving the second instance keeps the first one active.
+    assert_eq!(active(cx), 1);
+    go(None, OpenDraft(Some(2)), cx).await;
+    go(None, name("Two"), cx).await;
+    act(shown, cx, |app, window, cx| {
+        let item = app.form.as_ref().unwrap().item.clone().unwrap();
+        let client = app.client.clone();
+        let played = app.start(&client, &item, cx);
+        assert_eq!(played, Err(Refusal::Unavailable));
+        app.save(window, cx);
+    });
+    pause(cx).await;
+    assert_eq!((active(cx), named(&owner, 2).name), (1, "Two".into()));
+    assert_eq!(typed(cx).unwrap(), "Two");
+
+    // Play reaches the instance on screen, which cannot change meanwhile.
+    fake.hold_game.store(true, Ordering::Relaxed);
+    act(shown, cx, |app, _, cx| {
+        let item = app.form.as_ref().unwrap().item.clone().unwrap();
+        app.start(&app.client.clone(), &item, cx).unwrap();
+    });
+    pause(cx).await;
+    assert_eq!(active(cx), 2);
+    let running = |cx: &mut AsyncApp| {
+        shown.1.read_with(cx, |app, _| {
+            assert!(app.running && app.playing == Some(2));
+            assert_eq!(app.message, i18n::GAME_RUNNING);
+            assert_ne!(app.task_counts().0, i18n::NO_TASKS);
+        })
+    };
+    running(cx);
+    let two = named(&owner, 2);
+    for by in [None, Some(client)] {
+        let set = run(shown, by, name("X"), cx).await;
+        assert_eq!(set, Err(Refusal::InUse));
+        let draft = Draft {
+            name: "X".into(),
+            player: two.player.clone(),
+            config: two.config.clone(),
+        };
+        let direct = by.unwrap_or(&owner).edit_instance(two.target(), draft);
+        assert_eq!(direct.err(), Some(Refusal::InUse));
+        let new = run(shown, by, OpenDraft(None), cx).await;
+        assert_eq!(new, Err(Refusal::Unavailable));
+        go(by, OpenDraft(Some(1)), cx).await;
+        go(by, name("One"), cx).await;
+        go(by, OpenDraft(Some(2)), cx).await;
+        go(by, answer(LeaveAnswer::Save), cx).await;
+        assert_eq!(named(&owner, 1).name, "One");
+        assert_eq!(typed(cx).unwrap(), "Two");
+        edit(&owner, 1, "A").await;
+        running(cx);
+    }
+    fake.hold_game.store(false, Ordering::Relaxed);
+    pause(cx).await;
+
+    // A change made elsewhere shows while nothing is typed.
+    go(None, OpenDraft(Some(1)), cx).await;
+    edit(&owner, 1, "Theirs").await;
+    pause(cx).await;
+    assert_eq!(typed(cx).unwrap(), "Theirs");
+    edit(&owner, 1, "A").await;
+
+    // An untouched screen belongs to nobody. A change belongs to whoever made it.
+    go(Some(client), Show(View::Home), cx).await;
+    go(Some(client), OpenDraft(Some(1)), cx).await;
+    type_in(shown, "x", cx).await;
+    let refused = async |by: &Client, cx: &mut AsyncApp| {
+        let before = seen(shown, cx);
+        for action in [
+            name("Y"),
+            DiscardDraft,
+            Show(View::Home),
+            OpenDraft(Some(2)),
+            OpenDraft(None),
+            CloseWindow,
+        ] {
+            let label = format!("{action:?}");
+            assert_eq!(run(shown, Some(by), action, cx).await, in_use, "{label}");
+            assert_eq!(seen(shown, cx), before, "{label}");
+        }
+    };
+    refused(client, cx).await;
+    go(None, Show(View::Home), cx).await;
+    for reply in [LeaveAnswer::Save, LeaveAnswer::Discard, LeaveAnswer::Back] {
+        let done = run(shown, Some(client), answer(reply), cx).await;
+        assert_eq!(done, in_use);
+    }
+    press(shown.0, "escape", cx).await;
+    assert!(!shown.1.read_with(cx, |app, _| app.asks_to_leave()));
+    go(None, DiscardDraft, cx).await;
+    go(Some(client), name("Mine"), cx).await;
+    refused(other, cx).await;
+    go(Some(client), CloseWindow, cx).await;
+    assert!(shown.1.read_with(cx, |app, _| app.asks_to_leave()));
+    go(None, answer(LeaveAnswer::Back), cx).await;
+    go(Some(client), DiscardDraft, cx).await;
+
+    // The second instance disappears.
+    let hide = async |hidden: bool, cx: &mut AsyncApp| {
+        fake.hide.store(hidden, Ordering::Relaxed);
+        owner.load_library().unwrap().reply.await.unwrap();
+        pause(cx).await;
+    };
+    let missing = |cx: &mut AsyncApp| {
+        shown.1.read_with(cx, |app, _| {
+            assert!(app.form.is_none() && app.error);
+            assert_eq!(app.message, i18n::INSTANCE_MISSING);
+        })
+    };
+    go(None, OpenDraft(Some(2)), cx).await;
+    hide(true, cx).await;
+    missing(cx);
+    let open = run(shown, None, OpenDraft(Some(2)), cx).await;
+    assert_eq!(open, Err(Refusal::MissingProject));
+    hide(false, cx).await;
+    go(None, OpenDraft(Some(2)), cx).await;
+    go(None, name("Kept"), cx).await;
+    hide(true, cx).await;
+    act(shown, cx, |app, window, cx| app.save(window, cx));
+    pause(cx).await;
+    shown.1.read_with(cx, |app, _| {
+        let refused = app.form.as_ref().unwrap().refused.as_deref();
+        assert_eq!(refused, Some(i18n::INSTANCE_MISSING));
+    });
+    assert_eq!(typed(cx).unwrap(), "Kept");
+    go(None, DiscardDraft, cx).await;
+    missing(cx);
+    hide(false, cx).await;
 }
 
 #[derive(Default)]
@@ -420,6 +762,7 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     });
     let limited = Grants {
         window: true,
+        instances: Instances::Only(vec![2]),
         ..Grants::default()
     };
     let limited = coordinator.client("limited", limited);
@@ -436,6 +779,13 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     let discover = || Show(View::Discover);
     expect(discover(), denied, cx).await;
     expect(OpenDraft(Some(1)), denied, cx).await;
+    // It may change the text on screen, but not save it.
+    expect(OpenDraft(Some(2)), Ok(()), cx).await;
+    expect(SetDraft(Field::Name("X".into())), Ok(()), cx).await;
+    expect(discover(), denied, cx).await;
+    expect(Show(View::Home), Ok(()), cx).await;
+    expect(AnswerLeave(LeaveAnswer::Save), denied, cx).await;
+    expect(AnswerLeave(LeaveAnswer::Discard), Ok(()), cx).await;
     expect(OpenDraft(None), Ok(()), cx).await;
     expect(OpenVersions, denied, cx).await;
     expect(DiscardDraft, Ok(()), cx).await;
@@ -467,6 +817,25 @@ async fn closing(first: Shown, fake: &Fake, client: &Client, cx: &mut AsyncApp) 
         *app = Launcher::new(app.coordinator.clone(), app.client.last_play(), window, cx);
     });
     assert_eq!(run(&first, None, show, cx).await, Ok(()));
+    // An unsaved change is answered before the work.
+    let changed = SetDraft(Field::Name("Closed".into()));
+    let save = AnswerLeave(LeaveAnswer::Save);
+    for action in [
+        Show(View::Home),
+        OpenDraft(Some(1)),
+        changed,
+        CloseWindow,
+        save,
+    ] {
+        assert_eq!(run(&first, None, action, cx).await, Ok(()));
+    }
+    first.1.read_with(cx, |app, cx| {
+        assert!(app.closing == Some(Closing::Asking));
+        assert!(app.form.as_ref().unwrap().untouched(cx));
+    });
+    assert_eq!(named(client, 1).name, "Closed");
+    let back = AnswerClose(CloseAnswer::Back);
+    assert_eq!(run(&first, None, back, cx).await, Ok(()));
     assert_eq!(run(&first, Some(client), CloseWindow, cx).await, Ok(()));
     let asking = |cx: &mut AsyncApp| {
         let asking = Some(Closing::Asking);
@@ -530,7 +899,7 @@ fn host(name: &str, test: impl AsyncFnOnce(Coordinator, Fake, &mut AsyncApp) + '
             fake.clone(),
             fake.clone(),
             NoProjectReader,
-            LibraryStore::new(Ok(data)),
+            Hiding(LibraryStore::new(Ok(data)), fake.hide.clone()),
             fake.clone(),
             LIMITS,
             Box::new(|job| drop(std::thread::spawn(job))),
@@ -565,6 +934,18 @@ fn both_clients_use_the_same_window_actions() {
         };
         let created = client.create_instance("a", draft).unwrap();
         created.reply.await.unwrap();
+        let maker = Grants {
+            create: true,
+            ..Grants::default()
+        };
+        let draft = Draft {
+            name: "Second".into(),
+            player: "Second".into(),
+            config: Configuration::reference(false),
+        };
+        let maker = shared.client("maker", maker);
+        let created = maker.create_instance("b", draft).unwrap();
+        created.reply.await.unwrap();
         let user = play_session(&first, None, &owner, cx).await;
         let second = play_session(&first, Some(&client), &owner, cx).await;
         for (user, second) in user.iter().zip(&second) {
@@ -575,6 +956,8 @@ fn both_clients_use_the_same_window_actions() {
                 .any(|s| s.ends_with("https://modrinth.com/mod/mod-a"))
         );
 
+        cards(&first, &fake, cx).await;
+        screens(&first, &fake, [&client, &other], cx).await;
         forms(&first, &fake, [&client, &other], cx).await;
         permissions(&first, &shared, cx).await;
         closing(first, &fake, &client, cx).await;

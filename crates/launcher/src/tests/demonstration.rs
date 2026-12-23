@@ -5,8 +5,8 @@ use crate::closing::{
 };
 use launcher_core::{
     catalog::{Listing, Page, Query, Source, SourceError},
-    coordinator::{Permission, Providers, Scope, Search, Sources, View},
-    library::{Revision, Store},
+    coordinator::{Permission, Providers, Scope, Search, Sources},
+    library::{Revision, Store, Target},
     play::{Games, Session},
     tasks::Task,
 };
@@ -354,7 +354,7 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
         settle(first.0, cx).await;
         assert_eq!(summary(&first, cx), waiting);
     }
-    act(&first, cx, |app, _, cx| app.select(1, cx));
+    owner.select_instance(1).unwrap();
     until(first.0, &first.1, cx, |app| app.items[0].id == 1).await;
     trace.note(2, "window", "game.play", &place(played), &waiting);
     for id in ["1.19", "1.18", "1.17"] {
@@ -373,7 +373,7 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
     let games = vec![(played.instance, played.revision)];
     assert_eq!(*world.0.games.lock().unwrap(), games);
     let effect = "the game opened with the requested instance and revision";
-    trace.note(2, "window", "library.select", "1", effect);
+    trace.note(2, "owner", "library.select", "1", effect);
 
     // 3
     world.hold("1.16");

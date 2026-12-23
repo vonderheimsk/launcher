@@ -282,14 +282,7 @@ impl Launcher {
                 Some(i18n::CANCEL_AND_CLOSE),
             ),
         };
-        let panel = v_flex()
-            .w(px(420.))
-            .p_6()
-            .gap_4()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .rounded_xl();
+        let panel = v_flex();
         let panel = match closing {
             Closing::Leaving { cancel: false } => return None,
             Closing::Leaving { cancel: true } => panel.child(heading(i18n::CANCELING)),
@@ -318,15 +311,28 @@ impl Launcher {
                         )),
                 ),
         };
-        let cover = div()
+        Some(self.dialog(panel))
+    }
+
+    /// Over the whole window, which waits for the answer.
+    pub(super) fn dialog(&self, content: Div) -> Div {
+        let panel = content
+            .w(px(420.))
+            .p_6()
+            .gap_4()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .rounded_xl();
+        div()
             .occlude()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099));
-        Some(cover.child(panel.focus_trap("close-dialog", &self.close_focus)))
+            .bg(rgba(0x00000099))
+            .child(panel.focus_trap("close-dialog", &self.close_focus))
     }
 }
 

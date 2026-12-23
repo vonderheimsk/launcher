@@ -9,11 +9,13 @@ use crate::versions::Kind;
 pub enum WindowAction {
     FilterLibrary(String),
     ArrangeLibrary(Layout),
-    /// `None` starts a new instance.
+    /// Opens the screen of an instance. `None` starts a new one.
     OpenDraft(Option<i64>),
     SetDraft(Field),
     ReloadDraft,
     DiscardDraft,
+    /// For the question about an unsaved change.
+    AnswerLeave(LeaveAnswer),
     Show(View),
     OpenVersions,
     CloseVersions,
@@ -98,6 +100,13 @@ pub enum CloseAnswer {
     Back,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaveAnswer {
+    Save,
+    Discard,
+    Back,
+}
+
 /// The whole window, with its frame, in pixels at 100% scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowArea {
@@ -116,6 +125,7 @@ impl WindowAction {
             Self::SetDraft(_) => "draft.set",
             Self::ReloadDraft => "draft.reload",
             Self::DiscardDraft => "draft.discard",
+            Self::AnswerLeave(_) => "draft.leave.answer",
             Self::Show(_) => "view.show",
             Self::OpenVersions => "versions.open",
             Self::CloseVersions => "versions.back",
@@ -145,6 +155,7 @@ impl WindowAction {
         grants.window
             && match self {
                 Self::OpenDraft(Some(id)) => grants.instance(*id),
+                Self::AnswerLeave(LeaveAnswer::Save) => grants.edit,
                 Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
                     grants.search
                 }

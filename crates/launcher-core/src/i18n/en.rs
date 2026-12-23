@@ -18,7 +18,6 @@ pub const PACK_LOADER: &str = "NeoForge 21.1.172";
 pub const PACK_MOD: &str = "Waystones 21.1.15";
 pub const PACK_DEPENDENCY: &str = "Requires Balm 21.0.44 (selected)";
 pub const PACK_ORIGIN: &str = "CurseForge via Curse Maven. Play installs this pack.";
-pub const EDIT_INSTANCE: &str = "Edit instance";
 pub const FIRST_INSTANCE: &str = "Your first instance";
 pub const NEW_INSTANCE: &str = "New instance";
 pub const SWITCH_VANILLA: &str = "Switch to Vanilla";
@@ -30,6 +29,14 @@ pub const CANCEL: &str = "Cancel";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
 pub const SAVE: &str = "Save changes";
+pub const DISCARD: &str = "Discard";
+pub const UNSAVED_TITLE: &str = "Save your changes?";
+pub fn unsaved_text(name: impl Display) -> String {
+    format!("{name} has changes that are not saved.")
+}
+pub const SAVE_NOW: &str = "Save";
+pub const SAVE_TO_PLAY: &str = "Save or discard your changes to play.";
+pub const NICKNAME_HINT: &str = "3–16 characters (A–Z, a–z, 0–9, _)";
 pub const CONFIRM_PACK: &str = "Confirm pack";
 pub const CREATE: &str = "Create instance";
 pub const CLOSE_TITLE: &str = "Close the launcher?";
@@ -161,6 +168,8 @@ pub fn with_loader(version: impl Display, family: impl Display, build: impl Disp
 pub const LIBRARY_BUSY: &str =
     "Another launcher process is using the library. Wait for it to finish, then retry.";
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
+pub const INSTANCE_IN_USE: &str =
+    "This instance is being prepared or played. Edit it when that ends.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
 pub const STALE_INSTANCE: &str =
     "This instance changed since you opened it. Review the current version and try again.";

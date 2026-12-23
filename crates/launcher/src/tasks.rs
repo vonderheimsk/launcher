@@ -203,7 +203,7 @@ impl Launcher {
     fn task_row(&self, task: Task, cx: &mut Context<Self>) -> Div {
         let id = task.id;
         let (label, color) = status(&task);
-        let retry = matches!(task.state, State::Failed(_)) && self.can_retry(&task.work);
+        let retry = matches!(task.state, State::Failed(_)) && self.can_retry(&task.work, cx);
         v_flex()
             .flex_shrink_0()
             .gap_1()
@@ -257,7 +257,7 @@ impl Launcher {
             )
     }
 
-    pub(super) fn can_retry(&self, work: &Work) -> bool {
+    pub(super) fn can_retry(&self, work: &Work, cx: &gpui::App) -> bool {
         match work {
             Work::Search { .. } => self.discover.can_retry(work),
             Work::LoadVersions => self.versions.can_load(),
@@ -271,7 +271,8 @@ impl Launcher {
             | Work::ResolveInstance(_) => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.job.is_none()
-                    && self.form.is_none()
+                    && self.form.as_ref().is_none_or(|form| form.item.is_some())
+                    && !self.unsaved(*instance, cx)
                     && self
                         .items
                         .iter()
@@ -291,13 +292,13 @@ impl Launcher {
         let task = by.tasks().into_iter().find(|task| task.id == id);
         let failed = task.filter(|task| matches!(task.state, State::Failed(_)));
         let work = failed.map(|task| task.work);
-        let work = work.filter(|work| self.can_retry(work));
+        let work = work.filter(|work| self.can_retry(work, cx));
         match work.ok_or(Refusal::Unavailable)? {
             Work::Search { source, .. } => self.retry_search(by, source, cx),
             Work::LoadVersions => self.load_versions(by, Priority::Explicit, cx),
             Work::LoadLibrary(_) => self.load_library(by, window, cx),
             Work::CheckVersion(id) => {
-                self.form_for(by)?;
+                self.form_for(by, cx)?;
                 self.discover.open = false;
                 self.check_selection(by, id, window, cx)
             }

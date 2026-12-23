@@ -1,7 +1,5 @@
 use super::*;
-use launcher_core::coordinator::{
-    CloseAnswer, Done, Field, Layout, Permission, Side, View, WindowArea,
-};
+use launcher_core::coordinator::{CloseAnswer, Done, Field, Layout, Permission, Side, WindowArea};
 use launcher_platform::window::{Area, normal, place, restore};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -32,7 +30,8 @@ impl Launcher {
         let order = self.client.order(action);
         let done = order.run(|by, action| self.perform(by, action, window, cx));
         // The others either show their reason in place or come from a control that is gone.
-        if let Err(refusal @ (Refusal::MissingProject | Refusal::NotListed)) = done {
+        if let Err(refusal @ (Refusal::MissingProject | Refusal::NotListed | Refusal::InUse)) = done
+        {
             self.fail(refusal.message().into());
         }
         cx.notify();
@@ -57,11 +56,13 @@ impl Launcher {
                 | Restore
                 | SetBounds(_)
         );
-        if self.closing.is_some() && !frame {
+        let asked = self.leaving.is_some() && !matches!(action, AnswerLeave(_));
+        if !frame && (self.closing.is_some() || asked) {
             return Err(Refusal::Unavailable);
         }
         // The screen may be a moment behind.
         self.sync();
+        self.refresh_screen(window, cx);
         match action {
             FilterLibrary(text) => set_text(&self.search, text, window, cx),
             ArrangeLibrary(layout) => self.list_view = layout == Layout::List,
@@ -72,15 +73,23 @@ impl Launcher {
                 if self.items.is_empty() {
                     return Err(Refusal::Unavailable);
                 }
-                self.form_for(by)?;
+                let form = self.form_for(by, cx)?;
+                if form.item.is_some() {
+                    if form.stale || !form.changed(cx) {
+                        return Err(Refusal::Unavailable);
+                    }
+                    self.restore_screen(window, cx);
+                    return Ok(());
+                }
                 self.leave_versions();
                 self.form = None;
-                self.message.clear();
+                self.clear_message();
             }
-            Show(view) => return self.show_view(by, view == View::Discover, cx),
+            AnswerLeave(answer) => return self.answer_leave(by, answer, window, cx),
+            Show(view) => return self.show_view(by, view, window, cx),
             OpenVersions => return self.open_versions(by, cx),
             CloseVersions => {
-                self.release_check(by)?;
+                self.release_check(by, cx)?;
                 self.versions.open = false;
             }
             LoadVersions => return self.refresh_versions(by, cx),
@@ -105,9 +114,12 @@ impl Launcher {
             PlaceTasks(side) => self.tasks_top = side == Side::Top,
             CloseWindow => {
                 if !by.owner() {
-                    self.guard_form(by)?;
+                    self.guard_form(by, cx)?;
                 }
-                self.request_close(window, cx);
+                let saving = self.form.as_ref().is_some_and(|form| form.saving);
+                if saving || !self.ask_to_leave(by, CloseWindow, window, cx)? {
+                    self.request_close(window, cx);
+                }
             }
             AnswerClose(answer) => {
                 if self.closing != Some(closing::Closing::Asking) {
@@ -131,8 +143,9 @@ impl Launcher {
     }
 
     /// Another client cannot touch a form that someone else started.
-    pub(super) fn guard_form(&self, by: &Client) -> Done {
-        let starter = self.form.as_ref().and_then(|form| form.starter);
+    pub(super) fn guard_form(&self, by: &Client, cx: &gpui::App) -> Done {
+        let form = self.form.as_ref().filter(|form| !form.untouched(cx));
+        let starter = form.and_then(|form| form.starter);
         if !by.owner() && starter.is_some_and(|starter| starter != by.id()) {
             return Err(Refusal::FormInUse);
         }
@@ -140,18 +153,18 @@ impl Launcher {
     }
 
     /// The form, if `by` may change it now.
-    pub(super) fn form_for(&mut self, by: &Client) -> Result<&mut Form, Refusal> {
-        self.guard_form(by)?;
+    pub(super) fn form_for(&mut self, by: &Client, cx: &gpui::App) -> Result<&mut Form, Refusal> {
+        self.guard_form(by, cx)?;
         let form = self.form.as_mut().ok_or(Refusal::Unavailable)?;
-        if let Some(target) = form.target
-            && !by.has(Permission::Instance(target.instance))
+        if let Some(item) = &form.item
+            && !by.has(Permission::Instance(item.id))
         {
             return Err(Refusal::Denied);
         }
         if form.saving {
             return Err(Refusal::Unavailable);
         }
-        if by.owner() {
+        if by.owner() && form.item.is_none() {
             form.starter.get_or_insert(by.id());
         }
         Ok(form)
@@ -164,22 +177,31 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        self.guard_form(by)?;
+        self.guard_form(by, cx)?;
         let saving = self.form.as_ref().is_some_and(|form| form.saving);
-        if saving || self.job.is_some() || !self.ready() {
+        if saving || id.is_none() && self.job.is_some() || !self.ready() {
             return Err(Refusal::Unavailable);
         }
         let item = match id {
             Some(id) => Some(self.item(id).ok_or(Refusal::MissingProject)?),
             None => None,
         };
+        let shown = self.form.as_ref().and_then(|form| form.item.as_ref());
+        if id.is_some() && shown.map(|item| item.id) == id {
+            return Ok(());
+        }
+        if self.ask_to_leave(by, WindowAction::OpenDraft(id), window, cx)? {
+            return Ok(());
+        }
         self.leave_versions();
         self.discover.open = false;
-        self.edit(item.as_ref(), Some(by.id()), window, cx);
+        // An open screen belongs to nobody until something changes.
+        let starter = item.is_none().then(|| by.id());
+        self.edit(item.as_ref(), starter, window, cx);
         Ok(())
     }
 
-    fn item(&self, id: i64) -> Option<Instance> {
+    pub(super) fn item(&self, id: i64) -> Option<Instance> {
         self.items.iter().find(|item| item.id == id).cloned()
     }
 
@@ -190,12 +212,20 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        let form = self.form_for(by)?;
+        let playing = self.playing;
+        let form = self.form_for(by, cx)?;
+        if let Some(item) = &form.item {
+            if playing == Some(item.id) {
+                return Err(Refusal::InUse);
+            }
+            form.release(cx);
+            form.starter.get_or_insert(by.id());
+        }
         match field {
             Field::Name(text) => set_text(&form.name, text, window, cx),
             Field::Player(text) => set_text(&form.player, text, window, cx),
             Field::Pack(pack) => {
-                if form.target.is_some() || form.config.minecraft != metadata::GAME_VERSION {
+                if form.item.is_some() || form.config.minecraft != metadata::GAME_VERSION {
                     return Err(Refusal::Unavailable);
                 }
                 if pack == form.config.preset.is_some() {
@@ -221,15 +251,10 @@ impl Launcher {
     }
 
     fn reload_draft(&mut self, by: &Client, window: &mut Window, cx: &mut Context<Self>) -> Done {
-        let form = self.form_for(by)?;
-        let (starter, target) = (form.starter, form.target);
-        if !form.stale {
+        if !self.form_for(by, cx)?.stale {
             return Err(Refusal::Unavailable);
         }
-        self.sync();
-        let item = target.and_then(|target| self.item(target.instance));
-        let item = item.ok_or(Refusal::MissingProject)?;
-        self.edit(Some(&item), starter, window, cx);
+        self.restore_screen(window, cx);
         Ok(())
     }
 }

@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
 pub use window::{
-    CatalogFilter, CloseAnswer, Done, Field, Layout, Order, Side, Turn, VersionFilter, View,
-    WindowAction, WindowArea,
+    CatalogFilter, CloseAnswer, Done, Field, Layout, LeaveAnswer, Order, Side, Turn, VersionFilter,
+    View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {
@@ -164,6 +164,8 @@ pub enum Refusal {
     Cyclic,
     SamePlay,
     OtherPlay,
+    /// The instance is being prepared or played, so it cannot change.
+    InUse,
     Closing,
     MissingRequest,
     OwnerAccess,
@@ -185,6 +187,7 @@ impl Refusal {
             Self::Cyclic => i18n::CYCLIC_WORK,
             Self::SamePlay => i18n::SAME_PLAY,
             Self::OtherPlay => i18n::OTHER_PLAY,
+            Self::InUse => i18n::INSTANCE_IN_USE,
             Self::Closing => i18n::CLOSING,
             Self::MissingRequest => i18n::MISSING_REQUEST,
             Self::OwnerAccess => i18n::OWNER_ACCESS,
@@ -360,6 +363,10 @@ impl Inner {
             self.board.settle(task, &gate);
         }
         changed
+    }
+
+    fn in_use(&self, instance: i64) -> bool {
+        *self.playing.lock().unwrap() == Some(instance)
     }
 
     fn attempt(&self) -> AttemptId {
@@ -711,16 +718,25 @@ impl Client {
         )
     }
 
-    /// Never changes the selection.
+    /// Never changes the selection. Refused while the instance is prepared or played.
     pub fn edit_instance(
         &self,
         target: Target,
         draft: Draft,
     ) -> Result<Pending<Instance>, Refusal> {
+        let work = Work::EditInstance(target.instance);
+        let allowed = self.access.rights().grants.covers(&work);
+        if allowed && self.inner.in_use(target.instance) {
+            return Err(Refusal::InUse);
+        }
         self.library_work(
-            Work::EditInstance(target.instance),
+            work,
             move |inner| {
                 inner.change(|_| ())?;
+                // Play may have started while this waited.
+                if inner.in_use(target.instance) {
+                    return Err(Stop::Failed(i18n::INSTANCE_IN_USE.into()));
+                }
                 let item = inner.store.edit(target, &draft)?;
                 inner.change(|items| {
                     if let Some(old) = items.iter_mut().find(|old| old.id == item.id) {
@@ -1334,6 +1350,26 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_that_waited_is_refused_once_play_starts() {
+        let spy = Spy::default();
+        let coordinator = library(&spy);
+        let window = coordinator.client("window", Grants::owner());
+        window.load_library().unwrap();
+        spy.run_all();
+        let b = window.library().unwrap()[1].target();
+        let edit = window.edit_instance(b, draft("B2")).unwrap();
+        window.play(b, |_| {}).unwrap();
+        spy.run_all();
+        let in_use = Stop::Failed(i18n::INSTANCE_IN_USE.into());
+        assert_eq!(edit.reply.wait(), Err(in_use));
+        assert_eq!(window.library().unwrap()[1].name, "B");
+        eventually(|| {
+            spy.run_all();
+            !window.last_play().unwrap().active()
+        });
+    }
+
+    #[test]
     fn a_repeated_creation_keeps_one_instance() {
         let spy = Spy::default();
         let coordinator = library(&spy);
@@ -1896,7 +1932,15 @@ mod tests {
         assert_eq!(again, Some(Refusal::SamePlay));
         let other = b_only.play(target(&window, 2), |_| {}).err();
         assert_eq!(other, Some(Refusal::OtherPlay));
+        let edit = |client: &Client, target| client.edit_instance(target, draft("X")).err();
+        assert_eq!(edit(&window, target(&window, 1)), Some(Refusal::InUse));
+        assert_eq!(edit(&b_only, target(&window, 1)), Some(Refusal::Denied));
         assert!(spy.ran().is_empty() && window.tasks().len() == before);
+        let b = window
+            .edit_instance(target(&window, 2), draft("B2"))
+            .unwrap();
+        assert_eq!(b.reply.wait().unwrap().name, "B2");
+        assert_eq!(ids(&window)[0], 1);
 
         let checks: Vec<_> = (0..4)
             .map(|n| window.check_version(&n.to_string(), Explicit).unwrap())

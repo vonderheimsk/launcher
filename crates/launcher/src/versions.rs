@@ -58,7 +58,7 @@ impl Picker {
 
 impl Launcher {
     pub(super) fn open_versions(&mut self, by: &Client, cx: &mut Context<Self>) -> Done {
-        let vanilla = |form: &&Form| form.target.is_none() && form.config.loader.is_none();
+        let vanilla = |form: &&Form| form.item.is_none() && form.config.loader.is_none();
         let form = self.form.as_ref().filter(vanilla);
         if form.is_none_or(|form| form.saving) {
             return Err(Refusal::Unavailable);
@@ -81,12 +81,12 @@ impl Launcher {
     }
 
     /// Leaving a check drops the choice, which belongs to the form.
-    pub(super) fn release_check(&mut self, by: &Client) -> Done {
+    pub(super) fn release_check(&mut self, by: &Client, cx: &gpui::App) -> Done {
         if !self.versions.open {
             return Err(Refusal::Unavailable);
         }
         if self.versions.checking.is_some() {
-            self.guard_form(by)?;
+            self.guard_form(by, cx)?;
         }
         self.cancel_check();
         Ok(())
@@ -106,7 +106,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        self.release_check(by)?;
+        self.release_check(by, cx)?;
         self.versions.page = 0;
         match filter {
             VersionFilter::Text(text) => {
@@ -129,7 +129,7 @@ impl Launcher {
             Turn::Next => Some(page + 1).filter(|p| p * PAGE < self.version_rows(cx).len()),
         };
         let page = page.ok_or(Refusal::Unavailable)?;
-        self.release_check(by)?;
+        self.release_check(by, cx)?;
         self.versions.page = page;
         Ok(())
     }
@@ -198,8 +198,8 @@ impl Launcher {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        let form = self.form_for(by)?;
-        if form.target.is_some() || form.config.loader.is_some() || !self.ready() {
+        let form = self.form_for(by, cx)?;
+        if form.item.is_some() || form.config.loader.is_some() || !self.ready() {
             return Err(Refusal::Unavailable);
         }
         let current = self.versions.checking.as_ref();
@@ -254,8 +254,8 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        let form = self.form_for(by)?;
-        if form.target.is_some() || form.config.loader.is_some() {
+        let form = self.form_for(by, cx)?;
+        if form.item.is_some() || form.config.loader.is_some() {
             return Err(Refusal::Unavailable);
         }
         let name = form.name.read(cx).value();

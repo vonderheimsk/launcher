@@ -160,17 +160,23 @@ impl Launcher {
     pub(super) fn show_view(
         &mut self,
         by: &Client,
-        discover: bool,
+        view: View,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        let d = &mut self.discover;
-        if discover && d.shown().any(|(_, feed)| feed.idle()) {
-            if !by.has(Permission::Search) {
-                return Err(Refusal::Denied);
-            }
-            d.by = Some(by.clone());
+        let discover = view == View::Discover;
+        let search = discover && self.discover.shown().any(|(_, feed)| feed.idle());
+        if search && !by.has(Permission::Search) {
+            return Err(Refusal::Denied);
         }
-        d.open = discover;
+        if self.ask_to_leave(by, WindowAction::Show(view), window, cx)? {
+            return Ok(());
+        }
+        self.form.take_if(|form| form.item.is_some());
+        if search {
+            self.discover.by = Some(by.clone());
+        }
+        self.discover.open = discover;
         self.fetch_catalog(Priority::Automatic, cx)
     }
 
