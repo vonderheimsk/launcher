@@ -6,6 +6,7 @@ mod cover;
 mod discover;
 mod home;
 mod instance;
+mod java;
 mod settings;
 mod tasks;
 mod versions;
@@ -29,6 +30,7 @@ use launcher_core::{
         ProjectContext, Projects, Refusal, View, WindowAction,
     },
     i18n,
+    java::Mismatch,
     library::Draft,
     metadata,
     queue::{Limits, Priority, Stop},
@@ -93,6 +95,7 @@ struct Form {
     own_memory: bool,
     own_options: bool,
     jvm: settings::Fields,
+    java: java::Fields,
 }
 
 fn coordinator(data: Result<PathBuf, String>, cx: &gpui::App) -> Coordinator {
@@ -139,6 +142,10 @@ struct Launcher {
     play: Option<Play>,
     job: Option<TaskId>,
     playing: Option<i64>,
+    /// The last Play that started here, and who asked for it.
+    started: Option<(TaskId, Client)>,
+    java_question: Option<java::Question>,
+    java_list: java::List,
     running: bool,
     /// Set while the preparation is pausing or paused.
     held: Option<&'static str>,
@@ -188,6 +195,9 @@ impl Launcher {
             play: seen.filter(|play| !play.active()),
             job: None,
             playing: None,
+            started: None,
+            java_question: None,
+            java_list: Default::default(),
             running: false,
             held: None,
             error: false,
@@ -196,7 +206,8 @@ impl Launcher {
         app.focus.focus(window, cx);
         // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
-            let focus = if app.closing.is_some() || app.asks_to_leave() || app.accounts.asking() {
+            let asking = app.asks_to_leave() || app.accounts.asking() || app.asks_java();
+            let focus = if app.closing.is_some() || asking {
                 &app.close_focus
             } else if app.tasks_open {
                 &app.tasks_focus
@@ -221,6 +232,7 @@ impl Launcher {
                     }
                     app.refresh_screen(window, cx);
                     app.update_question(window, cx);
+                    app.focus_question(window, cx);
                     cx.notify()
                 });
                 if shown.is_err() {
@@ -293,9 +305,11 @@ impl Launcher {
             own_memory: false,
             own_options: false,
             jvm,
+            java: java::Fields::new(window, cx),
         });
         if let Some(item) = item {
             self.fill_jvm(item, window, cx);
+            self.fill_java(item, window, cx);
         }
         self.clear_message();
         cx.notify();
@@ -487,14 +501,21 @@ impl Launcher {
             Some(Progress::Running) => self.message = i18n::GAME_RUNNING.into(),
             Some(Progress::Finished) => self.message = i18n::GAME_CLOSED.into(),
             Some(Progress::Canceled) => self.message = i18n::SETUP_CANCELED_RESUME.into(),
-            Some(Progress::Failed(reason)) => {
-                self.fail(reason);
+            Some(stop @ (Progress::AskJava(_) | Progress::Failed(_))) => {
+                match (stop, self.play.clone()) {
+                    (Progress::AskJava(mismatch), Some(play)) => self.ask_java(&play, mismatch),
+                    (Progress::Failed(reason), _) => self.fail(reason),
+                    _ => {}
+                }
                 // The reason needs a window, unless the user canceled the work.
                 if self.closing != Some(closing::Closing::Leaving { cancel: true }) {
                     self.closing = None;
                 }
             }
             None => {}
+        }
+        if self.job.is_none() {
+            self.started = None;
         }
     }
 
@@ -537,13 +558,29 @@ impl Launcher {
         item: &Instance,
         cx: &mut Context<Self>,
     ) -> Result<(), Refusal> {
-        if self.job.is_some() || self.unsaved(item.id, cx) {
+        self.start_with(by, item, None, cx)
+    }
+
+    fn start_with(
+        &mut self,
+        by: &Client,
+        item: &Instance,
+        accepted: Option<Mismatch>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Refusal> {
+        if self.job.is_some() || self.asks_java() || self.unsaved(item.id, cx) {
             return Err(Refusal::Unavailable);
         }
         cx.notify();
-        let started = by.play(item.target(), |_| {});
+        let started = match accepted {
+            Some(accepted) => by.play_anyway(item.target(), accepted, |_| {}),
+            None => by.play(item.target(), |_| {}),
+        };
         match &started {
-            Ok(_) => self.sync(),
+            Ok(task) => {
+                self.started = Some((*task, by.clone()));
+                self.sync();
+            }
             Err(refusal) => self.fail(refusal.message().into()),
         }
         started.map(drop)
@@ -737,6 +774,8 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerLeave(LeaveAnswer::Back), window, cx);
                 } else if app.accounts.asking() {
                     app.act(WindowAction::AnswerAccount(false), window, cx);
+                } else if app.asks_java() {
+                    app.act(WindowAction::AnswerJava(false), window, cx);
                 } else if app.tasks_open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
                 } else {
@@ -784,6 +823,7 @@ impl Render for Launcher {
             })
             .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
             .children(self.account_dialog(cx))
+            .children(self.java_dialog(cx))
             .children(self.closing.and_then(|c| self.close_dialog(c, cx)))
             .children(self.leave_dialog(cx))
     }

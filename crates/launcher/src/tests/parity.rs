@@ -6,10 +6,12 @@ use crate::closing::{
 use launcher_core::{
     accounts::{AccountChange, Accounts, Roster},
     catalog::{Category, Listing, Loader, Page, Query, Source, SourceError},
+    config::Java,
     coordinator::{
-        AccountQuestion, CatalogFilter, Done, Instances, JvmField, Layout, Permission, Providers,
-        Side, Turn, VersionFilter, WindowArea,
+        AccountQuestion, CatalogFilter, Done, Instances, JavaField, JvmField, Layout, Permission,
+        Providers, Side, Turn, VersionFilter, WindowArea,
     },
+    java::{Mismatch, TEMURIN},
     jvm::{JvmSettings, Memory},
     library::{Store, Target},
     play::{Games, Session},
@@ -22,9 +24,18 @@ struct Fake {
     hold_search: Arc<AtomicBool>,
     hold_check: Arc<AtomicBool>,
     hold_game: Arc<AtomicBool>,
+    /// Every other read of the Java list fails.
+    java_reads: Arc<AtomicUsize>,
     /// The second instance disappears from the library.
     hide: Arc<AtomicBool>,
 }
+
+/// Not the Java that the fake Minecraft asks for.
+const NEWER: &str = "25.0.1+8";
+const ASKED: Mismatch = Mismatch {
+    needed: 21,
+    found: 25,
+};
 
 fn hold(flag: &AtomicBool) {
     while flag.load(Ordering::Relaxed) {
@@ -75,10 +86,29 @@ impl Versions for Fake {
             _ => Ok(()),
         }
     }
+    fn needed_java(&self, _: &str) -> Option<u8> {
+        Some(21)
+    }
+    fn java(&self, _: &Cancel) -> Result<Vec<String>, String> {
+        match self.java_reads.fetch_add(1, Ordering::Relaxed) % 2 {
+            0 => Err("no list".into()),
+            _ => Ok(vec![NEWER.into(), "21.0.5+11".into()]),
+        }
+    }
+    fn check_java(&self, path: &str) -> Result<(), String> {
+        match path.contains("broken") {
+            true => Err("not Java".into()),
+            false => Ok(()),
+        }
+    }
 }
 
 impl Games for Fake {
-    fn play(&self, _: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
+    fn play(&self, item: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
+        let own = &item.config.overrides;
+        if own.java.is_some() && own.java_accepted != Some(ASKED) {
+            return Err(Stop::Java(ASKED));
+        }
         if self.hold_game.load(Ordering::Relaxed) {
             assert!(session.launch());
             session.report(Progress::Running);
@@ -144,8 +174,9 @@ fn describe(app: &Launcher, cx: &gpui::App) -> String {
         let (saving, stale) = (form.saving, form.stale);
         let (refused, asks) = (&form.refused, app.asks_to_leave());
         let (memory, options, jvm) = (form.own_memory, form.own_options, form.jvm.describe(cx));
+        let java = form.java.describe(cx);
         format!(
-            "{name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks} {memory} {options} {jvm}"
+            "{name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks} {memory} {options} {jvm} {java}"
         )
     });
     let library = app.search.read(cx).value();
@@ -153,8 +184,9 @@ fn describe(app: &Launcher, cx: &gpui::App) -> String {
     let (accounts, settings) = (app.accounts.describe(cx), app.settings.describe(cx));
     let (list, tasks, top) = (app.list_view, app.tasks_open, app.tasks_top);
     let (asking, message) = (app.closing.is_some(), &app.message);
+    let java = app.asks_java();
     format!(
-        "{library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {top} {asking} {message}"
+        "{library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {top} {asking} {java} {message}"
     )
 }
 
@@ -171,6 +203,16 @@ enum Step {
     /// Someone else saves the defaults while a change is unsaved here.
     OutdateSettings,
     Play,
+    /// Whoever runs the session plays the first instance.
+    PlayHere,
+}
+
+fn java(field: JavaField) -> WindowAction {
+    WindowAction::SetDraft(Field::Java(field))
+}
+
+fn temurin(version: &str) -> WindowAction {
+    java(JavaField::Temurin(Some(version.into())))
 }
 
 fn maximum(text: &str) -> WindowAction {
@@ -278,6 +320,43 @@ fn session() -> Vec<Step> {
         ok(AnswerLeave(LeaveAnswer::Save)),
         ok(own_options(false)),
         ok(own_memory(false)),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        no(AnswerJava(false)),
+        no(java(JavaField::Automatic)),
+        ok(OpenDraft(Some(1))),
+        no(temurin("8")),
+        ok(java(JavaField::Temurin(None))),
+        Retry(|work| matches!(work, Work::LoadJava)),
+        ok(java(JavaField::Temurin(None))),
+        ok(Show(View::Home)),
+        // No version is chosen, so the screen stays.
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(temurin(NEWER)),
+        ok(java(JavaField::Automatic)),
+        no(DiscardDraft),
+        ok(java(JavaField::Local("java.exe".into()))),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(java(JavaField::Local("C:\\broken\\java.exe".into()))),
+        ok(Show(View::Home)),
+        // It is not Java, so the screen stays.
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        ok(temurin(NEWER)),
+        ok(Show(View::Home)),
+        ok(AnswerLeave(LeaveAnswer::Save)),
+        PlayHere,
+        no(Show(View::Settings)),
+        no(OpenDraft(Some(1))),
+        ok(AnswerJava(false)),
+        no(AnswerJava(true)),
+        PlayHere,
+        ok(AnswerJava(true)),
+        // The answer was kept.
+        PlayHere,
+        no(AnswerJava(true)),
+        ok(OpenDraft(Some(1))),
+        ok(java(JavaField::Automatic)),
         ok(Show(View::Home)),
         ok(AnswerLeave(LeaveAnswer::Save)),
         no(maximum("4096")),
@@ -422,6 +501,7 @@ async fn run(
     action: WindowAction,
     cx: &mut AsyncApp,
 ) -> Done {
+    let plays = action == WindowAction::AnswerJava(true);
     let done = match client {
         Some(client) => client.act(action).await,
         None => {
@@ -436,6 +516,9 @@ async fn run(
     pause(cx).await;
     while shown.1.read_with(cx, saving) {
         pause(cx).await;
+    }
+    if plays && done.is_ok() {
+        ended(shown, cx).await;
     }
     done
 }
@@ -533,12 +616,33 @@ async fn play_session(
                 pause(cx).await;
                 "play".into()
             }
+            Step::PlayHere => {
+                play_as(shown, client, 1, cx).await;
+                "play".into()
+            }
         };
         let opened = cx.update(|cx| cx.global::<Opened>().0.clone());
         let state = seen(shown, cx).replace("Other", "First");
         log.push(format!("{entry}: {state} {opened}"));
     }
     log
+}
+
+async fn play_as(shown: &Shown, client: Option<&Client>, id: i64, cx: &mut AsyncApp) {
+    let by = client.cloned();
+    act(shown, cx, move |app, _, cx| {
+        let by = by.unwrap_or_else(|| app.client.clone());
+        let item = app.item(id).unwrap();
+        app.start(&by, &item, cx).unwrap();
+    });
+    ended(shown, cx).await;
+}
+
+async fn ended(shown: &Shown, cx: &mut AsyncApp) {
+    pause(cx).await;
+    while shown.1.read_with(cx, |app, _| app.job.is_some()) {
+        pause(cx).await;
+    }
 }
 
 fn named(owner: &Client, id: i64) -> Instance {
@@ -1025,6 +1129,86 @@ async fn settings(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut As
     pause(cx).await;
 }
 
+/// The question about another Java: who may answer it, and for how long the answer counts.
+async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], cx: &mut AsyncApp) {
+    use WindowAction::*;
+    let [client, other] = clients;
+    let owner = shown.1.read_with(cx, |app, _| app.client.clone());
+    let choose = async |java| {
+        let item = named(&owner, 2);
+        let mut draft = Draft {
+            name: item.name.clone(),
+            account: item.account,
+            config: item.config.clone(),
+        };
+        draft.config.overrides.java = java;
+        let edit = owner.edit_instance(item.target(), draft).unwrap();
+        edit.reply.await.unwrap();
+    };
+    let accepted = || named(&owner, 2).config.overrides.java_accepted;
+    let asks = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.asks_java());
+    assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+    let newer = || {
+        Some(Java::Distribution {
+            name: TEMURIN.into(),
+            version: NEWER.into(),
+        })
+    };
+    choose(newer()).await;
+    pause(cx).await;
+
+    // The question of the user belongs to the user. Escape cancels it.
+    play_as(shown, None, 2, cx).await;
+    assert!(asks(cx));
+    for yes in [false, true] {
+        let done = run(shown, Some(client), AnswerJava(yes), cx).await;
+        assert_eq!(done, Err(Refusal::FormInUse));
+    }
+    settle(shown.0, cx).await;
+    press(shown.0, "escape", cx).await;
+    assert!(!asks(cx) && accepted().is_none());
+
+    // The user may answer for a client. Another client may not.
+    play_as(shown, Some(client), 2, cx).await;
+    let done = run(shown, Some(other), AnswerJava(false), cx).await;
+    assert_eq!(done, Err(Refusal::FormInUse));
+    assert_eq!(run(shown, None, AnswerJava(false), cx).await, Ok(()));
+
+    // A Play from outside the window only leaves the reason here.
+    client.play(named(&owner, 2).target(), |_| {}).unwrap();
+    pause(cx).await;
+    let message = shown.1.read_with(cx, |app, _| app.message.clone());
+    assert_eq!((asks(cx), message), (false, ASKED.message()));
+
+    // Without the permission for Java, the answer counts for one Play.
+    let player = Grants {
+        java: false,
+        ..Grants::owner()
+    };
+    let player = shared.client("player", player);
+    let failed = |cx: &mut AsyncApp| {
+        let message = shown.1.read_with(cx, |app, _| app.message.clone());
+        assert_eq!((asks(cx), message), (false, "no game".into()));
+    };
+    for _ in 0..2 {
+        play_as(shown, Some(&player), 2, cx).await;
+        assert_eq!(
+            run(shown, Some(&player), AnswerJava(true), cx).await,
+            Ok(())
+        );
+        pause(cx).await;
+        failed(cx);
+        assert_eq!(accepted(), None);
+    }
+    play_as(shown, None, 2, cx).await;
+    assert_eq!(run(shown, None, AnswerJava(true), cx).await, Ok(()));
+    assert_eq!(accepted(), Some(ASKED));
+    play_as(shown, Some(&player), 2, cx).await;
+    failed(cx);
+    choose(None).await;
+    pause(cx).await;
+}
+
 /// The form that opens by itself is free until the user changes it.
 async fn first_form(shown: &Shown, client: &Client, cx: &mut AsyncApp) {
     let name = |text: &str| WindowAction::SetDraft(Field::Name(text.into()));
@@ -1146,6 +1330,7 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     // It may change the text on screen, but not save it.
     expect(OpenDraft(Some(2)), Ok(()), cx).await;
     expect(SetDraft(Field::Name("X".into())), Ok(()), cx).await;
+    expect(java(JavaField::Temurin(None)), denied, cx).await;
     expect(discover(), denied, cx).await;
     expect(Show(View::Home), Ok(()), cx).await;
     expect(AnswerLeave(LeaveAnswer::Save), denied, cx).await;
@@ -1191,6 +1376,11 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     for (action, expected) in [
         (OpenDraft(Some(2)), Ok(())),
         (SetDraft(Field::OwnMemory(true)), Ok(())),
+        (Show(View::Home), Ok(())),
+        (AnswerLeave(LeaveAnswer::Save), denied),
+        (AnswerLeave(LeaveAnswer::Discard), Ok(())),
+        (OpenDraft(Some(2)), Ok(())),
+        (temurin(NEWER), Ok(())),
         (Show(View::Home), Ok(())),
         (AnswerLeave(LeaveAnswer::Save), denied),
         (AnswerLeave(LeaveAnswer::Discard), Ok(())),
@@ -1281,6 +1471,8 @@ async fn closing(first: Shown, fake: &Fake, client: &Client, cx: &mut AsyncApp) 
 
 fn host(name: &str, test: impl AsyncFnOnce(Coordinator, Fake, &mut AsyncApp) + 'static) {
     let root = std::env::temp_dir().join(format!("launcher-{name}-{}", std::process::id()));
+    // An older run may have left one with the same process ID.
+    let _ = std::fs::remove_dir_all(&root);
     let data = root.clone();
     let (done, finished) = channel();
     gpui_platform::application().run(move |cx| {
@@ -1356,6 +1548,7 @@ fn both_clients_use_the_same_window_actions() {
         screens(&first, &fake, [&client, &other], cx).await;
         accounts(&first, &fake, [&client, &other], cx).await;
         settings(&first, &fake, [&client, &other], cx).await;
+        questions(&first, &shared, [&client, &other], cx).await;
         forms(&first, &fake, [&client, &other], cx).await;
         permissions(&first, &shared, cx).await;
         closing(first, &fake, &client, cx).await;

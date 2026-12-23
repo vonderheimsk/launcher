@@ -1,5 +1,7 @@
 use crate::download::Installer;
+use crate::java;
 use anyhow::{Context, Result, ensure};
+use launcher_core::metadata::{GAME_VERSION, JAVA_MAJOR};
 use launcher_core::queue::Cancel;
 use launcher_core::versions::{Kind, Version};
 use launcher_core::{coordinator, i18n};
@@ -99,6 +101,24 @@ impl coordinator::Versions for MojangVersions {
         let install = Installer::new(cancel, &|_| {});
         crate::vanilla::check_version(&self.root, id, &install).map_err(|e| e.to_string())
     }
+
+    fn needed_java(&self, id: &str) -> Option<u8> {
+        if id == GAME_VERSION {
+            return Some(JAVA_MAJOR);
+        }
+        let entries = cached(&self.root).ok()?;
+        let entry = entries.into_iter().find(|e| e.id == id)?;
+        crate::vanilla::needed_java(&saved(&self.root, &entry)?)
+    }
+
+    fn java(&self, cancel: &Cancel) -> Result<Vec<String>, String> {
+        java::versions(&Installer::new(cancel, &|_| {})).map_err(|e| e.to_string())
+    }
+
+    fn check_java(&self, path: &str) -> Result<(), String> {
+        let found = java::probe(Path::new(path), &Cancel::default());
+        found.map(drop).map_err(|e| e.to_string())
+    }
 }
 
 fn load(root: &Path, install: &Installer) -> Result<Catalog> {
@@ -123,6 +143,20 @@ fn load(root: &Path, install: &Installer) -> Result<Catalog> {
 }
 
 // Never build paths from version IDs. Use the validated digest.
+fn place(root: &Path, entry: &Entry) -> PathBuf {
+    let name = format!("{}.json", entry.sha1);
+    root.join("metadata/versions").join(name)
+}
+
+fn valid(bytes: &[u8], entry: &Entry) -> bool {
+    Sha1::from(bytes).digest().to_string() == entry.sha1
+}
+
+fn saved(root: &Path, entry: &Entry) -> Option<Vec<u8>> {
+    let bytes = fs::read(place(root, entry)).ok()?;
+    valid(&bytes, entry).then_some(bytes)
+}
+
 pub(super) fn game(root: &Path, id: &str, install: &Installer) -> Result<Vec<u8>> {
     let entries = cached(root).or_else(|_| {
         let _writer = install.writer(&root.join(CACHE))?;
@@ -132,22 +166,18 @@ pub(super) fn game(root: &Path, id: &str, install: &Installer) -> Result<Vec<u8>
         .into_iter()
         .find(|e| e.id == id)
         .with_context(|| i18n::absent_version(id))?;
-    let path = root
-        .join("metadata/versions")
-        .join(format!("{}.json", entry.sha1));
-    let valid = |bytes: &[u8]| Sha1::from(bytes).digest().to_string() == entry.sha1;
-    let saved = || fs::read(&path).ok().filter(|bytes| valid(bytes));
-    if let Some(bytes) = saved() {
+    if let Some(bytes) = saved(root, &entry) {
         return Ok(bytes);
     }
+    let path = place(root, &entry);
     let _writer = install.writer(&path)?;
-    if let Some(bytes) = saved() {
+    if let Some(bytes) = saved(root, &entry) {
         return Ok(bytes);
     }
     let bytes = install
         .metadata(&entry.url)
         .with_context(|| i18n::metadata_unavailable(id))?;
-    ensure!(valid(&bytes), i18n::invalid_metadata(id));
+    ensure!(valid(&bytes, &entry), i18n::invalid_metadata(id));
     publish(&path, &bytes)?;
     Ok(bytes)
 }
@@ -243,6 +273,16 @@ mod tests {
             assert_eq!(second.join().unwrap()?, b"game");
             Ok(())
         })?;
+        let versions = MojangVersions { root: root.clone() };
+        let needed = |id| coordinator::Versions::needed_java(&versions, id);
+        assert_eq!((needed(GAME_VERSION), needed("1.20.6")), (Some(21), None));
+        let text = br#"{"javaVersion":{"component":"x","majorVersion":25}}"#;
+        let sha1 = Sha1::from(text).digest().to_string();
+        accept(&root, &manifest("26.1", &sha1))?;
+        assert_eq!(needed("26.1"), None);
+        let path = root.join(format!("metadata/versions/{sha1}.json"));
+        publish(&path, text)?;
+        assert_eq!((needed("26.1"), needed("26.2")), (Some(25), None));
         fs::remove_dir_all(root)?;
         Ok(())
     }

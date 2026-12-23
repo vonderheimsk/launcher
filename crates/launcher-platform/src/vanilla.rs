@@ -1,12 +1,14 @@
 mod arguments;
 use crate::download::{Canceled, FileSpec, Installer};
 use crate::endpoints;
+use crate::java::{self, Ask, VARIABLES};
 use crate::versions::{self, digest};
 use anyhow::{Context, Result, ensure};
 use arguments::{Arguments, Layout, Rule, allowed};
 use launcher_core::i18n;
 use launcher_core::{
     Instance,
+    java::MAJORS,
     jvm::{BRAND_PROPERTY, JvmSettings, NATIVES_PROPERTIES, VERSION_PROPERTY},
     metadata::{ASSET_INDEX, GAME_VERSION, JAVA_MAJOR, NAME, VERSION},
     play::{Games, Session},
@@ -19,31 +21,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::LazyLock,
 };
 
-static JAVA_LABEL: LazyLock<String> = LazyLock::new(i18n::java_label);
-
-fn java_dir(root: &Path) -> PathBuf {
-    root.join(format!("java{JAVA_MAJOR}"))
-}
-
-fn java_executable(root: &Path) -> PathBuf {
-    java_dir(root).join("bin/java.exe")
-}
-
-#[derive(Deserialize)]
-struct Runtime {
-    files: BTreeMap<String, Entry>,
-}
-#[derive(Deserialize)]
-struct Entry {
-    downloads: Option<RuntimeDownload>,
-}
-#[derive(Deserialize)]
-struct RuntimeDownload {
-    raw: FileSpec,
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Game {
@@ -104,7 +83,7 @@ struct Prepared {
 
 fn checked_spec(file: &FileSpec, origin: &str) -> Result<()> {
     ensure!(
-        digest(&file.sha1)
+        digest(&file.hash)
             && file.size > 0
             && file.size < 2_147_483_648
             && file.url.starts_with(origin),
@@ -115,6 +94,17 @@ fn checked_spec(file: &FileSpec, origin: &str) -> Result<()> {
 
 pub(crate) fn check_version(root: &Path, id: &str, install: &Installer) -> Result<()> {
     metadata(root, id, install).map(|_| ())
+}
+
+/// From metadata that was already read once.
+pub(crate) fn needed_java(bytes: &[u8]) -> Option<u8> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Asks {
+        java_version: JavaVersion,
+    }
+    let asks: Asks = serde_json::from_slice(bytes).ok()?;
+    Some(asks.java_version.major)
 }
 
 fn metadata(root: &Path, id: &str, install: &Installer) -> Result<(Game, Layout)> {
@@ -146,7 +136,7 @@ fn parse_game(id: &str, bytes: &[u8]) -> Result<(Game, Layout)> {
         i18n::legacy_java(id, game.java_version.major)
     );
     ensure!(
-        game.java_version.major == JAVA_MAJOR,
+        MAJORS.contains(&game.java_version.major),
         i18n::requires_java(id, game.java_version.major)
     );
     ensure!(
@@ -189,27 +179,9 @@ fn parse_game(id: &str, bytes: &[u8]) -> Result<(Game, Layout)> {
     Ok((game, layout))
 }
 
-fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
-    let (game, layout) = metadata(root, id, install)?;
-    let pinned = id == GAME_VERSION;
+fn prepare(root: &Path, game: Game, layout: Layout, install: &Installer) -> Result<Prepared> {
+    let pinned = game.id == GAME_VERSION;
     let index_id = game.asset_index.id;
-    let runtime = root.join(format!("metadata/java{JAVA_MAJOR}.json"));
-    install.batch(
-        i18n::JAVA_METADATA,
-        &[(runtime.clone(), endpoints::java_manifest())],
-    )?;
-    let runtime: Runtime = serde_json::from_slice(&fs::read(runtime)?)?;
-    let mut java = Vec::new();
-    let java_root = java_dir(root);
-    for (name, entry) in runtime.files {
-        let path = java_root.join(name);
-        if let Some(downloads) = entry.downloads {
-            java.push((path, downloads.raw))
-        } else {
-            fs::create_dir_all(path)?;
-        }
-    }
-    install.batch(&JAVA_LABEL, &java)?;
     let mut jars = Vec::new();
     for lib in game.libraries {
         if !allowed(&lib.rules)?
@@ -232,7 +204,7 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
             existing
         } else {
             root.join("libraries/by-hash")
-                .join(&artifact.sha1)
+                .join(&artifact.hash)
                 .join(name)
         };
         jars.push((path, artifact));
@@ -240,14 +212,14 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
     let client = if pinned {
         root.join(format!("client/{GAME_VERSION}.jar"))
     } else {
-        root.join(format!("client/{}.jar", game.downloads.client.sha1))
+        root.join(format!("client/{}.jar", game.downloads.client.hash))
     };
     jars.push((client, game.downloads.client));
     install.batch(i18n::MINECRAFT_LIBRARIES, &jars)?;
     let index = if pinned {
         index_id
     } else {
-        format!("{index_id}-{}", game.asset_index.file.sha1)
+        format!("{index_id}-{}", game.asset_index.file.hash)
     };
     let path = root.join(format!("assets/indexes/{index}.json"));
     install.batch(i18n::ASSET_INDEX, &[(path.clone(), game.asset_index.file)])?;
@@ -265,7 +237,7 @@ fn prepare(root: &Path, id: &str, install: &Installer) -> Result<Prepared> {
                 root.join("assets/objects").join(&key),
                 FileSpec {
                     url: endpoints::asset_url(&key),
-                    sha1: asset.hash,
+                    hash: asset.hash,
                     size: asset.size,
                 },
             ));
@@ -296,6 +268,8 @@ impl Games for MinecraftGames {
         .map_err(|err| {
             if err.is::<Canceled>() {
                 Stop::Canceled
+            } else if let Some(Ask(mismatch)) = err.downcast_ref() {
+                Stop::Java(*mismatch)
             } else {
                 Stop::Failed(format!("{err:#}"))
             }
@@ -303,13 +277,10 @@ impl Games for MinecraftGames {
     }
 }
 
-/// They would add options that no screen shows. `_JAVA_OPTIONS` even wins over the command line.
-const JAVA_VARIABLES: [&str; 3] = ["_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"];
-
 fn launch(root: &Path, item: &Instance, jvm: &JvmSettings, install: &Installer) -> Result<()> {
     let mut cmd = command(root, item, jvm, install)?;
     install.launch()?;
-    let mut child = cmd.spawn().with_context(i18n::java_failed)?;
+    let mut child = cmd.spawn().context(i18n::JAVA_FAILED)?;
     install.leave();
     install.running();
     let status = child.wait()?;
@@ -327,18 +298,28 @@ fn command(
     ensure!(item.config.playable(), i18n::UNSUPPORTED_CONFIG);
     install.enter()?;
     let id = &item.config.minecraft;
+    let ready = || {
+        let (game, layout) = metadata(root, id, install)?;
+        let needed = game.java_version.major;
+        let java = java::resolve(root, &item.config.overrides, needed, install)?;
+        Ok::<_, anyhow::Error>((java, prepare(root, game, layout, install)?))
+    };
+    let (java, prepared) = ready().with_context(|| i18n::prepare_failed(id))?;
     let Prepared {
         mut jars,
         index,
         channel,
         layout,
-    } = prepare(root, id, install).with_context(|| i18n::prepare_failed(id))?;
+    } = prepared;
     let dir = root.join("instances").join(item.id.to_string());
     let natives = dir.join("natives");
-    fs::create_dir_all(&natives)?;
-    let mut cmd = Command::new(java_executable(root));
+    let folders = layout.natives.map(|name| natives.join(name));
+    for folder in &folders {
+        fs::create_dir_all(folder)?;
+    }
+    let mut cmd = Command::new(java);
     cmd.env_remove(crate::catalog::KEY);
-    for name in JAVA_VARIABLES {
+    for name in VARIABLES {
         cmd.env_remove(name);
     }
     #[cfg(test)]
@@ -348,7 +329,8 @@ fn command(
             root,
             &dir,
             install,
-            &java_executable(root),
+            // Its installer was reviewed with this one.
+            &|| java::managed(root, JAVA_MAJOR, install),
             &mut jars,
             &mut cmd,
         )?)
@@ -369,11 +351,11 @@ fn command(
         .stdin(Stdio::null())
         .arg(format!("-Xmx{}M", jvm.memory.max_mib))
         .args(jvm.memory.min_mib.map(|min| format!("-Xms{min}M")))
-        .args(layout.heap_option())
+        .args(&layout.options)
         .arg(format!("-D{BRAND_PROPERTY}={}", NAME.to_ascii_lowercase()))
         .arg(format!("-D{VERSION_PROPERTY}={VERSION}"));
-    for key in NATIVES_PROPERTIES {
-        cmd.arg(format!("-D{key}={}", natives.display()));
+    for (key, folder) in NATIVES_PROPERTIES.iter().zip(&folders) {
+        cmd.arg(format!("-D{key}={}", folder.display()));
     }
     cmd.arg("-cp")
         .arg(std::env::join_paths(jars)?)
@@ -477,7 +459,8 @@ mod tests {
         let hold = client.with_extension("hold");
         ensure!(!hold.exists(), "Prior test file still present.");
         fs::rename(&client, &hold)?;
-        let result = prepare(&root, "1.20.6", &install);
+        let (game, layout) = metadata(&root, "1.20.6", &install)?;
+        let result = prepare(&root, game, layout, &install);
         fs::rename(&hold, &client)?;
         let error = result.err().context("Unexpected version substitution")?;
         println!("{error:#}");
@@ -509,6 +492,59 @@ mod tests {
                 &Installer::new(&cancel, &|_| {}),
             )?;
         }
+        Ok(())
+    }
+
+    /// One version per run, so that several can run at once on different roots.
+    #[test]
+    #[ignore = "Requires B03_VERSION and a disposable copy of the reference cache in B03_TEST_ROOT"]
+    fn each_version_gets_its_java() -> Result<()> {
+        use launcher_core::{
+            config::{Configuration, Java},
+            coordinator::Versions,
+            java::Mismatch,
+        };
+        let root = PathBuf::from(std::env::var("B03_TEST_ROOT")?);
+        let version = std::env::var("B03_VERSION")?;
+        let cancel = Cancel::default();
+        let mut install = Installer::new(&cancel, &|_| {});
+        let mut item = Instance::validated(9101, "First", "Player").unwrap();
+        item.config = Configuration::reference(version == "pack");
+        if version != "pack" {
+            item.config.minecraft = version;
+        }
+        let jvm = JvmSettings::default();
+        let mut cmd = command(&root, &item, &jvm, &install)?;
+        let versions = crate::versions::MojangVersions { root: root.clone() };
+        let needed = versions.needed_java(&item.config.minecraft).unwrap();
+        let managed = root.join(format!("java{needed}/bin/java.exe"));
+        assert_eq!(Path::new(cmd.get_program()), managed);
+        assert_eq!(java::probe(&managed, &cancel)?, needed);
+        let status = cmd.status()?;
+        let log = fs::read_to_string(root.join("instances/9101/launcher.log"))?;
+        ensure!(status.success(), "{log}");
+
+        // Another instance of the same version downloads nothing.
+        install.offline = true;
+        item.id = 9102;
+        ensure!(command(&root, &item, &jvm, &install)?.status()?.success());
+
+        // Another major asks first, and then exactly that executable runs.
+        let other = if needed == 21 { 25 } else { 21 };
+        install.offline = false;
+        let path = java::managed(&root, other, &install)?;
+        item.config.overrides.java = Some(Java::Local(path.to_string_lossy().into()));
+        let mismatch = Mismatch::between(needed, other);
+        let err = command(&root, &item, &jvm, &install).unwrap_err();
+        assert_eq!(err.downcast_ref().map(|Ask(asked)| *asked), mismatch);
+        item.config.overrides.java_accepted = mismatch;
+        let mut cmd = command(&root, &item, &jvm, &install)?;
+        assert_eq!(Path::new(cmd.get_program()), path);
+        println!(
+            "{} needs {needed}, dry run with {other}: {}",
+            item.config.label(),
+            cmd.status()?
+        );
         Ok(())
     }
 
@@ -551,6 +587,7 @@ mod tests {
             min_mib: Some(1024),
             max_mib: Some(3072),
             jvm_args: Some(jvm::parse(options).unwrap()),
+            java_accepted: None,
         };
         let own = defaults.with(&item.config.overrides);
         let mut cmd = command(&root, &item, &own, &install)?;
@@ -559,7 +596,7 @@ mod tests {
         let heap = base.iter().position(|arg| arg == "-Xmx2048M").unwrap();
         expected.splice(heap..=heap, ["-Xmx3072M".into(), "-Xms1024M".into()]);
         assert_eq!(text(&cmd), expected);
-        for name in JAVA_VARIABLES {
+        for name in VARIABLES {
             assert!(
                 cmd.get_envs()
                     .any(|(key, value)| key == name && value.is_none())
@@ -587,7 +624,7 @@ mod tests {
             .args(expected.iter().filter(|arg| *arg != "-Xmx1536M"))
             .current_dir(cmd.get_current_dir().unwrap())
             .stdout(fs::File::create(&log)?);
-        for name in JAVA_VARIABLES {
+        for name in VARIABLES {
             plain.env_remove(name);
         }
         ensure!(plain.status()?.success(), "The plain dry run failed.");
@@ -608,10 +645,13 @@ mod tests {
                 println!("{label} {n}/{total}")
             }
         };
-        let jars = prepare(&root, GAME_VERSION, &Installer::new(&cancel, &progress))?.jars;
+        let install = Installer::new(&cancel, &progress);
+        let (game, layout) = metadata(&root, GAME_VERSION, &install)?;
+        let java = java::managed(&root, JAVA_MAJOR, &install)?;
+        let jars = prepare(&root, game, layout, &install)?.jars;
         assert!(jars.len() > 1);
         assert!(
-            Command::new(java_executable(&root))
+            Command::new(java)
                 .env_remove(crate::catalog::KEY)
                 .arg("-version")
                 .status()?

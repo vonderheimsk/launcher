@@ -345,6 +345,7 @@ mod tests {
         };
         let own = |min_mib, max_mib, options: Option<&[&str]>| Overrides {
             java: None,
+            java_accepted: None,
             min_mib,
             max_mib,
             jvm_args: options.map(list),

@@ -40,11 +40,11 @@ fn mods() -> [(&'static str, FileSpec); 2] {
     [
         ("waystones-neoforge-1.21.1-21.1.15.jar",FileSpec{
             url:"https://www.cursemaven.com/curse/maven/waystones-245755/6414178/waystones-245755-6414178.jar".into(),
-            size:842855,sha1:"c526d32d6ac0e1ccc9409b7e24216306cc789dec".into()
+            size:842855,hash:"c526d32d6ac0e1ccc9409b7e24216306cc789dec".into()
         }),
         ("balm-neoforge-1.21.1-21.0.44.jar",FileSpec{
             url:"https://www.cursemaven.com/curse/maven/balm-531761/6520602/balm-531761-6520602.jar".into(),
-            size:580531,sha1:"38ffb63702e662910580c0bf33587290551da08c".into()
+            size:580531,hash:"38ffb63702e662910580c0bf33587290551da08c".into()
         })
     ]
 }
@@ -72,7 +72,7 @@ fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
         let staged = files.iter().try_for_each(|(src, spec)| {
             let path = stage.join(src.file_name().unwrap());
             fs::copy(src, &path)?;
-            checked(&path, &spec.sha1).map(drop)
+            checked(&path, &spec.hash).map(drop)
         });
         if let Err(err) = staged.and_then(|()| Ok(fs::rename(&stage, &dest)?)) {
             let _ = fs::remove_dir_all(&stage);
@@ -86,7 +86,7 @@ fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
     for (src, spec) in files {
         let path = dest.join(src.file_name().unwrap());
         ensure!(fs::symlink_metadata(&path)?.is_file(), i18n::PRIVATE_FILE);
-        checked(&path, &spec.sha1)?;
+        checked(&path, &spec.hash)?;
     }
     Ok(())
 }
@@ -95,7 +95,7 @@ fn install_loader(root: &Path, base: &Path, java: &Path, install: &Installer) ->
     let jar = root.join("installers/neoforge-21.1.172-installer.jar");
     install.batch(i18n::NEOFORGE_INSTALLER,&[(jar.clone(),FileSpec{
         url:"https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.172/neoforge-21.1.172-installer.jar".into(),
-        sha1:"73e00b7131d35fd3e3352884a64527b156cdaad1".into(),size:6922832
+        hash:"73e00b7131d35fd3e3352884a64527b156cdaad1".into(),size:6922832
     })])?;
     let version = base.join("versions/1.21.1");
     fs::create_dir_all(&version)?;
@@ -136,20 +136,21 @@ fn install_loader(root: &Path, base: &Path, java: &Path, install: &Installer) ->
     }
     Ok(())
 }
+/// `java` gives the Java that runs the installer, only when it has to run.
 pub(super) fn prepare(
     root: &Path,
     dir: &Path,
     install: &Installer,
-    java: &Path,
+    java: &dyn Fn() -> Result<PathBuf>,
     jars: &mut Vec<PathBuf>,
     cmd: &mut Command,
 ) -> Result<Profile> {
-    let files = mods().map(|(name, spec)| (root.join("store").join(&spec.sha1).join(name), spec));
+    let files = mods().map(|(name, spec)| (root.join("store").join(&spec.hash).join(name), spec));
     install.batch(i18n::PACK_FILES, &files)?;
     let base = root.join("neoforge-21.1.172");
     let ready = base.join("ready");
     if !ready.is_file() {
-        install_loader(root, &base, java, install)?;
+        install_loader(root, &base, &java()?, install)?;
     }
     let result = configure(&base, jars, cmd);
     if result.is_err() && ready.is_file() {
@@ -213,7 +214,7 @@ mod tests {
             &root,
             &dir,
             &Installer::new(&cancel, &|_| {}),
-            &java,
+            &|| Ok(java.clone()),
             &mut jars,
             &mut cmd,
         )?;
@@ -243,7 +244,7 @@ mod tests {
         fs::create_dir_all(&a)?;
         fs::create_dir(&b)?;
         let files = mods().map(|(name, mut spec)| {
-            spec.sha1 = Sha1::from("original").digest().to_string();
+            spec.hash = Sha1::from("original").digest().to_string();
             (root.join(name), spec)
         });
         fs::write(&files[0].0, "original")?;

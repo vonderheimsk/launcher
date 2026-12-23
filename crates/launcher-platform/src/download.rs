@@ -1,3 +1,4 @@
+use crate::endpoints;
 use anyhow::{Error, Result, bail, ensure};
 use launcher_core::Progress;
 use launcher_core::i18n;
@@ -5,6 +6,7 @@ use launcher_core::play::{Permit, Session};
 use launcher_core::queue::Cancel;
 use serde::Deserialize;
 use sha1_smol::Sha1;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -20,8 +22,41 @@ use std::{
 #[derive(Clone, Deserialize)]
 pub struct FileSpec {
     pub url: String,
-    pub sha1: String,
+    /// SHA-1, or SHA-256 when it has 64 digits.
+    #[serde(rename = "sha1")]
+    pub hash: String,
     pub size: u64,
+}
+
+enum Hasher {
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
+
+impl Hasher {
+    fn new(expected: &str) -> Self {
+        match expected.len() {
+            64 => Self::Sha256(Sha256::new()),
+            _ => Self::Sha1(Sha1::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha1(hash) => hash.update(bytes),
+            Self::Sha256(hash) => hash.update(bytes),
+        }
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Sha1(hash) => hash.digest().to_string(),
+            Self::Sha256(hash) => {
+                let bytes = hash.finalize();
+                bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+            }
+        }
+    }
 }
 
 /// Marks an error caused only by cancellation.
@@ -124,6 +159,10 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
+    pub(crate) fn cancel(&self) -> &Cancel {
+        self.cancel
+    }
+
     pub fn running(&self) {
         (self.report)(Progress::Running);
     }
@@ -167,7 +206,7 @@ impl<'a> Installer<'a> {
         if let Ok(mut file) = File::open(path)
             && file.metadata()?.len() == spec.size
         {
-            let mut hash = Sha1::new();
+            let mut hash = Hasher::new(&spec.hash);
             let mut buf = [0; 65536];
             loop {
                 self.check()?;
@@ -177,7 +216,7 @@ impl<'a> Installer<'a> {
                 }
                 hash.update(&buf[..n]);
             }
-            return Ok(hash.digest().to_string() == spec.sha1);
+            return Ok(hash.finish() == spec.hash);
         }
         Ok(false)
     }
@@ -195,10 +234,17 @@ impl<'a> Installer<'a> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".part");
         let tmp = PathBuf::from(tmp);
-        let mut response = self.cancel.waiting(|| self.client.get(&spec.url).call())?;
+        let get = |url: &str| self.cancel.waiting(|| self.client.get(url).call());
+        let mut response = get(&spec.url)?;
+        let location = response.headers().get("location");
+        let location = location.and_then(|to| to.to_str().ok());
+        if let Some(to) = location.filter(|to| endpoints::may_redirect(&spec.url, to)) {
+            let to = to.to_owned();
+            response = get(&to)?;
+        }
         let mut reader = response.body_mut().as_reader().take(spec.size + 1);
         let mut out = File::create(&tmp)?;
-        let mut hash = Sha1::new();
+        let mut hash = Hasher::new(&spec.hash);
         let mut buf = [0; 65536];
         let mut total = 0;
         loop {
@@ -213,7 +259,7 @@ impl<'a> Installer<'a> {
         }
         drop(out);
         ensure!(
-            total == spec.size && hash.digest().to_string() == spec.sha1,
+            total == spec.size && hash.finish() == spec.hash,
             i18n::INVALID_FILE
         );
         fs::rename(tmp, path)?;
@@ -306,12 +352,17 @@ mod tests {
         let mut spec = FileSpec {
             url: "invalid".into(),
             size: 3,
-            sha1: Sha1::from(b"new").digest().to_string(),
+            hash: Sha1::from(b"new").digest().to_string(),
         };
         assert!(installer.fetch(&path, &spec).is_err());
         assert_eq!(fs::read(&path)?, b"old");
-        spec.sha1 = Sha1::from(b"old").digest().to_string();
+        spec.hash = Sha1::from(b"old").digest().to_string();
         installer.fetch(&path, &spec)?;
+        // The SHA-256 of "old".
+        spec.hash = "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4".into();
+        installer.fetch(&path, &spec)?;
+        spec.hash.replace_range(..1, "0");
+        assert!(installer.fetch(&path, &spec).is_err());
         cancel.stop();
         assert!(installer.fetch(&path, &spec).is_err());
         fs::remove_file(path)?;
@@ -358,7 +409,7 @@ mod tests {
         let spec = FileSpec {
             url: "invalid".into(),
             size: 3,
-            sha1: Sha1::from(b"new").digest().to_string(),
+            hash: Sha1::from(b"new").digest().to_string(),
         };
         let writer = installer.writer(&path)?;
         std::thread::scope(|scope| -> Result<()> {
@@ -471,7 +522,7 @@ mod tests {
         FileSpec {
             url: url.into(),
             size: bytes.len() as u64,
-            sha1: Sha1::from(bytes).digest().to_string(),
+            hash: Sha1::from(bytes).digest().to_string(),
         }
     }
 

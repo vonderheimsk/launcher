@@ -3,8 +3,9 @@ mod window;
 
 use crate::accounts::{AccountChange, Accounts, Roster};
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
-use crate::config::Overrides;
+use crate::config::{Configuration, Java, Overrides};
 use crate::i18n;
+use crate::java::Mismatch;
 use crate::jvm::{JvmSettings, Settings};
 use crate::library::{Draft, Revision, Store, Target};
 use crate::play::{Games, Gate, Session};
@@ -22,8 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
 pub use window::{
-    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JvmField, Layout, LeaveAnswer, Order,
-    Side, Turn, VersionFilter, View, WindowAction, WindowArea,
+    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaField, JvmField, Layout,
+    LeaveAnswer, Order, Side, Turn, VersionFilter, View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {
@@ -35,6 +36,21 @@ pub trait Versions: Send + Sync {
     fn listed(&self, id: &str) -> bool;
     fn load(&self, cancel: &Cancel) -> Result<Catalog, String>;
     fn check(&self, id: &str, cancel: &Cancel) -> Result<(), String>;
+
+    /// The Java that Minecraft asks for, if its metadata is on the disk.
+    fn needed_java(&self, _id: &str) -> Option<u8> {
+        None
+    }
+
+    /// The Temurin versions that can be installed, newest first.
+    fn java(&self, _: &Cancel) -> Result<Vec<String>, String> {
+        Err(i18n::UNAVAILABLE.into())
+    }
+
+    /// Runs the executable to ask for its version.
+    fn check_java(&self, _path: &str) -> Result<(), String> {
+        Err(i18n::UNAVAILABLE.into())
+    }
 }
 
 /// Protected data. Read only after authorization.
@@ -60,7 +76,7 @@ pub struct Grants {
     pub select: bool,
     /// Manages the accounts, together with access to every instance.
     pub accounts: bool,
-    /// Changes memory and JVM options, which can run other code on the PC. Creating or editing
+    /// Changes Java, memory and JVM options, which can run other code on the PC. Creating or editing
     /// an instance with them needs it too, and the defaults also need every instance.
     pub java: bool,
     /// Lets it use the screen, filters and forms, and move or close the window.
@@ -126,7 +142,7 @@ impl Grants {
     fn covers(&self, work: &Work) -> bool {
         match work {
             Work::Search { scope, .. } => self.allows(*scope),
-            Work::LoadVersions | Work::CheckVersion(_) => self.versions,
+            Work::LoadVersions | Work::CheckVersion(_) | Work::LoadJava => self.versions,
             Work::LoadLibrary(scope) => {
                 self.read
                     && match scope {
@@ -250,6 +266,7 @@ pub struct Report {
 enum Value {
     Search(SourceResult),
     Versions(Arc<Catalog>),
+    Java(Vec<String>),
     Instances(Vec<Instance>),
     Instance(Box<Instance>),
     Created(i64),
@@ -414,6 +431,14 @@ impl Inner {
         }
     }
 
+    fn replace(&self, item: &Instance) -> Result<(), Stop> {
+        self.change(|items| {
+            if let Some(old) = items.iter_mut().find(|old| old.id == item.id) {
+                *old = item.clone();
+            }
+        })
+    }
+
     fn defaults(&self) -> Result<JvmSettings, Stop> {
         let loaded = self.loaded.lock().unwrap();
         let loaded = loaded.as_ref();
@@ -456,7 +481,7 @@ impl Inner {
             })
     }
 
-    /// A draft that changes memory or JVM options needs the permission for them. One made from an
+    /// A draft that changes Java, memory or JVM options needs the permission for them. One made from an
     /// older version passes here, because the store refuses it as stale.
     fn may_set_java(&self, access: &Access, target: Option<Target>, draft: &Draft) -> bool {
         if access.rights().grants.java {
@@ -471,6 +496,26 @@ impl Inner {
         items
             .find(|item| item.id == target.instance)
             .is_none_or(|item| item.revision() != target.revision || item.config.overrides == *own)
+    }
+
+    /// Checks a new choice of Java. The caller already has the permission to make it.
+    fn settle_java(&self, old: Option<&Configuration>, draft: &mut Draft) -> Result<(), Stop> {
+        let new = &mut draft.config;
+        let old = old.map(|old| (&old.minecraft, &old.overrides));
+        let kept = old.filter(|(minecraft, own)| {
+            **minecraft == new.minecraft && own.java == new.overrides.java
+        });
+        new.overrides.java_accepted = kept.and_then(|(_, own)| own.java_accepted);
+        if old.is_some_and(|(_, own)| own.java == new.overrides.java) {
+            return Ok(());
+        }
+        if let Some(java) = new.overrides.own_java() {
+            java.check().map_err(str::to_string)?;
+            if let Java::Local(path) = java {
+                self.versions.check_java(path)?;
+            }
+        }
+        Ok(())
     }
 
     fn select_loaded(&self, id: i64) -> Result<(), Stop> {
@@ -660,6 +705,27 @@ impl Client {
         check.after = (0..batch.len()).collect();
         batch.push(check);
         self.enqueue(batch, reply)
+    }
+
+    /// The Temurin versions that can be installed, newest first.
+    pub fn load_java(&self, priority: Priority) -> Result<Pending<Vec<String>>, Refusal> {
+        let versions = self.inner.versions.clone();
+        let (request, reply) = self.request(
+            Work::LoadJava,
+            priority,
+            Box::new(move |cancel| Ok(Value::Java(versions.java(cancel)?))),
+            |value| match value {
+                Value::Java(list) => Some(list),
+                _ => None,
+            },
+        );
+        self.enqueue(vec![request], reply)
+    }
+
+    /// The Java that a Minecraft version asks for. `None` until its metadata was read once.
+    pub fn needed_java(&self, id: &str) -> Option<u8> {
+        let allowed = self.access.rights().grants.versions;
+        allowed.then(|| self.inner.versions.needed_java(id))?
     }
 
     fn load_request<T: Send + 'static>(
@@ -914,8 +980,10 @@ impl Client {
                 if !inner.may_choose(&access, None, &draft) {
                     return Err(Stop::Failed(i18n::ACCOUNT_MISSING.into()));
                 }
+                let mut checked = draft.clone();
+                inner.settle_java(None, &mut checked)?;
                 let select = access.rights().grants.select;
-                let item = inner.store.create(&draft, select)?;
+                let item = inner.store.create(&checked, select)?;
                 let id = item.id;
                 created.insert(key, (draft, id));
                 inner.change(|items| {
@@ -938,7 +1006,7 @@ impl Client {
     pub fn edit_instance(
         &self,
         target: Target,
-        draft: Draft,
+        mut draft: Draft,
     ) -> Result<Pending<Instance>, Refusal> {
         let work = Work::EditInstance(target.instance);
         let allowed = self.access.rights().grants.covers(&work);
@@ -963,12 +1031,20 @@ impl Client {
                 if !inner.may_choose(&access, Some(target.instance), &draft) {
                     return Err(Stop::Failed(i18n::ACCOUNT_MISSING.into()));
                 }
-                let item = inner.store.edit(target, &draft)?;
-                inner.change(|items| {
-                    if let Some(old) = items.iter_mut().find(|old| old.id == item.id) {
-                        *old = item.clone();
-                    }
+                let old = inner.change(|items| {
+                    let old = items.iter().find(|old| old.id == target.instance);
+                    old.map(|old| (old.revision(), old.config.clone()))
                 })?;
+                // The store refuses a stale draft, so nothing is run for it.
+                match old {
+                    Some((revision, old)) if revision == target.revision => {
+                        inner.settle_java(Some(&old), &mut draft)?;
+                    }
+                    Some(_) => return Err(Stop::Stale),
+                    None => {}
+                }
+                let item = inner.store.edit(target, &draft)?;
+                inner.replace(&item)?;
                 Ok(Value::Instance(Box::new(item)))
             },
             Value::instance,
@@ -990,13 +1066,37 @@ impl Client {
 
     /// Returns the exact instance to play, or fails if it changed.
     pub fn resolve_instance(&self, target: Target) -> Result<Pending<Instance>, Refusal> {
+        self.resolve(target, None)
+    }
+
+    fn resolve(
+        &self,
+        target: Target,
+        accepted: Option<Mismatch>,
+    ) -> Result<Pending<Instance>, Refusal> {
         let access = self.access.clone();
         self.library_work(
             Work::ResolveInstance(target.instance),
             move |inner| {
                 inner.change(|_| ())?;
-                let select = access.rights().grants.select;
-                let item = inner.store.resolve(target, select)?;
+                let Grants {
+                    select, edit, java, ..
+                } = access.rights().grants;
+                let mut item = inner.store.resolve(target, select)?;
+                let own = &mut item.config.overrides;
+                if accepted.is_some() && own.java.is_some() && own.java_accepted != accepted {
+                    own.java_accepted = accepted;
+                    // Without these permissions it counts only for this Play.
+                    if edit && java {
+                        let draft = Draft {
+                            name: item.name.clone(),
+                            account: item.account,
+                            config: item.config.clone(),
+                        };
+                        item = inner.store.edit(target, &draft)?;
+                        inner.replace(&item)?;
+                    }
+                }
                 if select {
                     inner.select_loaded(item.id)?;
                 }
@@ -1023,23 +1123,44 @@ impl Client {
     }
 
     /// Prepares the instance, opens the game and waits for it on a separate thread.
-    /// The last report is always `Finished`, `Canceled` or `Failed`, except that nothing is
-    /// reported after the permission is revoked with the game open.
+    /// The last report is always `Finished`, `Canceled`, `AskJava` or `Failed`, except that
+    /// nothing is reported after the permission is revoked with the game open.
     pub fn play(
         &self,
         target: Target,
         report: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Result<TaskId, Refusal> {
+        self.play_with(target, None, report)
+    }
+
+    /// Plays after `AskJava`. It asks again if the difference is not `accepted`. The answer is
+    /// kept in the instance when this client may also change its Java.
+    pub fn play_anyway(
+        &self,
+        target: Target,
+        accepted: Mismatch,
+        report: impl Fn(Progress) + Send + Sync + 'static,
+    ) -> Result<TaskId, Refusal> {
+        self.play_with(target, Some(accepted), report)
+    }
+
+    fn play_with(
+        &self,
+        target: Target,
+        accepted: Option<Mismatch>,
+        report: impl Fn(Progress) + Send + Sync + 'static,
+    ) -> Result<TaskId, Refusal> {
         let instance = target.instance;
         self.admit(
             |grants| grants.play && grants.instance(instance),
-            || self.start_play(target, report),
+            || self.start_play(target, accepted, report),
         )
     }
 
     fn start_play(
         &self,
         target: Target,
+        accepted: Option<Mismatch>,
         report: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Result<TaskId, Refusal> {
         let instance = target.instance;
@@ -1121,7 +1242,7 @@ impl Client {
                     }
                 }),
             );
-            let mut result = client.run_game(target, &defaults, &session);
+            let mut result = client.run_game(target, accepted, &defaults, &session);
             let rights = client.access.rights();
             let opened = ended.launched();
             if ended.revoked() && !opened {
@@ -1131,6 +1252,7 @@ impl Client {
             let (state, last) = match result {
                 Ok(()) => (State::Succeeded, Progress::Finished),
                 Err(Stop::Canceled) => (State::Canceled, Progress::Canceled),
+                Err(Stop::Java(mismatch)) => (State::Canceled, Progress::AskJava(mismatch)),
                 Err(stop) => {
                     let reason = stop.message();
                     (State::Failed(reason.clone()), Progress::Failed(reason))
@@ -1168,6 +1290,7 @@ impl Client {
     fn run_game(
         &self,
         target: Target,
+        accepted: Option<Mismatch>,
         defaults: &JvmSettings,
         session: &Session,
     ) -> Result<(), Stop> {
@@ -1175,7 +1298,7 @@ impl Client {
             return Err(Stop::Canceled);
         }
         let pending = self
-            .resolve_instance(target)
+            .resolve(target, accepted)
             .map_err(|refusal| match refusal {
                 // Play was allowed when it started, so `Denied` means revoked.
                 Refusal::Closing | Refusal::Denied => Stop::Canceled,
@@ -1321,6 +1444,7 @@ impl Shared {
 mod tests {
     mod access;
     mod accounts;
+    mod java;
     mod settings;
     mod window;
 
@@ -1469,6 +1593,20 @@ mod tests {
             self.ran.lock().unwrap().push(entry.into());
             assert_ne!(id, "panic");
             Ok(())
+        }
+        fn needed_java(&self, _: &str) -> Option<u8> {
+            Some(21)
+        }
+        fn java(&self, _: &Cancel) -> Result<Vec<String>, String> {
+            self.ran.lock().unwrap().push("java".into());
+            Ok(vec!["21.0.5+11".into()])
+        }
+        fn check_java(&self, path: &str) -> Result<(), String> {
+            self.ran.lock().unwrap().push("run".into());
+            match path.contains("broken") {
+                true => Err("not Java".into()),
+                false => Ok(()),
+            }
         }
     }
 

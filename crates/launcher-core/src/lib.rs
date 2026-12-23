@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod config;
 pub mod i18n;
+pub mod java;
 pub mod jvm;
 pub mod library;
 use config::Configuration;
@@ -56,6 +57,8 @@ pub enum Progress {
     Running,
     Finished,
     Canceled,
+    /// Nothing started. Playing needs `Client::play_anyway` with this.
+    AskJava(java::Mismatch),
     Failed(String),
 }
 

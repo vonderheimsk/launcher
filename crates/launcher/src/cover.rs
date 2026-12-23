@@ -4,6 +4,9 @@ pub fn landscape(seed: usize) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
+            if bounds.size.width <= px(0.) {
+                return;
+            }
             let step = bounds.size.width / 100.;
             let height = f32::from(bounds.size.height) / f32::from(step);
             let horizon = (height * 0.56).round() as i32;

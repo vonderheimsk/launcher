@@ -34,6 +34,8 @@ fn actions(task: TaskId) -> Vec<(WindowAction, Option<Permission>)> {
         (DiscardSettings, None),
         (SetAccountName("a".into()), None),
         (AnswerAccount(false), None),
+        (AnswerJava(false), None),
+        (AnswerJava(true), Some(Permission::Play)),
         (OpenVersions, None),
         (CloseVersions, None),
         (LoadVersions, versions),

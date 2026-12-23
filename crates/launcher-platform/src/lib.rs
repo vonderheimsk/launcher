@@ -1,6 +1,7 @@
 pub mod catalog;
 mod download;
 mod endpoints;
+mod java;
 pub mod memory;
 mod pack;
 mod schema;

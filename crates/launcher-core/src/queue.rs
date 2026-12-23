@@ -1,5 +1,6 @@
 use crate::coordinator::Refusal;
 use crate::i18n;
+use crate::java::Mismatch;
 use crate::play::Permit;
 use crate::tasks::{TaskId, Tracked, Work};
 use std::sync::{
@@ -32,6 +33,8 @@ pub enum Stop {
     /// The target changed after the caller read it.
     Stale,
     Canceled,
+    /// The Java of the instance needs to be accepted first.
+    Java(Mismatch),
 }
 
 impl Stop {
@@ -40,6 +43,7 @@ impl Stop {
             Self::Failed(reason) => reason,
             Self::Stale => i18n::STALE_INSTANCE.into(),
             Self::Canceled => i18n::TASK_CANCELED.into(),
+            Self::Java(mismatch) => mismatch.message(),
         }
     }
 }

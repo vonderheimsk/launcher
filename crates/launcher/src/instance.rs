@@ -15,6 +15,8 @@ impl Form {
             self.name.read(cx).value() != item.name
                 || self.account != item.account
                 || self.jvm_changed(&item.config.overrides, cx)
+                || self.java.read(cx).as_ref().map(Option::as_ref)
+                    != Ok(item.config.overrides.own_java())
         })
     }
 
@@ -37,6 +39,10 @@ impl Form {
         config.overrides.set_memory(memory.transpose()?);
         let options = self.own_options.then(|| self.jvm.options(cx));
         config.overrides.jvm_args = options.transpose()?;
+        let java = self.java.read(cx)?;
+        if java.as_ref() != config.overrides.own_java() {
+            config.overrides.java = java;
+        }
         Ok(config)
     }
 
@@ -111,6 +117,7 @@ impl Launcher {
 
     fn fill(&mut self, item: Instance, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_jvm(&item, window, cx);
+        self.fill_java(&item, window, cx);
         let Some(form) = &mut self.form else { return };
         actions::set_text(&form.name, item.name.clone(), window, cx);
         form.account = item.account;
@@ -363,6 +370,7 @@ impl Launcher {
                             .when(used, |el| el.child(muted(i18n::INSTANCE_IN_USE)))
                             .child(section().child(name_field(form, off)))
                             .child(section().child(self.account_field(form, off, cx)))
+                            .child(self.java_section(form, item, off, cx))
                             .children(self.jvm_sections(form, item, off, cx)),
                     ),
             )

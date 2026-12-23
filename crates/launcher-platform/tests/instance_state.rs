@@ -2,7 +2,7 @@ use anyhow::Result;
 use launcher_core::{
     Progress,
     accounts::{AccountChange, Roster},
-    config::{Configuration, Java, Loader, Overrides, Preset},
+    config::{Configuration, Loader, Overrides, Preset},
     coordinator::{
         Client, Coordinator, Grants, Instances, ProjectContext, Projects, Providers, Refusal,
         SourceResult,
@@ -39,6 +39,7 @@ fn fixture(root: &Path, version: i64) -> Result<()> {
 fn historical(pack: bool) -> Configuration {
     let overrides = Overrides {
         java: None,
+        java_accepted: None,
         min_mib: None,
         max_mib: None,
         jvm_args: None,
@@ -338,7 +339,11 @@ fn independent_settings_and_launch_guard() -> Result<()> {
     drop(db);
     for game in ["1.20.1", "1.21.1"] {
         config.minecraft = game.into();
-        config.overrides.java = Some(Java::Automatic);
+        // Nothing installs this loader yet.
+        config.loader = Some(Loader {
+            family: "Fabric".into(),
+            build: "0.16.10".into(),
+        });
         config.overrides.min_mib = Some(512);
         config.overrides.max_mib = Some(4096);
         config.overrides.jvm_args = Some(vec!["-Da=1".into(), "-Db=2".into()]);

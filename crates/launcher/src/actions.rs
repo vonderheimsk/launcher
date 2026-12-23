@@ -66,7 +66,8 @@ impl Launcher {
         );
         let asked = self.leaving.is_some() && !matches!(action, AnswerLeave(_));
         let asked = asked
-            || self.accounts.asking() && !matches!(action, AnswerAccount(_) | SetAccountName(_));
+            || self.accounts.asking() && !matches!(action, AnswerAccount(_) | SetAccountName(_))
+            || self.asks_java() && !matches!(action, AnswerJava(_));
         if !frame && (self.closing.is_some() || asked) {
             return Err(Refusal::Unavailable);
         }
@@ -99,6 +100,7 @@ impl Launcher {
             ReloadSettings => return self.drop_settings(by, true, window, cx),
             DiscardSettings => return self.drop_settings(by, false, window, cx),
             AnswerLeave(answer) => return self.answer_leave(by, answer, window, cx),
+            AnswerJava(yes) => return self.answer_java(by, yes, window, cx),
             Show(view) => return self.show_view(by, view, window, cx),
             SetAccountName(text) => return self.set_account_name(by, text, window, cx),
             AskAccount(about) => return self.ask_account(by, about, window, cx),
@@ -271,8 +273,18 @@ impl Launcher {
                 // The version list is only for Vanilla.
                 self.leave_versions();
             }
-            Field::OwnMemory(_) | Field::OwnOptions(_) | Field::Jvm(_) if form.item.is_none() => {
+            Field::OwnMemory(_) | Field::OwnOptions(_) | Field::Jvm(_) | Field::Java(_)
+                if form.item.is_none() =>
+            {
                 return Err(Refusal::Unavailable);
+            }
+            Field::Java(field) => {
+                if let Err(refusal) = self.set_java(by, field, window, cx) {
+                    if let Some(form) = &mut self.form {
+                        form.release(cx);
+                    }
+                    return Err(refusal);
+                }
             }
             Field::OwnMemory(own) => self.set_own(true, own, window, cx),
             Field::OwnOptions(own) => self.set_own(false, own, window, cx),

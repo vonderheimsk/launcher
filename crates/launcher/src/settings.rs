@@ -174,7 +174,7 @@ impl Screen {
     }
 }
 
-fn section(title: &'static str, state: String, button: Option<Button>) -> Div {
+pub(super) fn section(title: &'static str, state: String, button: Option<Button>) -> Div {
     v_flex()
         .p_4()
         .gap_3()
@@ -191,7 +191,7 @@ fn section(title: &'static str, state: String, button: Option<Button>) -> Div {
         )
 }
 
-fn notes(notes: Vec<String>) -> impl Iterator<Item = Div> {
+pub(super) fn notes(notes: Vec<String>) -> impl Iterator<Item = Div> {
     let note = |text| div().text_size(px(13.)).text_color(rgb(AMBER)).child(text);
     notes.into_iter().map(note)
 }

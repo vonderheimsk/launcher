@@ -1,5 +1,6 @@
 use crate::{
     i18n,
+    java::{self, Mismatch},
     jvm::{self, Memory},
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,9 @@ pub struct Overrides {
     pub max_mib: Option<u32>,
     /// An empty list means none, even if the default has some.
     pub jvm_args: Option<Vec<String>>,
+    /// The difference the user accepted for the Java above. Only Play writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_accepted: Option<Mismatch>,
 }
 
 impl Overrides {
@@ -45,6 +49,11 @@ impl Overrides {
     pub fn set_memory(&mut self, own: Option<Memory>) {
         self.max_mib = own.map(|memory| memory.max_mib);
         self.min_mib = own.and_then(|memory| memory.min_mib);
+    }
+
+    /// `None` uses the Java that Minecraft asks for.
+    pub fn own_java(&self) -> Option<&Java> {
+        self.java.as_ref().filter(|java| **java != Java::Automatic)
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -73,6 +82,20 @@ pub enum Java {
     Local(String),
 }
 
+impl Java {
+    /// Stricter than what a stored library accepts.
+    pub fn check(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Automatic => Ok(()),
+            Self::Distribution { name, version } => {
+                let known = name == java::TEMURIN && java::temurin_major(version).is_some();
+                known.then_some(()).ok_or(i18n::INVALID_JAVA)
+            }
+            Self::Local(path) => java::check_path(path),
+        }
+    }
+}
+
 fn valid(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
@@ -98,9 +121,7 @@ impl Configuration {
     }
 
     pub fn playable(&self) -> bool {
-        self.validate().is_ok()
-            && self.overrides.java.is_none()
-            && (self.loader.is_none() || self.preset.is_some())
+        self.validate().is_ok() && (self.loader.is_none() || self.preset.is_some())
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {

@@ -27,6 +27,7 @@ pub(super) fn title(work: &Work, items: &[Instance]) -> String {
         }
         Work::LoadVersions => i18n::TASK_LOAD_VERSIONS.into(),
         Work::CheckVersion(id) => i18n::task_check(id),
+        Work::LoadJava => i18n::TASK_LOAD_JAVA.into(),
         Work::LoadLibrary(_) => i18n::TASK_LOAD_LIBRARY.into(),
         Work::CreateInstance => i18n::TASK_CREATE.into(),
         Work::EditInstance(id) => i18n::task_edit(name(id)),
@@ -269,6 +270,7 @@ impl Launcher {
         match work {
             Work::Search { .. } => self.discover.can_retry(work),
             Work::LoadVersions => self.versions.can_load(),
+            Work::LoadJava => self.can_load_java(),
             // It leaves the current screen.
             Work::CheckVersion(_) => {
                 self.form.is_some() && self.versions.can_check() && self.settings.untouched(cx)
@@ -309,6 +311,7 @@ impl Launcher {
         match work.ok_or(Refusal::Unavailable)? {
             Work::Search { source, .. } => self.retry_search(by, source, cx),
             Work::LoadVersions => self.load_versions(by, Priority::Explicit, cx),
+            Work::LoadJava => self.load_java(by, cx),
             Work::LoadLibrary(_) => self.load_library(by, window, cx),
             Work::CheckVersion(id) => {
                 self.form_for(by, cx)?;

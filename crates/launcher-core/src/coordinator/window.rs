@@ -25,6 +25,8 @@ pub enum WindowAction {
     DiscardSettings,
     /// For the question about an unsaved change.
     AnswerLeave(LeaveAnswer),
+    /// Whether to play with a Java that Minecraft does not ask for.
+    AnswerJava(bool),
     Show(View),
     OpenVersions,
     CloseVersions,
@@ -74,6 +76,18 @@ pub enum Field {
     OwnOptions(bool),
     /// Only for a group with own values.
     Jvm(JvmField),
+    Java(JavaField),
+}
+
+/// As typed. It is read when it is saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JavaField {
+    /// The one that Minecraft asks for.
+    Automatic,
+    /// `None` asks for the list again and chooses nothing yet.
+    Temurin(Option<String>),
+    /// The path of a `java.exe`.
+    Local(String),
 }
 
 /// As typed. It is read when it is saved.
@@ -160,6 +174,7 @@ impl WindowAction {
             Self::ReloadDraft => "draft.reload",
             Self::DiscardDraft => "draft.discard",
             Self::AnswerLeave(_) => "draft.leave.answer",
+            Self::AnswerJava(_) => "game.java.answer",
             Self::Show(_) => "view.show",
             Self::SetAccountName(_) => "accounts.name",
             Self::AskAccount(_) => "accounts.ask",
@@ -197,6 +212,7 @@ impl WindowAction {
                 Self::OpenDraft(Some(id)) => grants.instance(*id),
                 // The question is about an instance or about the defaults.
                 Self::AnswerLeave(LeaveAnswer::Save) => grants.edit || grants.edits_settings(),
+                Self::AnswerJava(true) => grants.play,
                 Self::AskAccount(_) | Self::AnswerAccount(true) => grants.manages_accounts(),
                 Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
                     grants.search

@@ -19,7 +19,7 @@ pub enum Permission {
     Create,
     Select,
     Accounts,
-    /// Memory and JVM options, which can run other code on the PC.
+    /// Java, memory and JVM options, which can run other code on the PC.
     Java,
     Window,
     Instance(i64),

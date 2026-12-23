@@ -1,4 +1,3 @@
-use crate::metadata::JAVA_MAJOR;
 use std::fmt::Display;
 
 pub const LOCALE: &str = "en";
@@ -11,7 +10,7 @@ pub const SETUP_INTERRUPTED: &str = "Setup was interrupted.";
 pub const GAME_RUNNING: &str = "Minecraft is running";
 pub const GAME_CLOSED: &str = "Game closed";
 pub const SETUP_CANCELED_RESUME: &str = "Setup canceled. Click Play to resume.";
-pub const VANILLA_HINT: &str = "Vanilla · Java 21 only";
+pub const VANILLA_HINT: &str = "Vanilla";
 pub const CHOOSE_VERSION: &str = "Choose Minecraft version";
 pub const PLAN: &str = "Installation plan";
 pub const PACK_LOADER: &str = "NeoForge 21.1.172";
@@ -107,6 +106,41 @@ pub fn option_file(option: &str) -> String {
 }
 pub fn option_exit(option: &str) -> String {
     format!("{option} makes Java close without opening the game.")
+}
+pub const JAVA: &str = "Java";
+pub const JAVA_AUTOMATIC: &str = "Automatic";
+pub const JAVA_TEMURIN: &str = "Temurin version";
+pub const JAVA_LOCAL: &str = "On this PC";
+pub const JAVA_AUTOMATIC_HINT: &str =
+    "The launcher downloads the Java that Minecraft asks for and shares it between instances.";
+pub const JAVA_TEMURIN_HINT: &str = "Downloaded once from Eclipse Adoptium, when you play.";
+pub const JAVA_LOCAL_HINT: &str = "Saving runs this file once to read its version.";
+pub const JAVA_PATH_LABEL: &str = "Path of java.exe";
+pub const JAVA_PATH_EXAMPLE: &str = r"e.g. C:\Java\bin\java.exe";
+pub const JAVA_BROWSE: &str = "Browse";
+pub const JAVA_CHOOSE: &str = "Choose a version";
+pub const JAVA_CHANGE: &str = "Change version";
+pub const JAVA_LOADING: &str = "Loading Java versions…";
+pub const JAVA_NOT_CHOSEN: &str = "Choose a Temurin version, or use Automatic.";
+pub const JAVA_PATH: &str = "Enter the full path of a java.exe on this PC.";
+pub const JAVA_TITLE: &str = "Play with another Java?";
+pub const PLAY_ANYWAY: &str = "Play anyway";
+pub fn java_needed(major: impl Display) -> String {
+    format!("Minecraft asks for Java {major}")
+}
+pub fn java_mismatch(needed: impl Display, found: impl Display) -> String {
+    format!("Minecraft asks for Java {needed}, but this instance uses Java {found}.")
+}
+pub fn java_note(needed: impl Display, found: impl Display) -> String {
+    format!(
+        "{} Play asks before opening it.",
+        java_mismatch(needed, found)
+    )
+}
+pub fn java_question(name: &str, needed: impl Display, found: impl Display) -> String {
+    format!(
+        "{name} uses Java {found}, but Minecraft asks for Java {needed}. The game may not open or may close while you play. Your answer is kept until the Java or the Minecraft version changes."
+    )
 }
 pub const CANCEL: &str = "Cancel";
 pub const PAUSE: &str = "Pause";
@@ -210,7 +244,7 @@ pub const VERSIONS: &str = "Minecraft versions";
 pub const REFRESH: &str = "Refresh";
 pub const BACK: &str = "Back";
 pub const COMPATIBILITY_HINT: &str =
-    "Vanilla · Select a version to check compatibility with Java 21.";
+    "Vanilla · Select a version to check whether this build can open it.";
 pub const ALL: &str = "All";
 pub const SELECTED: &str = "Selected";
 pub const SELECT: &str = "Select";
@@ -344,6 +378,7 @@ pub const TASK_FAILED: &str = "Failed";
 pub const TASK_CANCELED: &str = "Canceled";
 pub const TASK_INTERRUPTED: &str = "Interrupted. Retry.";
 pub const TASK_LOAD_VERSIONS: &str = "Load Minecraft versions";
+pub const TASK_LOAD_JAVA: &str = "Load Java versions";
 pub fn held(state: &str, progress: &str) -> String {
     format!("{state}   ·   {progress}")
 }
@@ -461,11 +496,11 @@ pub fn metadata_mismatch(id: impl Display) -> String {
 }
 pub fn legacy_java(id: impl Display, major: impl Display) -> String {
     format!(
-        "Minecraft {id} needs Java {major} and legacy launch support. Choose a modern Java {JAVA_MAJOR} version such as 1.21.1."
+        "Minecraft {id} needs Java {major} and legacy launch support. Choose a newer version such as 1.21.1."
     )
 }
 pub fn requires_java(id: impl Display, major: impl Display) -> String {
-    format!("Minecraft {id} requires Java {major}. This build manages Java {JAVA_MAJOR} only.")
+    format!("Minecraft {id} requires Java {major}, which this build cannot install.")
 }
 pub fn legacy_natives(id: impl Display, library: impl Display) -> String {
     format!("Minecraft {id} requires legacy native extraction for {library}.")
@@ -479,11 +514,23 @@ pub fn game_exit(status: impl Display, instance: impl Display) -> String {
 pub fn prepare_failed(id: impl Display) -> String {
     format!("Could not prepare Minecraft {id}")
 }
-pub fn java_failed() -> String {
-    format!("Could not start Java {JAVA_MAJOR}.")
-}
-pub fn java_label() -> String {
-    format!("Java {JAVA_MAJOR}")
+pub const JAVA_FAILED: &str = "Could not start Java.";
+pub const JAVA_MISSING: &str = "The Java of this instance was not found. Choose another one.";
+pub const JAVA_NOT_JAVA: &str = "This file did not answer as Java. Choose another one.";
+pub const JAVA_SILENT: &str = "This Java did not answer in 10 seconds. Choose another one.";
+pub const JAVA_NOT_64: &str = "This Java is not 64-bit for x86-64. Choose another one.";
+pub const JAVA_LIST_FAILED: &str =
+    "Could not load the Java versions. Check your connection and retry.";
+pub const JAVA_UNAVAILABLE: &str =
+    "This Java version could not be found at Eclipse Adoptium. Check your connection and retry.";
+pub const JAVA_ARCHIVE: &str = "The downloaded Java is damaged or unexpected. Play tries again.";
+pub fn java_label(major: u8) -> &'static str {
+    match major {
+        17 => "Java 17",
+        21 => "Java 21",
+        25 => "Java 25",
+        _ => "Java",
+    }
 }
 
 pub const WINDOWS_RULE: &str = "Unsupported Windows version rule.";

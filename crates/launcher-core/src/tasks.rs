@@ -28,6 +28,7 @@ pub enum Work {
     },
     LoadVersions,
     CheckVersion(String),
+    LoadJava,
     LoadLibrary(Instances),
     CreateInstance,
     EditInstance(i64),

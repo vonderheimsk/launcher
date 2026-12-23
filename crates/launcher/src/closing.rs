@@ -122,7 +122,8 @@ fn next(client: &Client, cx: &mut App) -> Next {
         return Next::Stop;
     }
     let play = client.last_play();
-    if play != host.seen && matches!(&play, Some(p) if matches!(p.progress, Progress::Failed(_))) {
+    let speaks = |play: &Play| matches!(play.progress, Progress::Failed(_) | Progress::AskJava(_));
+    if play != host.seen && play.as_ref().is_some_and(speaks) {
         open(cx);
         return Next::Stop;
     }
@@ -464,6 +465,8 @@ pub(super) mod tests {
 
     fn check(name: &'static str, cancel: bool) {
         let root = std::env::temp_dir().join(format!("launcher-{name}-{}", std::process::id()));
+        // An older run may have left one with the same process ID.
+        let _ = std::fs::remove_dir_all(&root);
         let data = root.clone();
         let (done, result) = channel();
         gpui_platform::application().run(move |cx| {

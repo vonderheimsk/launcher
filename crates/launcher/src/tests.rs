@@ -15,7 +15,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -269,7 +269,10 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
 
     let mut unsupported = draft("Old");
     unsupported.config.minecraft = "1.20.1".into();
-    unsupported.config.overrides.java = Some(launcher_core::config::Java::Automatic);
+    unsupported.config.loader = Some(launcher_core::config::Loader {
+        family: "Fabric".into(),
+        build: "0.16.10".into(),
+    });
     let old = view.read_with(cx, |app, _| app.items[0].target());
     let edit = other.edit_instance(old, unsupported).unwrap();
     edit.reply.wait().unwrap();
