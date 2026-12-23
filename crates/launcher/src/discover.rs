@@ -611,6 +611,10 @@ fn project_row(index: usize, row: &[&Listing], compact: bool, cx: &mut Context<L
 
 #[cfg(test)]
 impl Discover {
+    pub(super) fn found(&self, source: Source) -> Option<Vec<Listing>> {
+        self.feeds[slot(source)].page().map(|p| p.items.clone())
+    }
+
     pub(super) fn describe(&self, cx: &gpui::App) -> String {
         let feeds = self.feeds.each_ref().map(|feed| match &feed.result {
             Some(Ok(page)) => format!("{} {}", page.items.len(), page.more),

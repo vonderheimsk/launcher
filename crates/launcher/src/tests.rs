@@ -1,3 +1,4 @@
+mod demonstration;
 mod parity;
 
 use super::*;
@@ -188,6 +189,26 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     view.read_with(cx, |app, _| {
         assert_eq!(ids(app), [2, 1]);
         assert!(app.form.is_none());
+    });
+
+    act(window, view, cx, |app, window, cx| {
+        app.act(WindowAction::OpenDraft(None), window, cx);
+        let form = app.form.as_ref().unwrap();
+        for (input, value) in [(&form.name, "C"), (&form.player, "no spaces")] {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        app.save(window, cx);
+    });
+    until(window, view, cx, |app| app.error).await;
+    act(window, view, cx, |app, window, cx| {
+        assert_eq!(app.message, i18n::INVALID_NICKNAME);
+        let player = app.form.as_ref().unwrap().player.clone();
+        player.update(cx, |input, cx| input.focus(window, cx));
+    });
+    press(window, "backspace", cx).await;
+    act(window, view, cx, |app, window, cx| {
+        assert!(app.message.is_empty() && !app.error);
+        app.act(WindowAction::DiscardDraft, window, cx);
     });
 
     // Another client saves A while its form is open here.

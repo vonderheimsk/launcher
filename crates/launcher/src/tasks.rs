@@ -15,7 +15,7 @@ pub(super) fn bind_keys(cx: &mut gpui::App) {
     ]);
 }
 
-fn title(work: &Work, items: &[Instance]) -> String {
+pub(super) fn title(work: &Work, items: &[Instance]) -> String {
     let name = |id: &i64| match items.iter().find(|i| i.id == *id) {
         Some(item) => item.name.clone(),
         None => i18n::unnamed_instance(id),
@@ -84,28 +84,30 @@ impl Launcher {
         focus.focus(window, cx);
     }
 
-    pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn task_counts(&self) -> (String, u32) {
         let tasks = self.client.tasks();
         let count = |of: fn(&State) -> bool| tasks.iter().filter(|t| of(&t.state)).count();
         let running = count(|s| matches!(s, State::Running | State::Pausing));
         let paused = count(|s| *s == State::Paused);
         let queued = count(|s| *s == State::Queued);
         let failed = count(|s| matches!(s, State::Failed(_)));
+        let color = if running + queued > 0 {
+            MINT
+        } else if failed > 0 {
+            0xff9f92
+        } else {
+            MUTED
+        };
+        (i18n::task_summary(running, paused, queued, failed), color)
+    }
+
+    pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
+        let (text, color) = self.task_counts();
         Button::new("task-summary")
             .small()
             .ghost()
             .tooltip(i18n::TASKS)
-            .child(
-                div()
-                    .text_color(rgb(if running + queued > 0 {
-                        MINT
-                    } else if failed > 0 {
-                        0xff9f92
-                    } else {
-                        MUTED
-                    }))
-                    .child(i18n::task_summary(running, paused, queued, failed)),
-            )
+            .child(div().text_color(rgb(color)).child(text))
             .on_click(cx.listener(|app, _, window, cx| {
                 app.act(WindowAction::ShowTasks(!app.tasks_open), window, cx)
             }))

@@ -79,6 +79,8 @@ struct Form {
     key: String,
     saving: bool,
     stale: bool,
+    /// Why the last save failed, until a field changes.
+    refused: Option<String>,
     /// `None` until someone uses the form that opens by itself.
     starter: Option<ClientId>,
     name: Entity<InputState>,
@@ -254,9 +256,11 @@ impl Launcher {
                     .placeholder(hint)
                     .default_value(value)
             });
-            cx.subscribe(&input, |app, _, event, _| {
+            cx.subscribe(&input, |app, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     app.touch_form();
+                    app.forget_refusal();
+                    cx.notify();
                 }
             })
             .detach();
@@ -266,6 +270,7 @@ impl Launcher {
             key: format!("form-{}", self.forms),
             saving: false,
             stale: false,
+            refused: None,
             starter,
             config: item
                 .map(|i| i.config.clone())
@@ -282,6 +287,15 @@ impl Launcher {
     fn touch_form(&mut self) {
         if let Some(form) = &mut self.form {
             form.starter.get_or_insert(self.client.id());
+        }
+    }
+
+    fn forget_refusal(&mut self) {
+        let form = self.form.as_mut().filter(|form| !form.stale);
+        let refused = form.and_then(|form| form.refused.take());
+        if refused.is_some_and(|reason| reason == self.message) {
+            self.error = false;
+            self.message.clear();
         }
     }
 
@@ -327,6 +341,7 @@ impl Launcher {
                         if let Some(form) = &mut app.form {
                             form.saving = false;
                             form.stale = stop == Stop::Stale;
+                            form.refused = Some(stop.clone().message());
                         }
                         app.fail(stop.message());
                         if app.closing.is_some() {
@@ -720,6 +735,7 @@ impl Render for Launcher {
             .when(!notice.is_empty(), |el| {
                 el.child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_6()
                         .pb_2()
                         .border_t_1()
@@ -729,7 +745,11 @@ impl Render for Launcher {
                         .pt_2()
                         .child(
                             div()
+                                .id("notice")
                                 .flex_1()
+                                .min_w_0()
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
                                 .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
                                 .child(notice),
                         )

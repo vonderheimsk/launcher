@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.1.0-dev.10"
+version = "0.1.0-dev.11"
 dependencies = [
  "async-channel",
  "gpui",
@@ -2984,14 +2984,14 @@ dependencies = [
 
 [[package]]
 name = "launcher-core"
-version = "0.1.0-dev.10"
+version = "0.1.0-dev.11"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "launcher-platform"
-version = "0.1.0-dev.10"
+version = "0.1.0-dev.11"
 dependencies = [
  "anyhow",
  "launcher-core",
