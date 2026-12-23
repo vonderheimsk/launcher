@@ -1,7 +1,10 @@
 use super::*;
 use gpui::{Div, Stateful, Window};
 use gpui_component::Sizable;
-use launcher_core::tasks::{State, Task, Work};
+use launcher_core::{
+    coordinator::{Done, Instances, Side},
+    tasks::{State, Task, Work},
+};
 
 gpui::actions!(launcher, [ToggleTasks, CloseTasks]);
 
@@ -60,18 +63,25 @@ fn status(task: &Task) -> (String, u32) {
 }
 
 impl Launcher {
-    pub(super) fn toggle_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closing.is_some() {
+    pub(super) fn show_tasks(
+        &mut self,
+        by: &Client,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Another client must not take the focus from someone typing.
+        let moves = open != self.tasks_open && by.owner();
+        self.tasks_open = open;
+        if !moves {
             return;
         }
-        self.tasks_open = !self.tasks_open;
         let focus = if self.tasks_open {
             &self.tasks_focus
         } else {
             &self.focus
         };
         focus.focus(window, cx);
-        cx.notify();
     }
 
     pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
@@ -96,7 +106,9 @@ impl Launcher {
                     }))
                     .child(i18n::task_summary(running, paused, queued, failed)),
             )
-            .on_click(cx.listener(|app, _, window, cx| app.toggle_tasks(window, cx)))
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.act(WindowAction::ShowTasks(!app.tasks_open), window, cx)
+            }))
     }
 
     pub(super) fn task_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -139,18 +151,18 @@ impl Launcher {
                             } else {
                                 i18n::TASKS_TO_TOP
                             })
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.tasks_top = !app.tasks_top;
-                                cx.notify();
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let side = if top { Side::Bottom } else { Side::Top };
+                                app.act(WindowAction::PlaceTasks(side), window, cx)
                             })),
                     )
                     .child(
                         Button::new("tasks-close")
                             .xsmall()
                             .label(i18n::CLOSE)
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.toggle_tasks(window, cx)),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.act(WindowAction::ShowTasks(false), window, cx)
+                            })),
                     ),
             )
             .child(
@@ -224,13 +236,12 @@ impl Launcher {
                         )
                     })
                     .when(retry, |row| {
-                        let work = task.work.clone();
                         row.child(
                             Button::new(("task-retry", id.get() as usize))
                                 .xsmall()
                                 .label(i18n::RETRY)
                                 .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.retry(work.clone(), window, cx)
+                                    app.act(WindowAction::RetryTask(id), window, cx)
                                 })),
                         )
                     }),
@@ -249,9 +260,10 @@ impl Launcher {
             Work::Search { .. } => self.discover.can_retry(work),
             Work::LoadVersions => self.versions.can_load(),
             Work::CheckVersion(_) => self.form.is_some() && self.versions.can_check(),
-            Work::LoadLibrary(_) => matches!(self.library, LibraryState::Failed(_)),
+            Work::LoadLibrary(Instances::All) => matches!(self.library, LibraryState::Failed(_)),
             // Repeating these needs the current contents, so the user starts them again.
-            Work::CreateInstance
+            Work::LoadLibrary(_)
+            | Work::CreateInstance
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
             | Work::ResolveInstance(_) => false,
@@ -266,28 +278,35 @@ impl Launcher {
         }
     }
 
-    fn retry(&mut self, work: Work, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_retry(&work) {
-            return;
-        }
-        match work {
-            Work::Search { .. } => self.retry_search(&work, cx),
-            Work::LoadVersions => self.load_versions(Priority::Explicit, cx),
-            Work::LoadLibrary(_) => self.load_library(window, cx),
+    pub(super) fn retry(
+        &mut self,
+        by: &Client,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        // Only the tasks that `by` could start are visible to it.
+        let task = by.tasks().into_iter().find(|task| task.id == id);
+        let failed = task.filter(|task| matches!(task.state, State::Failed(_)));
+        let work = failed.map(|task| task.work);
+        let work = work.filter(|work| self.can_retry(work));
+        match work.ok_or(Refusal::Unavailable)? {
+            Work::Search { source, .. } => self.retry_search(by, source, cx),
+            Work::LoadVersions => self.load_versions(by, Priority::Explicit, cx),
+            Work::LoadLibrary(_) => self.load_library(by, window, cx),
+            Work::CheckVersion(id) => {
+                self.form_for(by)?;
+                self.discover.open = false;
+                self.check_selection(by, id, window, cx)
+            }
+            Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
+                let item = self.items.iter().find(|i| i.id == instance).cloned();
+                self.start(by, &item.ok_or(Refusal::MissingProject)?, cx)
+            }
             Work::CreateInstance
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
-            | Work::ResolveInstance(_) => {}
-            Work::CheckVersion(id) => {
-                self.discover.open = false;
-                self.check_selection(id, window, cx);
-            }
-            Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
-                if let Some(item) = self.items.iter().find(|i| i.id == instance) {
-                    self.start(item.clone(), cx);
-                }
-            }
+            | Work::ResolveInstance(_) => Err(Refusal::Unavailable),
         }
-        cx.notify();
     }
 }

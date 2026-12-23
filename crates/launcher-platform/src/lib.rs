@@ -6,6 +6,7 @@ mod schema;
 pub mod signal;
 mod vanilla;
 pub mod versions;
+pub mod window;
 pub use vanilla::MinecraftGames;
 
 use anyhow::{Context, Result, ensure};

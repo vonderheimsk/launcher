@@ -1,0 +1,243 @@
+use super::{Client, Coordinator, Grants, Refusal};
+use crate::catalog::{Category, Loader, Source};
+use crate::queue::{Answer, Reply, reply};
+use crate::tasks::TaskId;
+use crate::versions::Kind;
+
+/// What a person can do in the window. Its controls and other clients use the same actions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WindowAction {
+    FilterLibrary(String),
+    ArrangeLibrary(Layout),
+    /// `None` starts a new instance.
+    OpenDraft(Option<i64>),
+    SetDraft(Field),
+    ReloadDraft,
+    DiscardDraft,
+    Show(View),
+    OpenVersions,
+    CloseVersions,
+    LoadVersions,
+    FilterVersions(VersionFilter),
+    PageVersions(Turn),
+    ChooseVersion(String),
+    SearchCatalog(String),
+    RetrySource(Source),
+    FilterCatalog(CatalogFilter),
+    PageCatalog(Turn),
+    /// Names a project on the visible list.
+    OpenProject {
+        source: Source,
+        id: String,
+    },
+    RetryTask(TaskId),
+    ShowTasks(bool),
+    PlaceTasks(Side),
+    CloseWindow,
+    /// Only for the owner.
+    AnswerClose(CloseAnswer),
+    Minimize,
+    Maximize,
+    Restore,
+    SetBounds(WindowArea),
+    /// The only one that works without a window.
+    ShowWindow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Grid,
+    List,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    Name(String),
+    Player(String),
+    /// The reference pack, or Vanilla.
+    Pack(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Home,
+    Discover,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionFilter {
+    Text(String),
+    Kind(Option<Kind>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Previous,
+    Next,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogFilter {
+    Source(Option<Source>),
+    Version(Option<String>),
+    Loader(Option<Loader>),
+    Category(Option<Category>),
+    Downloads(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAnswer {
+    Keep,
+    Cancel,
+    Back,
+}
+
+/// The whole window, with its frame, in pixels at 100% scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowArea {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl WindowAction {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::FilterLibrary(_) => "library.filter",
+            Self::ArrangeLibrary(_) => "library.layout",
+            Self::OpenDraft(_) => "draft.open",
+            Self::SetDraft(_) => "draft.set",
+            Self::ReloadDraft => "draft.reload",
+            Self::DiscardDraft => "draft.discard",
+            Self::Show(_) => "view.show",
+            Self::OpenVersions => "versions.open",
+            Self::CloseVersions => "versions.back",
+            Self::LoadVersions => "versions.load",
+            Self::FilterVersions(_) => "versions.filter",
+            Self::PageVersions(_) => "versions.page",
+            Self::ChooseVersion(_) => "versions.choose",
+            Self::SearchCatalog(_) | Self::RetrySource(_) => "catalog.search",
+            Self::FilterCatalog(_) => "catalog.filter",
+            Self::PageCatalog(_) => "catalog.page",
+            Self::OpenProject { .. } => "catalog.open_project",
+            Self::RetryTask(_) => "task.retry",
+            Self::ShowTasks(_) => "tasks.show",
+            Self::PlaceTasks(_) => "tasks.place",
+            Self::CloseWindow => "window.close",
+            Self::AnswerClose(_) => "window.close.answer",
+            Self::Minimize => "window.minimize",
+            Self::Maximize => "window.maximize",
+            Self::Restore => "window.restore",
+            Self::SetBounds(_) => "window.bounds",
+            Self::ShowWindow => "window.show",
+        }
+    }
+
+    /// Includes the work it always starts. The window checks work that depends on its state.
+    fn allowed(&self, grants: &Grants) -> bool {
+        grants.window
+            && match self {
+                Self::OpenDraft(Some(id)) => grants.instance(*id),
+                Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
+                    grants.search
+                }
+                Self::LoadVersions | Self::ChooseVersion(_) => grants.versions,
+                _ => true,
+            }
+    }
+}
+
+pub type Done = Result<(), Refusal>;
+
+/// An action on its way to the window. Dropping it answers that there is no window.
+pub struct Order {
+    by: Client,
+    action: WindowAction,
+    answer: Option<Answer<Done>>,
+}
+
+impl Order {
+    /// Checks again, because the permission or the window may have changed on the way.
+    pub fn run(mut self, run: impl FnOnce(&Client, WindowAction) -> Done) -> Done {
+        let mut done = self.by.check(&self.action);
+        if done.is_ok() {
+            done = run(&self.by, self.action.clone());
+        }
+        self.finish(done)
+    }
+
+    fn finish(&mut self, mut done: Done) -> Done {
+        let rights = self.by.access.rights();
+        if !self.by.permits(&rights.grants, &self.action) {
+            done = Err(Refusal::Denied);
+        }
+        if let Some(answer) = self.answer.take() {
+            answer.send(done);
+        }
+        done
+    }
+}
+
+impl Drop for Order {
+    fn drop(&mut self) {
+        if self.answer.is_some() {
+            let _ = self.finish(Err(Refusal::WindowRequired));
+        }
+    }
+}
+
+pub(super) type Port = Box<dyn Fn(Order) + Send + Sync>;
+
+impl Coordinator {
+    /// Sends the actions of other clients to the process that owns the window. Only once.
+    pub fn attach(&self, port: impl Fn(Order) + Send + Sync + 'static) {
+        let _ = self.0.window.set(Box::new(port));
+    }
+}
+
+impl Client {
+    pub fn owner(&self) -> bool {
+        self.access.owner
+    }
+
+    fn permits(&self, grants: &Grants, action: &WindowAction) -> bool {
+        let owned = self.access.owner || !matches!(action, WindowAction::AnswerClose(_));
+        owned && action.allowed(grants)
+    }
+
+    fn check(&self, action: &WindowAction) -> Done {
+        if !self.permits(&self.access.rights().grants, action) {
+            return Err(Refusal::Denied);
+        }
+        self.inner.open()
+    }
+
+    /// For the window itself, which runs it at once.
+    pub fn order(&self, action: WindowAction) -> Order {
+        Order {
+            by: self.clone(),
+            action,
+            answer: None,
+        }
+    }
+
+    /// Asks the window to run the action. Refused with `WindowRequired` while it is closed.
+    pub fn act(&self, action: WindowAction) -> Reply<Done> {
+        let (answer, reply) = reply();
+        let mut order = self.order(action);
+        order.answer = Some(answer);
+        if let Err(refusal) = self.check(&order.action) {
+            let _ = order.finish(Err(refusal));
+        } else if let Some(port) = self.inner.window.get() {
+            port(order);
+        }
+        reply
+    }
+}

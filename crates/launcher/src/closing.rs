@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{AnyWindowHandle, App, AsyncApp, Div, Global, WeakEntity, rgba};
 use gpui_component::FocusTrapElement;
-use launcher_core::{Progress, tasks::Play};
+use launcher_core::{Progress, coordinator::Order, tasks::Play};
 use launcher_platform::signal::Signal;
 
 /// Owns the work of this process, with or without a window.
@@ -31,7 +31,12 @@ pub(super) fn run(coordinator: Coordinator, signal: Option<Signal>, cx: &mut App
         });
         cx.spawn(async move |cx| {
             while rx.recv().await.is_ok() {
-                cx.update(show);
+                cx.update(|cx| {
+                    if let Some(signal) = &cx.global::<Host>().signal {
+                        signal.answered();
+                    }
+                    show(cx);
+                });
             }
         })
         .detach();
@@ -43,6 +48,7 @@ pub(super) fn run(coordinator: Coordinator, signal: Option<Signal>, cx: &mut App
         opening: false,
         seen: None,
     });
+    listen(cx);
     cx.on_window_closed(|cx, _| {
         if !cx.windows().is_empty() {
             return;
@@ -52,6 +58,45 @@ pub(super) fn run(coordinator: Coordinator, signal: Option<Signal>, cx: &mut App
     })
     .detach();
     open(cx);
+}
+
+/// Runs the window actions of other clients, one at a time.
+fn listen(cx: &mut App) {
+    let (tx, rx) = async_channel::unbounded();
+    cx.global::<Host>().coordinator.attach(move |order| {
+        let _ = tx.try_send(order);
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(order) = rx.recv().await {
+            // A window that was just asked for takes a moment to exist.
+            for _ in 0..100 {
+                if !cx.update(|cx| cx.global::<Host>().opening) {
+                    break;
+                }
+                let wait = Duration::from_millis(20);
+                cx.background_executor().timer(wait).await;
+            }
+            cx.update(|cx| run_order(order, cx));
+        }
+    })
+    .detach();
+}
+
+fn run_order(order: Order, cx: &mut App) {
+    let _ = order.run(|by, action| {
+        if action == WindowAction::ShowWindow {
+            show(cx);
+            return Ok(());
+        }
+        let host = cx.global::<Host>();
+        let (window, view) = host.window.clone().ok_or(Refusal::WindowRequired)?;
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| app.perform(by, action, window, cx))
+            })
+            .and_then(|done| done)
+            .unwrap_or(Err(Refusal::WindowRequired))
+    });
 }
 
 /// Keeps the process until its work ends.
@@ -96,12 +141,9 @@ fn owner(coordinator: &Coordinator) -> Client {
     coordinator.owner("window")
 }
 
-/// Someone opened the launcher again.
+/// Someone opened the launcher again, or another client asked for the window.
 fn show(cx: &mut App) {
     let host = cx.global::<Host>();
-    if let Some(signal) = &host.signal {
-        signal.answered();
-    }
     let Some((window, view)) = host.window.clone() else {
         return open(cx);
     };
@@ -119,7 +161,7 @@ fn open(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1060.), px(700.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(660.), px(565.))),
+        window_min_size: Some(size(px(actions::MIN_WIDTH), px(actions::MIN_HEIGHT))),
         show: !cfg!(test),
         focus: !cfg!(test),
         ..Default::default()
@@ -135,7 +177,7 @@ fn open(cx: &mut App) {
         let guard = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             guard
-                .update(cx, |app, cx| app.request_close(window, cx))
+                .update(cx, |app, cx| app.act(WindowAction::CloseWindow, window, cx))
                 .is_err()
         });
         cx.new(|cx| Root::new(view, window, cx))
@@ -173,7 +215,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn leave(&mut self, cancel: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn leave(&mut self, cancel: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.closing = Some(Closing::Leaving { cancel });
         self.wanted = false;
         if cancel {
@@ -257,24 +299,23 @@ impl Launcher {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(
-                            Button::new("close-keep")
-                                .primary()
-                                .label(keep)
-                                .on_click(cx.listener(|app, _, w, cx| app.leave(false, w, cx))),
-                        )
+                        .child(Button::new("close-keep").primary().label(keep).on_click(
+                            cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::AnswerClose(CloseAnswer::Keep), w, cx)
+                            }),
+                        ))
                         .when_some(cancel, |el, label| {
-                            el.child(
-                                Button::new("close-cancel")
-                                    .label(label)
-                                    .on_click(cx.listener(|app, _, w, cx| app.leave(true, w, cx))),
-                            )
+                            el.child(Button::new("close-cancel").label(label).on_click(
+                                cx.listener(|app, _, w, cx| {
+                                    app.act(WindowAction::AnswerClose(CloseAnswer::Cancel), w, cx)
+                                }),
+                            ))
                         })
-                        .child(
-                            Button::new("close-back")
-                                .label(i18n::GO_BACK)
-                                .on_click(cx.listener(|app, _, w, cx| app.stay(w, cx))),
-                        ),
+                        .child(Button::new("close-back").label(i18n::GO_BACK).on_click(
+                            cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::AnswerClose(CloseAnswer::Back), w, cx)
+                            }),
+                        )),
                 ),
         };
         let cover = div()
@@ -290,7 +331,7 @@ impl Launcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::tests::{Gate, press, settle};
     use launcher_core::{
@@ -336,9 +377,9 @@ mod tests {
         }
     }
 
-    type Shown = (AnyWindowHandle, Entity<Launcher>);
+    pub type Shown = (AnyWindowHandle, Entity<Launcher>);
 
-    async fn shown(cx: &mut AsyncApp) -> Shown {
+    pub async fn shown(cx: &mut AsyncApp) -> Shown {
         for _ in 0..100 {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
@@ -355,7 +396,7 @@ mod tests {
         panic!("no window");
     }
 
-    async fn gone(cx: &mut AsyncApp) {
+    pub async fn gone(cx: &mut AsyncApp) {
         for _ in 0..100 {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
@@ -367,7 +408,7 @@ mod tests {
         panic!("the window stayed");
     }
 
-    fn act(
+    pub fn act(
         (window, view): &Shown,
         cx: &mut AsyncApp,
         run: impl FnOnce(&mut Launcher, &mut Window, &mut Context<Launcher>),
@@ -377,6 +418,13 @@ mod tests {
                 view.update(cx, |app, cx| run(app, window, cx))
             })
             .unwrap()
+    }
+
+    fn play(shown: &Shown, cx: &mut AsyncApp) {
+        act(shown, cx, |app, _, cx| {
+            let (client, item) = (app.client.clone(), app.items[0].clone());
+            app.start(&client, &item, cx).unwrap();
+        });
     }
 
     fn search(app: &Launcher) {
@@ -441,7 +489,7 @@ mod tests {
 
                 // A save that fails keeps the window and the form.
                 act(&first, cx, |app, window, cx| {
-                    app.edit(None, window, cx);
+                    app.act(WindowAction::OpenDraft(None), window, cx);
                     let form = app.form.as_ref().unwrap();
                     for (input, value) in [(&form.name, "A"), (&form.player, "Player")] {
                         input.update(cx, |input, cx| input.set_value(value, window, cx));
@@ -460,7 +508,7 @@ mod tests {
                 });
 
                 // A game that fails in background brings the window back once.
-                act(&first, cx, |app, _, cx| app.start(app.items[0].clone(), cx));
+                play(&first, cx);
                 settle(first.0, cx).await;
                 act(&first, cx, |app, window, cx| {
                     app.request_close(window, cx);
@@ -481,9 +529,7 @@ mod tests {
 
                 // Closing in background resumes a paused preparation.
                 end.send(Err(Stop::Stale)).unwrap();
-                act(&second, cx, |app, _, cx| {
-                    app.start(app.items[0].clone(), cx)
-                });
+                play(&second, cx);
                 settle(second.0, cx).await;
                 act(&second, cx, |app, _, _| {
                     assert!(app.client.pause(app.job.unwrap()));
@@ -508,9 +554,7 @@ mod tests {
 
                 // Also one paused while the window was still closing.
                 end.send(Err(Stop::Stale)).unwrap();
-                act(&second, cx, |app, _, cx| {
-                    app.start(app.items[0].clone(), cx)
-                });
+                play(&second, cx);
                 settle(second.0, cx).await;
                 act(&second, cx, |app, window, cx| {
                     app.leave(false, window, cx);

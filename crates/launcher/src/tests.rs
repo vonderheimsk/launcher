@@ -1,3 +1,5 @@
+mod parity;
+
 use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};
 use launcher_core::{
@@ -147,7 +149,8 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         app.client = client(Gate::default());
         app.items.clear();
         app.form = None;
-        app.load_library(window, cx);
+        let client = app.client.clone();
+        app.load_library(&client, window, cx).unwrap();
         assert!(matches!(app.library, LibraryState::Loading));
     });
     until(window, view, cx, |app| {
@@ -165,12 +168,13 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     let other = shared.client("other", Grants::owner());
     act(window, view, cx, |app, window, cx| {
         app.client = shared.owner("window");
-        app.load_library(window, cx);
+        let client = app.client.clone();
+        app.load_library(&client, window, cx).unwrap();
     });
     until(window, view, cx, |app| app.ready() && app.form.is_some()).await;
     for name in ["A", "B"] {
         act(window, view, cx, |app, window, cx| {
-            app.edit(None, window, cx);
+            app.act(WindowAction::OpenDraft(None), window, cx);
             let form = app.form.as_ref().unwrap();
             for (input, value) in [(&form.name, name), (&form.player, "Player")] {
                 input.update(cx, |input, cx| input.set_value(value, window, cx));
@@ -189,7 +193,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     // Another client saves A while its form is open here.
     let seen = other.library().unwrap()[1].clone();
     act(window, view, cx, |app, window, cx| {
-        app.edit(Some(&seen), window, cx);
+        app.act(WindowAction::OpenDraft(Some(seen.id)), window, cx);
         let name = app.form.as_ref().unwrap().name.clone();
         name.update(cx, |input, cx| input.set_value("Mine", window, cx));
     });
@@ -207,7 +211,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         assert_eq!(app.items[1].name, "Theirs");
     });
     act(window, view, cx, |app, window, cx| {
-        app.reload_form(window, cx);
+        app.act(WindowAction::ReloadDraft, window, cx);
         let form = app.form.as_ref().unwrap();
         assert_eq!(form.name.read(cx).value(), "Theirs");
         let name = form.name.clone();
@@ -230,7 +234,8 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     edit.reply.wait().unwrap();
     act(window, view, cx, |app, _, cx| {
         app.sync();
-        app.start(app.items[0].clone(), cx);
+        let (client, item) = (app.client.clone(), app.items[0].clone());
+        app.start(&client, &item, cx).unwrap();
         assert!(app.job.is_some() && app.playing == Some(1));
     });
     until(window, view, cx, |app| app.job.is_none()).await;
@@ -253,8 +258,8 @@ async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &m
         window
             .update(cx, |_, window, cx| {
                 view.update(cx, |app, cx| {
-                    app.open_versions(cx);
-                    app.check_selection(id.into(), window, cx);
+                    app.act(WindowAction::OpenVersions, window, cx);
+                    app.act(WindowAction::ChooseVersion(id.into()), window, cx);
                 })
             })
             .unwrap()
@@ -264,18 +269,21 @@ async fn check_versions(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &m
             view.update(cx, |app, cx| {
                 app.client = client(gate.clone());
                 app.discover.open = false;
-                app.edit(None, window, cx);
-                app.open_versions(cx);
+                app.act(WindowAction::OpenDraft(None), window, cx);
+                app.act(WindowAction::OpenVersions, window, cx);
             })
         })
         .unwrap();
     settle(window, cx).await;
 
     select("1.20.6", cx);
-    view.update(cx, |app, _| {
-        app.cancel_check();
-        app.versions.open = false;
-    });
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.act(WindowAction::CloseVersions, window, cx)
+            })
+        })
+        .unwrap();
     select("1.21", cx);
     gate.open.store(true, Ordering::Relaxed);
     settle(window, cx).await;
@@ -351,7 +359,7 @@ fn keyboard_and_retry_guards() {
                     view.update(cx, |app, cx| {
                         assert!(app.ready());
                         app.items = vec![Instance::validated(1, "A", "Player").unwrap()];
-                        app.edit(None, window, cx);
+                        app.act(WindowAction::OpenDraft(None), window, cx);
                         assert!(!app.can_retry(&retry));
                         let name = app.form.as_ref().unwrap().name.clone();
                         name.update(cx, |input, cx| input.focus(window, cx));
@@ -371,7 +379,11 @@ fn keyboard_and_retry_guards() {
             press(window, "escape", cx).await;
             assert!(!view.read_with(cx, |app, _| app.tasks_open));
 
-            view.update(cx, |app, cx| app.check_source_switch(cx));
+            window
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |app, cx| app.check_source_switch(window, cx))
+                })
+                .unwrap();
 
             view.update(cx, |app, cx| {
                 app.discover.open = true;

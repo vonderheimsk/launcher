@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod actions;
 mod closing;
 mod cover;
 mod discover;
@@ -20,7 +21,10 @@ use gpui_component::{
 use launcher_core::{
     Instance, Progress,
     config::Configuration,
-    coordinator::{Client, Coordinator, Pending, ProjectContext, Projects},
+    coordinator::{
+        Client, ClientId, CloseAnswer, Coordinator, Field, Pending, ProjectContext, Projects,
+        Refusal, WindowAction,
+    },
     i18n,
     library::{Draft, Target},
     metadata,
@@ -75,6 +79,8 @@ struct Form {
     key: String,
     saving: bool,
     stale: bool,
+    /// `None` until someone uses the form that opens by itself.
+    starter: Option<ClientId>,
     name: Entity<InputState>,
     player: Entity<InputState>,
 }
@@ -124,6 +130,8 @@ struct Launcher {
     /// Set while the preparation is pausing or paused.
     held: Option<&'static str>,
     error: bool,
+    /// Opens a page in the browser.
+    browse: fn(&str, &mut gpui::App),
 }
 
 impl Launcher {
@@ -135,9 +143,10 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_INSTANCES));
-        cx.subscribe_in(&search, window, |_, _, event, _, cx| {
+        cx.subscribe_in(&search, window, |app, input, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                cx.notify();
+                let text = input.read(cx).value().to_string();
+                app.act(WindowAction::FilterLibrary(text), window, cx);
             }
         })
         .detach();
@@ -166,6 +175,7 @@ impl Launcher {
             running: false,
             held: None,
             error: false,
+            browse: |url, cx| cx.open_url(url),
         };
         app.focus.focus(window, cx);
         // Shortcuts need a focused element on screen.
@@ -187,6 +197,12 @@ impl Launcher {
                 changes.next().await;
                 let shown = this.update_in(cx, |app, window, cx| {
                     app.sync();
+                    // Another client loaded it.
+                    if matches!(app.library, LibraryState::Failed(_))
+                        && app.client.library().is_some()
+                    {
+                        app.library_loaded(window, cx);
+                    }
                     app.update_question(window, cx);
                     cx.notify()
                 });
@@ -202,7 +218,8 @@ impl Launcher {
         if app.client.library().is_some() {
             app.library_loaded(window, cx);
         } else {
-            app.load_library(window, cx);
+            let client = app.client.clone();
+            let _ = app.load_library(&client, window, cx);
         }
         app
     }
@@ -212,7 +229,13 @@ impl Launcher {
         self.message = reason;
     }
 
-    fn edit(&mut self, item: Option<&Instance>, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit(
+        &mut self,
+        item: Option<&Instance>,
+        starter: Option<ClientId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let player = item
             .or(self.items.first())
             .map(|i| i.player.clone())
@@ -225,30 +248,45 @@ impl Launcher {
             }
         });
         self.forms += 1;
+        let mut field = |hint: &'static str, value: String| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(hint)
+                    .default_value(value)
+            });
+            cx.subscribe(&input, |app, _, event, _| {
+                if matches!(event, InputEvent::Change) {
+                    app.touch_form();
+                }
+            })
+            .detach();
+            input
+        };
         self.form = Some(Form {
             key: format!("form-{}", self.forms),
             saving: false,
             stale: false,
+            starter,
             config: item
                 .map(|i| i.config.clone())
                 .unwrap_or_else(|| Configuration::reference(false)),
             target: item.map(Instance::target),
-            name: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(i18n::NAME_EXAMPLE)
-                    .default_value(name)
-            }),
-            player: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(i18n::NICKNAME)
-                    .default_value(player)
-            }),
+            name: field(i18n::NAME_EXAMPLE, name),
+            player: field(i18n::NICKNAME, player),
         });
         self.message.clear();
         cx.notify();
     }
 
+    /// The form that opens by itself belongs to the user from the first change.
+    fn touch_form(&mut self) {
+        if let Some(form) = &mut self.form {
+            form.starter.get_or_insert(self.client.id());
+        }
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.touch_form();
         let Some(form) = self.form.as_mut().filter(|f| !f.saving && !f.stale) else {
             return;
         };
@@ -302,20 +340,6 @@ impl Launcher {
         .detach();
     }
 
-    fn reload_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync();
-        let id = self
-            .form
-            .as_ref()
-            .and_then(|f| f.target)
-            .map(|t| t.instance);
-        match self.items.iter().find(|i| Some(i.id) == id).cloned() {
-            Some(item) => self.edit(Some(&item), window, cx),
-            None => self.fail(i18n::INSTANCE_MISSING.into()),
-        }
-        cx.notify();
-    }
-
     fn select(&mut self, id: i64, cx: &mut Context<Self>) {
         cx.notify();
         let pending = match self.client.select_instance(id) {
@@ -335,13 +359,18 @@ impl Launcher {
         .detach();
     }
 
-    fn load_library(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn load_library(
+        &mut self,
+        by: &Client,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Refusal> {
         cx.notify();
-        let pending = match self.client.load_library() {
+        let pending = match by.load_library() {
             Ok(pending) => pending,
             Err(refusal) => {
                 self.library = LibraryState::Failed(refusal.message().into());
-                return;
+                return Err(refusal);
             }
         };
         self.library = LibraryState::Loading;
@@ -356,13 +385,14 @@ impl Launcher {
             });
         })
         .detach();
+        Ok(())
     }
 
     fn library_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.library = LibraryState::Ready;
         self.sync();
         if self.items.is_empty() {
-            self.edit(None, window, cx);
+            self.edit(None, None, window, cx);
         }
     }
 
@@ -431,21 +461,31 @@ impl Launcher {
                     Button::new("library-retry")
                         .primary()
                         .label(i18n::RETRY)
-                        .on_click(cx.listener(|app, _, window, cx| app.load_library(window, cx))),
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            let client = app.client.clone();
+                            let _ = app.load_library(&client, window, cx);
+                        })),
                 ),
             _ => body.child(muted(i18n::LOADING_LIBRARY)),
         }
     }
 
-    fn start(&mut self, item: Instance, cx: &mut Context<Self>) {
+    fn start(
+        &mut self,
+        by: &Client,
+        item: &Instance,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Refusal> {
         if self.job.is_some() {
-            return;
+            return Err(Refusal::Unavailable);
         }
         cx.notify();
-        match self.client.play(item.target(), |_| {}) {
+        let started = by.play(item.target(), |_| {});
+        match &started {
             Ok(_) => self.sync(),
             Err(refusal) => self.fail(refusal.message().into()),
         }
+        started.map(drop)
     }
 
     fn editor(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
@@ -485,9 +525,9 @@ impl Launcher {
                                         Button::new("versions")
                                             .label(i18n::CHOOSE_VERSION)
                                             .disabled(form.saving)
-                                            .on_click(
-                                                cx.listener(|app, _, _, cx| app.open_versions(cx)),
-                                            ),
+                                            .on_click(cx.listener(|app, _, w, cx| {
+                                                app.act(WindowAction::OpenVersions, w, cx)
+                                            })),
                                     ),
                             )
                         })
@@ -533,26 +573,14 @@ impl Launcher {
                                             i18n::USE_PACK
                                         })
                                         .on_click(cx.listener(|app, _, w, cx| {
-                                            if let Some(form) = app.form.as_mut() {
-                                                form.config = Configuration::reference(
-                                                    form.config.preset.is_none(),
-                                                );
-                                                let name = form.name.read(cx).value();
-                                                if name.is_empty()
-                                                    || name == metadata::instance_label()
-                                                    || name == i18n::PACK_DEFAULT_NAME
-                                                {
-                                                    let label = if form.config.preset.is_some() {
-                                                        i18n::PACK_DEFAULT_NAME.to_string()
-                                                    } else {
-                                                        metadata::instance_label()
-                                                    };
-                                                    form.name.update(cx, |input, cx| {
-                                                        input.set_value(label, w, cx)
-                                                    });
-                                                }
-                                                cx.notify();
-                                            }
+                                            let form = app.form.as_ref();
+                                            let pack =
+                                                form.is_some_and(|f| f.config.preset.is_none());
+                                            app.act(
+                                                WindowAction::SetDraft(Field::Pack(pack)),
+                                                w,
+                                                cx,
+                                            )
                                         })),
                                 )
                             },
@@ -579,16 +607,16 @@ impl Launcher {
                                         Button::new("cancel")
                                             .label(i18n::CANCEL)
                                             .disabled(form.saving)
-                                            .on_click(cx.listener(|app, _, _, cx| {
-                                                app.form = None;
-                                                app.message.clear();
-                                                cx.notify();
+                                            .on_click(cx.listener(|app, _, w, cx| {
+                                                app.act(WindowAction::DiscardDraft, w, cx)
                                             })),
                                     )
                                 })
                                 .when(form.stale, |row| {
                                     row.child(Button::new("reload").label(i18n::RELOAD).on_click(
-                                        cx.listener(|app, _, w, cx| app.reload_form(w, cx)),
+                                        cx.listener(|app, _, w, cx| {
+                                            app.act(WindowAction::ReloadDraft, w, cx)
+                                        }),
                                     ))
                                 })
                                 .child(
@@ -675,14 +703,14 @@ impl Render for Launcher {
             .text_color(rgb(0xf1f3f5))
             .text_size(px(14.))
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|app, _: &tasks::ToggleTasks, window, cx| app.toggle_tasks(window, cx)),
-            )
+            .on_action(cx.listener(|app, _: &tasks::ToggleTasks, window, cx| {
+                app.act(WindowAction::ShowTasks(!app.tasks_open), window, cx)
+            }))
             .on_action(cx.listener(|app, _: &tasks::CloseTasks, window, cx| {
                 if app.closing == Some(closing::Closing::Asking) {
-                    app.stay(window, cx);
+                    app.act(WindowAction::AnswerClose(CloseAnswer::Back), window, cx);
                 } else if app.tasks_open {
-                    app.toggle_tasks(window, cx);
+                    app.act(WindowAction::ShowTasks(false), window, cx);
                 } else {
                     cx.propagate();
                 }

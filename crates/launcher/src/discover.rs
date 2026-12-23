@@ -7,7 +7,7 @@ use gpui_component::{
 };
 use launcher_core::{
     catalog::{Category, Listing, Loader, Page, Query, Source, projects},
-    coordinator::{Scope, Search, SourceResult, Sources},
+    coordinator::{CatalogFilter, Done, Permission, Scope, Search, SourceResult, Sources, Turn},
     tasks::Work,
 };
 
@@ -36,6 +36,7 @@ impl Feed {
     }
 }
 
+const VERSIONS: [&str; 4] = ["1.21.1", "1.21", "1.20.1", "1.19.2"];
 const SOURCES: [Source; 2] = [Source::Modrinth, Source::CurseForge];
 
 fn slot(source: Source) -> usize {
@@ -51,14 +52,16 @@ pub(super) struct Discover {
     query: Query,
     source: Option<Source>,
     feeds: [Feed; 2],
+    /// Who asked for the current query. Its permissions cover the searches.
+    by: Option<Client>,
 }
 
 impl Discover {
     pub fn new(window: &mut Window, cx: &mut Context<Launcher>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_MODS));
-        cx.subscribe_in(&input, window, |app, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) && app.discover.open {
-                app.submit(cx);
+        cx.subscribe_in(&input, window, |app, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                app.search_typed(window, cx);
             }
         })
         .detach();
@@ -71,6 +74,7 @@ impl Discover {
             },
             source: None,
             feeds: Default::default(),
+            by: None,
         }
     }
     fn retry_slot(&self, work: &Work) -> Option<usize> {
@@ -91,6 +95,31 @@ impl Discover {
     fn includes(&self, i: usize) -> bool {
         self.source.is_none_or(|s| s == SOURCES[i])
     }
+    fn shown(&self) -> impl Iterator<Item = (usize, &Feed)> {
+        let feeds = self.feeds.iter().enumerate();
+        feeds.filter(|(i, _)| self.includes(*i))
+    }
+    fn loading(&self) -> bool {
+        self.shown().any(|(_, feed)| feed.result.is_none())
+    }
+    fn more(&self) -> bool {
+        self.shown()
+            .any(|(_, feed)| feed.page().is_some_and(|p| p.more))
+    }
+    /// The controls exist only on this screen.
+    fn visible(&self) -> Done {
+        match self.open {
+            true => Ok(()),
+            false => Err(Refusal::Unavailable),
+        }
+    }
+    fn typed(&self, cx: &gpui::App) -> Query {
+        Query {
+            text: self.input.read(cx).value().trim().to_owned(),
+            page: 0,
+            ..self.query.clone()
+        }
+    }
     fn rows(&self, i: usize) -> &[Listing] {
         if self.includes(i) {
             self.feeds[i].items()
@@ -101,57 +130,152 @@ impl Discover {
 }
 
 impl Launcher {
-    pub(super) fn retry_search(&mut self, work: &Work, cx: &mut Context<Self>) {
-        if let Some(i) = self.discover.retry_slot(work) {
-            self.discover.feeds[i].result = None;
-            self.discover.open = true;
-            self.fetch_catalog(Priority::Explicit, cx);
-        }
-    }
-
-    pub(super) fn show_catalog(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.discover.open = open;
-        self.fetch_catalog(Priority::Automatic, cx);
-    }
-
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        self.restart_query(cx);
-        self.refresh_catalog(cx);
-    }
-
-    fn select_source(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
-        self.discover.source = source;
-        if self.restart_query(cx) {
-            self.refresh_catalog(cx);
-        } else {
-            self.fetch_catalog(Priority::Explicit, cx);
-        }
-    }
-
-    fn restart_query(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn retry_search(
+        &mut self,
+        by: &Client,
+        source: Source,
+        cx: &mut Context<Self>,
+    ) -> Done {
         let d = &mut self.discover;
+        d.feeds[slot(source)].result = None;
+        d.open = true;
+        let (query, source) = (d.query.clone(), d.source);
+        self.request_catalog(by, query, source, false, cx)
+    }
+
+    pub(super) fn retry_source(
+        &mut self,
+        by: &Client,
+        source: Source,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let d = &self.discover;
+        let i = slot(source);
+        if !d.open || !d.includes(i) || !matches!(d.feeds[i].result, Some(Err(_))) {
+            return Err(Refusal::Unavailable);
+        }
+        self.retry_search(by, source, cx)
+    }
+
+    pub(super) fn show_view(
+        &mut self,
+        by: &Client,
+        discover: bool,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let d = &mut self.discover;
+        if discover && d.shown().any(|(_, feed)| feed.idle()) {
+            if !by.has(Permission::Search) {
+                return Err(Refusal::Denied);
+            }
+            d.by = Some(by.clone());
+        }
+        d.open = discover;
+        self.fetch_catalog(Priority::Automatic, cx)
+    }
+
+    fn search_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.discover.input.read(cx).value().to_string();
+        self.act(WindowAction::SearchCatalog(text), window, cx);
+    }
+
+    pub(super) fn search_catalog(
+        &mut self,
+        by: &Client,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        self.discover.visible()?;
+        actions::set_text(&self.discover.input, text, window, cx);
+        let (query, source) = (self.discover.typed(cx), self.discover.source);
+        self.request_catalog(by, query, source, true, cx)
+    }
+
+    pub(super) fn filter_catalog(
+        &mut self,
+        by: &Client,
+        filter: CatalogFilter,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        self.discover.visible()?;
+        let mut query = self.discover.typed(cx);
+        let mut source = self.discover.source;
+        let mut refresh = true;
+        match filter {
+            CatalogFilter::Source(only) => {
+                source = only;
+                refresh = query != self.discover.query;
+            }
+            CatalogFilter::Version(version) => {
+                let listed = |v: &str| VERSIONS.contains(&v);
+                if !version.as_deref().is_none_or(listed) {
+                    return Err(Refusal::Unavailable);
+                }
+                query.version = version;
+            }
+            CatalogFilter::Loader(loader) => query.loader = loader,
+            CatalogFilter::Category(category) => query.category = category,
+            CatalogFilter::Downloads(downloads) => query.downloads = downloads,
+        }
+        self.request_catalog(by, query, source, refresh, cx)
+    }
+
+    pub(super) fn page_catalog(&mut self, by: &Client, turn: Turn, cx: &mut Context<Self>) -> Done {
+        let d = &self.discover;
+        d.visible()?;
+        let page = match turn {
+            Turn::Previous => d.query.page.checked_sub(1),
+            Turn::Next => (!d.loading() && d.more()).then_some(d.query.page + 1),
+        };
         let query = Query {
-            text: d.input.read(cx).value().trim().to_owned(),
-            page: 0,
+            page: page.ok_or(Refusal::Unavailable)?,
             ..d.query.clone()
         };
-        let changed = query != d.query;
-        d.query = query;
-        changed
+        self.request_catalog(by, query, d.source, true, cx)
     }
 
-    fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
-        for feed in &mut self.discover.feeds {
-            feed.result = None;
+    pub(super) fn project_url(&self, source: Source, id: &str) -> Result<String, Refusal> {
+        let d = &self.discover;
+        d.visible()?;
+        let row = d.rows(slot(source)).iter().find(|item| item.id == id);
+        Ok(row.ok_or(Refusal::NotListed)?.url())
+    }
+
+    /// Changes nothing if it needs a search that `by` may not start.
+    fn request_catalog(
+        &mut self,
+        by: &Client,
+        query: Query,
+        source: Option<Source>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let d = &mut self.discover;
+        let starts = SOURCES.iter().zip(&d.feeds).any(|(name, feed)| {
+            source.is_none_or(|source| source == *name) && (refresh || feed.idle())
+        });
+        if starts {
+            if !by.has(Permission::Search) {
+                return Err(Refusal::Denied);
+            }
+            d.by = Some(by.clone());
         }
-        self.fetch_catalog(Priority::Explicit, cx);
+        d.query = query;
+        d.source = source;
+        if refresh {
+            for feed in &mut d.feeds {
+                feed.result = None;
+            }
+        }
+        self.fetch_catalog(Priority::Explicit, cx)
     }
 
-    fn fetch_catalog(&mut self, priority: Priority, cx: &mut Context<Self>) {
+    fn fetch_catalog(&mut self, priority: Priority, cx: &mut Context<Self>) -> Done {
         cx.notify();
         let d = &self.discover;
         if !d.open {
-            return;
+            return Ok(());
         }
         let idle: Vec<Source> = SOURCES
             .into_iter()
@@ -160,7 +284,7 @@ impl Launcher {
             .map(|(_, source)| source)
             .collect();
         let sources = match idle[..] {
-            [] => return,
+            [] => return Ok(()),
             [source] => Sources::One(source),
             _ => Sources::All,
         };
@@ -170,7 +294,13 @@ impl Launcher {
             query: query.clone(),
             scope: Scope::Global,
         };
-        match self.client.submit(search, priority) {
+        let by = d.by.as_ref().unwrap_or(&self.client);
+        // A later search is a new step, so the window permission still counts.
+        let started = match by.has(Permission::Window) {
+            true => by.submit(search, priority),
+            false => Err(Refusal::Denied),
+        };
+        match started {
             Ok((_, parts)) => {
                 for (source, reply) in parts {
                     let i = slot(source);
@@ -180,16 +310,18 @@ impl Launcher {
                         let _ = this.update(cx, |app, cx| {
                             let d = &mut app.discover;
                             d.feeds[i].finish(&d.query, result);
-                            app.fetch_catalog(Priority::Explicit, cx);
+                            let _ = app.fetch_catalog(Priority::Explicit, cx);
                         });
                     })
                     .detach();
                 }
+                Ok(())
             }
             Err(refusal) => {
                 for source in idle {
                     self.discover.feeds[slot(source)].result = Some(Err(refusal.message()));
                 }
+                Err(refusal)
             }
         }
     }
@@ -199,7 +331,7 @@ impl Launcher {
         id: &'static str,
         current: T,
         options: Vec<(T, &'static str)>,
-        set: fn(&mut Query, T),
+        set: fn(T) -> CatalogFilter,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let app = cx.weak_entity();
@@ -216,10 +348,10 @@ impl Launcher {
                     let app = app.clone();
                     let checked = value == current;
                     menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             let _ = app.update(cx, |app, cx| {
-                                set(&mut app.discover.query, value.clone());
-                                app.submit(cx);
+                                let filter = set(value.clone());
+                                app.act(WindowAction::FilterCatalog(filter), window, cx);
                             });
                         },
                     ));
@@ -232,9 +364,7 @@ impl Launcher {
         let d = &self.discover;
         let q = &d.query;
         let rows = projects(d.rows(0), d.rows(1));
-        let feeds = || d.feeds.iter().enumerate().filter(|(i, _)| d.includes(*i));
-        let loading = feeds().any(|(_, f)| f.result.is_none());
-        let more = feeds().any(|(_, f)| f.page().is_some_and(|p| p.more));
+        let (loading, more) = (d.loading(), d.more());
         let compact = window.viewport_size().width < px(850.);
         let mut body = v_flex()
             .flex_1()
@@ -259,8 +389,9 @@ impl Launcher {
                                 .small()
                                 .when(source == d.source, |b| b.primary())
                                 .label(name)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.select_source(source, cx);
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    let filter = CatalogFilter::Source(source);
+                                    app.act(WindowAction::FilterCatalog(filter), w, cx);
                                 }))
                         }),
                     ),
@@ -275,7 +406,7 @@ impl Launcher {
                         Button::new("find-mods")
                             .primary()
                             .label(i18n::SEARCH)
-                            .on_click(cx.listener(|app, _, _, cx| app.submit(cx))),
+                            .on_click(cx.listener(|app, _, w, cx| app.search_typed(w, cx))),
                     ),
             )
             .child(
@@ -287,12 +418,9 @@ impl Launcher {
                             "version",
                             q.version.clone(),
                             std::iter::once((None, i18n::ALL_VERSIONS))
-                                .chain(
-                                    ["1.21.1", "1.21", "1.20.1", "1.19.2"]
-                                        .map(|v| (Some(v.into()), v)),
-                                )
+                                .chain(VERSIONS.map(|v| (Some(v.into()), v)))
                                 .collect(),
-                            |q, v| q.version = v,
+                            CatalogFilter::Version,
                             cx,
                         ),
                     )
@@ -305,7 +433,7 @@ impl Launcher {
                             (Some(Loader::Fabric), "Fabric"),
                             (Some(Loader::Forge), "Forge"),
                         ],
-                        |q, v| q.loader = v,
+                        CatalogFilter::Loader,
                         cx,
                     ))
                     .child(self.filter(
@@ -318,7 +446,7 @@ impl Launcher {
                             (Some(Category::Storage), i18n::STORAGE),
                             (Some(Category::Technology), i18n::TECHNOLOGY),
                         ],
-                        |q, v| q.category = v,
+                        CatalogFilter::Category,
                         cx,
                     ))
                     .child(div().flex_1())
@@ -326,11 +454,11 @@ impl Launcher {
                         "sort",
                         q.downloads,
                         vec![(false, i18n::RANK), (true, i18n::DOWNLOADS)],
-                        |q, v| q.downloads = v,
+                        CatalogFilter::Downloads,
                         cx,
                     )),
             );
-        for (i, feed) in feeds() {
+        for (i, feed) in d.shown() {
             let name = SOURCES[i].name();
             match &feed.result {
                 Some(Err(error)) => {
@@ -348,9 +476,8 @@ impl Launcher {
                                 Button::new(("retry", i))
                                     .small()
                                     .label(i18n::RETRY)
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.discover.feeds[i].result = None;
-                                        app.fetch_catalog(Priority::Explicit, cx);
+                                    .on_click(cx.listener(move |app, _, w, cx| {
+                                        app.act(WindowAction::RetrySource(SOURCES[i]), w, cx);
                                     })),
                             ),
                     )
@@ -367,13 +494,13 @@ impl Launcher {
                 .overflow_y_scroll()
                 .gap_2()
                 .when(
-                    !loading && rows.is_empty() && feeds().any(|(_, f)| f.page().is_some()),
+                    !loading && rows.is_empty() && d.shown().any(|(_, f)| f.page().is_some()),
                     |el| el.child(div().p_5().child(muted(i18n::NO_MODS))),
                 )
                 .children(
                     rows.iter()
                         .enumerate()
-                        .map(|(i, row)| project_row(i, row, compact)),
+                        .map(|(i, row)| project_row(i, row, compact, cx)),
                 ),
         )
         .child(
@@ -386,9 +513,8 @@ impl Launcher {
                         .small()
                         .disabled(q.page == 0)
                         .label(i18n::PREVIOUS)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.discover.query.page = app.discover.query.page.saturating_sub(1);
-                            app.refresh_catalog(cx);
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            app.act(WindowAction::PageCatalog(Turn::Previous), w, cx);
                         })),
                 )
                 .child(i18n::page(q.page + 1))
@@ -397,16 +523,15 @@ impl Launcher {
                         .small()
                         .disabled(loading || !more)
                         .label(i18n::NEXT)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.discover.query.page += 1;
-                            app.refresh_catalog(cx);
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            app.act(WindowAction::PageCatalog(Turn::Next), w, cx);
                         })),
                 ),
         )
     }
 }
 
-fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
+fn project_row(index: usize, row: &[&Listing], compact: bool, cx: &mut Context<Launcher>) -> Div {
     let item = row[0];
     let tint = match item.source {
         Source::Modrinth => MINT,
@@ -466,7 +591,7 @@ fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
                 .gap_1()
                 .items_end()
                 .children(row.iter().enumerate().map(|(j, listing)| {
-                    let url = listing.url();
+                    let (source, id) = (listing.source, listing.id.clone());
                     h_flex()
                         .gap_2()
                         .child(muted(i18n::download_count(listing.downloads)))
@@ -475,15 +600,37 @@ fn project_row(index: usize, row: &[&Listing], compact: bool) -> Div {
                                 .small()
                                 .label(listing.source.name())
                                 .child(icon("\u{e8a7}").text_size(px(11.)))
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    let id = id.clone();
+                                    app.act(WindowAction::OpenProject { source, id }, w, cx)
+                                })),
                         )
                 })),
         )
 }
 
 #[cfg(test)]
+impl Discover {
+    pub(super) fn describe(&self, cx: &gpui::App) -> String {
+        let feeds = self.feeds.each_ref().map(|feed| match &feed.result {
+            Some(Ok(page)) => format!("{} {}", page.items.len(), page.more),
+            Some(Err(error)) => error.to_string(),
+            None => "none".into(),
+        });
+        let text = self.input.read(cx).value();
+        let Self {
+            open,
+            query,
+            source,
+            ..
+        } = self;
+        format!("{open} {text} {query:?} {source:?} {feeds:?}")
+    }
+}
+
+#[cfg(test)]
 impl Launcher {
-    pub(super) fn check_source_switch(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_source_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = Page {
             items: vec![],
             more: true,
@@ -493,12 +640,11 @@ impl Launcher {
         }
         self.discover.open = true;
         for source in [Some(Source::Modrinth), None] {
-            self.select_source(source, cx);
+            let filter = CatalogFilter::Source(source);
+            self.act(WindowAction::FilterCatalog(filter), window, cx);
             assert!(self.discover.feeds.iter().all(|f| f.page().is_some()));
         }
         assert!(self.client.tasks().is_empty());
-        self.discover.query.page = 1;
-        assert!(self.restart_query(cx) && !self.restart_query(cx));
     }
 }
 

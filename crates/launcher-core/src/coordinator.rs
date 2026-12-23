@@ -1,4 +1,5 @@
 mod access;
+mod window;
 
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
@@ -17,6 +18,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
+pub use window::{
+    CatalogFilter, CloseAnswer, Done, Field, Layout, Order, Side, Turn, VersionFilter, View,
+    WindowAction, WindowArea,
+};
 
 pub trait Providers: Send + Sync {
     /// Reads from a server and writes nothing.
@@ -50,6 +55,8 @@ pub struct Grants {
     pub create: bool,
     /// Lets Play and creation move the window's selection too.
     pub select: bool,
+    /// Lets it use the screen, filters and forms, and move or close the window.
+    pub window: bool,
     pub instances: Instances,
 }
 
@@ -76,6 +83,7 @@ impl Grants {
             edit: true,
             create: true,
             select: true,
+            window: true,
             instances: Instances::All,
         }
     }
@@ -159,6 +167,13 @@ pub enum Refusal {
     Closing,
     MissingRequest,
     OwnerAccess,
+    WindowRequired,
+    /// Someone else started the form.
+    FormInUse,
+    /// The same control is hidden or disabled now.
+    Unavailable,
+    NotListed,
+    InvalidArea,
 }
 
 impl Refusal {
@@ -173,6 +188,11 @@ impl Refusal {
             Self::Closing => i18n::CLOSING,
             Self::MissingRequest => i18n::MISSING_REQUEST,
             Self::OwnerAccess => i18n::OWNER_ACCESS,
+            Self::WindowRequired => i18n::WINDOW_REQUIRED,
+            Self::FormInUse => i18n::FORM_IN_USE,
+            Self::Unavailable => i18n::UNAVAILABLE,
+            Self::NotListed => i18n::NOT_LISTED,
+            Self::InvalidArea => i18n::INVALID_AREA,
         }
     }
 }
@@ -234,6 +254,7 @@ struct Inner {
     ids: AtomicU64,
     clients: Mutex<Vec<Weak<Access>>>,
     board: Board,
+    window: OnceLock<window::Port>,
     closing: AtomicBool,
 }
 
@@ -273,6 +294,7 @@ impl Coordinator {
             ids: AtomicU64::new(0),
             clients: Mutex::default(),
             board: Board::default(),
+            window: OnceLock::new(),
             closing: AtomicBool::new(false),
         }))
     }
@@ -1047,6 +1069,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod window;
 
     use super::*;
     use crate::tasks::Tracked;

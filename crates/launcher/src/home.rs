@@ -1,5 +1,6 @@
 use super::*;
 use gpui::Div;
+use launcher_core::coordinator::{Layout, View};
 
 pub(super) fn icon(code: &'static str) -> Div {
     div()
@@ -41,9 +42,10 @@ impl Launcher {
             )
             .child(icon("\u{e76c}").text_size(px(10.)).text_color(rgb(MUTED)))
             .children(
-                [(false, i18n::HOME), (true, i18n::DISCOVER)]
+                [(View::Home, i18n::HOME), (View::Discover, i18n::DISCOVER)]
                     .into_iter()
-                    .map(|(open, label)| {
+                    .map(|(view, label)| {
+                        let open = view == View::Discover;
                         Button::new(if open { "discover" } else { "home" })
                             .ghost()
                             .child(
@@ -55,7 +57,9 @@ impl Launcher {
                                     }))
                                     .child(label),
                             )
-                            .on_click(cx.listener(move |app, _, _, cx| app.show_catalog(open, cx)))
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                app.act(WindowAction::Show(view), w, cx)
+                            }))
                     }),
             )
             .child(div().flex_1())
@@ -130,8 +134,8 @@ impl Launcher {
         let busy = self.job.is_some();
         let active = self.playing == Some(item.id);
         let launch = item.clone();
-        let edit = item.clone();
-        let id = item.id as usize;
+        let instance = item.id;
+        let id = instance as usize;
         let label = if !item.config.playable() {
             i18n::UNSUPPORTED
         } else if active {
@@ -153,14 +157,19 @@ impl Launcher {
                     .when(featured, |b| b.min_w(px(100.)))
                     .child(icon("\u{e768}").text_size(px(13.)))
                     .child(label)
-                    .on_click(cx.listener(move |app, _, _, cx| app.start(launch.clone(), cx))),
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let client = app.client.clone();
+                        let _ = app.start(&client, &launch, cx);
+                    })),
             )
             .child(
                 Button::new((if featured { "customize" } else { "edit" }, id))
                     .disabled(busy)
                     .tooltip(i18n::EDIT_INSTANCE)
                     .child(icon("\u{e70f}"))
-                    .on_click(cx.listener(move |app, _, w, cx| app.edit(Some(&edit), w, cx))),
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.act(WindowAction::OpenDraft(Some(instance)), w, cx)
+                    })),
             )
     }
 
@@ -247,7 +256,9 @@ impl Launcher {
                                     .disabled(busy)
                                     .child(icon("\u{e710}"))
                                     .child(i18n::NEW_INSTANCE)
-                                    .on_click(cx.listener(|app, _, w, cx| app.edit(None, w, cx))),
+                                    .on_click(cx.listener(|app, _, w, cx| {
+                                        app.act(WindowAction::OpenDraft(None), w, cx)
+                                    })),
                             ),
                     )
                     .child(
@@ -261,19 +272,19 @@ impl Launcher {
                             )
                             .children(
                                 [
-                                    (false, "\u{e80a}", i18n::GRID),
-                                    (true, "\u{e8fd}", i18n::LIST),
+                                    (Layout::Grid, "\u{e80a}", i18n::GRID),
+                                    (Layout::List, "\u{e8fd}", i18n::LIST),
                                 ]
                                 .into_iter()
-                                .map(|(list, glyph, title)| {
+                                .map(|(layout, glyph, title)| {
+                                    let list = layout == Layout::List;
                                     Button::new(if list { "list-view" } else { "grid-view" })
                                         .tooltip(title)
                                         .child(icon(glyph).text_color(rgb(
                                             if self.list_view == list { MINT } else { MUTED },
                                         )))
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            app.list_view = list;
-                                            cx.notify()
+                                        .on_click(cx.listener(move |app, _, w, cx| {
+                                            app.act(WindowAction::ArrangeLibrary(layout), w, cx)
                                         }))
                                 }),
                             ),

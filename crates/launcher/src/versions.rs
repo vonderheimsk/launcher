@@ -1,9 +1,9 @@
 use super::*;
 use gpui_component::Sizable;
 use launcher_core::{
-    coordinator::Pending,
+    coordinator::{Done, Permission, Turn, VersionFilter},
     queue::Stop,
-    versions::{Catalog, Kind},
+    versions::{Catalog, Kind, Version},
 };
 use std::sync::Arc;
 
@@ -36,11 +36,10 @@ impl Picker {
 
     pub fn new(window: &mut Window, cx: &mut Context<Launcher>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_VERSIONS));
-        cx.subscribe_in(&search, window, |app, _, event, _, cx| {
+        cx.subscribe_in(&search, window, |app, input, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                app.cancel_check();
-                app.versions.page = 0;
-                cx.notify();
+                let filter = VersionFilter::Text(input.read(cx).value().to_string());
+                app.act(WindowAction::FilterVersions(filter), window, cx);
             }
         })
         .detach();
@@ -58,32 +57,115 @@ impl Picker {
 }
 
 impl Launcher {
-    pub(super) fn open_versions(&mut self, cx: &mut Context<Self>) {
-        self.versions.open = true;
-        if self.versions.catalog.is_none() {
-            self.load_versions(Priority::Automatic, cx);
+    pub(super) fn open_versions(&mut self, by: &Client, cx: &mut Context<Self>) -> Done {
+        let vanilla = |form: &&Form| form.target.is_none() && form.config.loader.is_none();
+        let form = self.form.as_ref().filter(vanilla);
+        if form.is_none_or(|form| form.saving) {
+            return Err(Refusal::Unavailable);
         }
-        cx.notify();
+        let load = self.versions.catalog.is_none() && self.versions.can_load();
+        if load && !by.has(Permission::Versions) {
+            return Err(Refusal::Denied);
+        }
+        self.versions.open = true;
+        self.discover.open = false;
+        match load {
+            true => self.load_versions(by, Priority::Automatic, cx),
+            false => Ok(()),
+        }
     }
 
-    pub(super) fn cancel_check(&mut self) {
+    pub(super) fn leave_versions(&mut self) {
+        self.cancel_check();
+        self.versions.open = false;
+    }
+
+    /// Leaving a check drops the choice, which belongs to the form.
+    pub(super) fn release_check(&mut self, by: &Client) -> Done {
+        if !self.versions.open {
+            return Err(Refusal::Unavailable);
+        }
+        if self.versions.checking.is_some() {
+            self.guard_form(by)?;
+        }
+        self.cancel_check();
+        Ok(())
+    }
+
+    pub(super) fn refresh_versions(&mut self, by: &Client, cx: &mut Context<Self>) -> Done {
+        if !self.versions.open {
+            return Err(Refusal::Unavailable);
+        }
+        self.load_versions(by, Priority::Explicit, cx)
+    }
+
+    pub(super) fn filter_versions(
+        &mut self,
+        by: &Client,
+        filter: VersionFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        self.release_check(by)?;
+        self.versions.page = 0;
+        match filter {
+            VersionFilter::Text(text) => {
+                actions::set_text(&self.versions.search, text, window, cx);
+            }
+            VersionFilter::Kind(kind) => self.versions.kind = kind,
+        }
+        Ok(())
+    }
+
+    pub(super) fn page_versions(
+        &mut self,
+        by: &Client,
+        turn: Turn,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let page = self.versions.page;
+        let page = match turn {
+            Turn::Previous => page.checked_sub(1),
+            Turn::Next => Some(page + 1).filter(|p| p * PAGE < self.version_rows(cx).len()),
+        };
+        let page = page.ok_or(Refusal::Unavailable)?;
+        self.release_check(by)?;
+        self.versions.page = page;
+        Ok(())
+    }
+
+    fn version_rows(&self, cx: &gpui::App) -> Vec<&Version> {
+        let picker = &self.versions;
+        let query = picker.search.read(cx).value().trim().to_ascii_lowercase();
+        let versions = picker.catalog.iter().flat_map(|c| &c.versions);
+        versions
+            .filter(|v| v.matches(&query, picker.kind))
+            .collect()
+    }
+
+    fn cancel_check(&mut self) {
         if let Some(check) = self.versions.checking.take() {
             self.client.cancel(check.task);
         }
         self.versions.error = None;
     }
 
-    pub(super) fn load_versions(&mut self, priority: Priority, cx: &mut Context<Self>) {
+    pub(super) fn load_versions(
+        &mut self,
+        by: &Client,
+        priority: Priority,
+        cx: &mut Context<Self>,
+    ) -> Done {
         if !self.ready() || !self.versions.can_load() {
-            return;
+            return Err(Refusal::Unavailable);
         }
         cx.notify();
         let picker = &mut self.versions;
-        let Pending { reply, .. } = match self.client.load_versions(priority) {
+        let Pending { reply, .. } = match by.load_versions(priority) {
             Ok(pending) => pending,
             Err(refusal) => {
                 picker.error = Some(refusal.message().into());
-                return;
+                return Err(refusal);
             }
         };
         picker.loading = true;
@@ -106,29 +188,41 @@ impl Launcher {
             });
         })
         .detach();
+        Ok(())
     }
 
-    pub(super) fn check_selection(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn check_selection(
+        &mut self,
+        by: &Client,
+        id: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let form = self.form_for(by)?;
+        if form.target.is_some() || form.config.loader.is_some() || !self.ready() {
+            return Err(Refusal::Unavailable);
+        }
         let current = self.versions.checking.as_ref();
-        if !self.ready() || current.is_some_and(|check| check.id == id) {
-            return;
+        if current.is_some_and(|check| check.id == id) {
+            return Ok(());
         }
         self.cancel_check();
         cx.notify();
-        if self.versions.catalog.is_none() {
-            self.load_versions(Priority::Explicit, cx);
+        if self.versions.catalog.is_none() && self.versions.can_load() {
+            let _ = self.load_versions(by, Priority::Explicit, cx);
         }
-        let Pending { task, reply } = match self.client.check_version(&id, Priority::Explicit) {
+        let Pending { task, reply } = match by.check_version(&id, Priority::Explicit) {
             Ok(pending) => pending,
             Err(refusal) => {
                 self.versions.error = Some(refusal.message().into());
-                return;
+                return Err(refusal);
             }
         };
         self.versions.checking = Some(Check {
             task,
             id: id.clone(),
         });
+        let by = by.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = reply.await;
             let _ = this.update_in(cx, |app, w, cx| {
@@ -138,7 +232,11 @@ impl Launcher {
                 }
                 picker.checking = None;
                 match result {
-                    Ok(()) => app.choose(&id, w, cx),
+                    // The permission or the form may have changed during the check.
+                    Ok(()) if !by.has(Permission::Window) => {}
+                    Ok(()) => {
+                        let _ = app.choose(&by, &id, w, cx);
+                    }
                     Err(Stop::Canceled) => {}
                     Err(stop) => picker.error = Some(stop.message()),
                 }
@@ -146,14 +244,19 @@ impl Launcher {
             });
         })
         .detach();
+        Ok(())
     }
 
-    fn choose(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.form.as_mut() else {
-            return;
-        };
+    fn choose(
+        &mut self,
+        by: &Client,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let form = self.form_for(by)?;
         if form.target.is_some() || form.config.loader.is_some() {
-            return;
+            return Err(Refusal::Unavailable);
         }
         let name = form.name.read(cx).value();
         let default_name = name.is_empty() || name == form.config.label();
@@ -164,18 +267,12 @@ impl Launcher {
             });
         }
         self.versions.open = false;
-        cx.notify();
+        Ok(())
     }
 
     pub(super) fn version_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let picker = &self.versions;
-        let query = picker.search.read(cx).value().trim().to_ascii_lowercase();
-        let rows: Vec<_> = picker
-            .catalog
-            .iter()
-            .flat_map(|c| &c.versions)
-            .filter(|v| v.matches(&query, picker.kind))
-            .collect();
+        let rows = self.version_rows(cx);
         let count = rows.len();
         let origin = if picker.catalog.as_ref().is_some_and(|c| c.cached) {
             i18n::CACHED
@@ -205,18 +302,16 @@ impl Launcher {
                             .small()
                             .disabled(picker.loading)
                             .label(i18n::REFRESH)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.load_versions(Priority::Explicit, cx)
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::LoadVersions, w, cx)
                             })),
                     )
                     .child(
                         Button::new("back-versions")
                             .small()
                             .label(i18n::BACK)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.cancel_check();
-                                app.versions.open = false;
-                                cx.notify();
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::CloseVersions, w, cx)
                             })),
                     ),
             )
@@ -243,11 +338,9 @@ impl Launcher {
                             .small()
                             .when(picker.kind == kind, |b| b.primary())
                             .label(kind.map_or(i18n::ALL, Kind::label))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.cancel_check();
-                                app.versions.kind = kind;
-                                app.versions.page = 0;
-                                cx.notify();
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                let filter = VersionFilter::Kind(kind);
+                                app.act(WindowAction::FilterVersions(filter), w, cx)
                             }))
                     }),
                 ),
@@ -290,7 +383,11 @@ impl Launcher {
                                                 i18n::SELECT
                                             })
                                             .on_click(cx.listener(move |app, _, w, cx| {
-                                                app.check_selection(id.clone(), w, cx)
+                                                app.act(
+                                                    WindowAction::ChooseVersion(id.clone()),
+                                                    w,
+                                                    cx,
+                                                )
                                             })),
                                     )
                             }),
@@ -305,10 +402,8 @@ impl Launcher {
                             .small()
                             .disabled(page == 0)
                             .label(i18n::PREVIOUS)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.cancel_check();
-                                app.versions.page = app.versions.page.saturating_sub(1);
-                                cx.notify();
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::PageVersions(Turn::Previous), w, cx)
                             })),
                     )
                     .child(format!("{} / {}", page + 1, count.div_ceil(PAGE).max(1)))
@@ -317,12 +412,28 @@ impl Launcher {
                             .small()
                             .disabled((page + 1) * PAGE >= count)
                             .label(i18n::NEXT)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.cancel_check();
-                                app.versions.page += 1;
-                                cx.notify();
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::PageVersions(Turn::Next), w, cx)
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+impl Picker {
+    pub(super) fn describe(&self, cx: &gpui::App) -> String {
+        let text = self.search.read(cx).value();
+        let listed = self.catalog.as_ref().map_or(0, |c| c.versions.len());
+        let checking = self.checking.as_ref().map(|check| &check.id);
+        let Self {
+            open,
+            error,
+            loading,
+            kind,
+            page,
+            ..
+        } = self;
+        format!("{open} {text} {listed} {checking:?} {error:?} {loading} {kind:?} {page}")
     }
 }

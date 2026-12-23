@@ -18,6 +18,7 @@ pub enum Permission {
     Edit,
     Create,
     Select,
+    Window,
     Instance(i64),
     /// Revoking it removes access to every instance.
     AllInstances,
@@ -35,7 +36,7 @@ pub struct AccessRequest {
 pub(super) struct Access {
     pub id: ClientId,
     pub caller: String,
-    owner: bool,
+    pub owner: bool,
     rights: Mutex<Rights>,
 }
 
@@ -63,6 +64,7 @@ impl Grants {
             Permission::Edit => &mut self.edit,
             Permission::Create => &mut self.create,
             Permission::Select => &mut self.select,
+            Permission::Window => &mut self.window,
             Permission::Instance(_) | Permission::AllInstances => return None,
         })
     }
@@ -76,6 +78,7 @@ impl Grants {
             Permission::Edit => self.edit,
             Permission::Create => self.create,
             Permission::Select => self.select,
+            Permission::Window => self.window,
             Permission::Instance(id) => self.instance(id),
             Permission::AllInstances => self.instances == Instances::All,
         }

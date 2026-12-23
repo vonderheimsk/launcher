@@ -2979,6 +2979,7 @@ dependencies = [
  "gpui_platform",
  "launcher-core",
  "launcher-platform",
+ "raw-window-handle",
 ]
 
 [[package]]

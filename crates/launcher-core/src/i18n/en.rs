@@ -204,6 +204,11 @@ pub const CYCLIC_WORK: &str = "This work depends on itself.";
 pub const ACTION_DENIED: &str = "This client is not allowed to run this action.";
 pub const MISSING_REQUEST: &str = "This permission request is no longer open.";
 pub const OWNER_ACCESS: &str = "The owner's permissions cannot be revoked.";
+pub const WINDOW_REQUIRED: &str = "Window required. Show the launcher window first.";
+pub const FORM_IN_USE: &str = "This form was started by someone else. Edit the instance directly.";
+pub const UNAVAILABLE: &str = "This action is not available right now.";
+pub const NOT_LISTED: &str = "This project is not on the current list.";
+pub const INVALID_AREA: &str = "The window must fit its minimum size and stay on a screen.";
 
 pub const NO_TASKS: &str = "No active tasks";
 pub const TASKS: &str = "Tasks";
