@@ -45,16 +45,15 @@ impl Launcher {
                 [(View::Home, i18n::HOME), (View::Discover, i18n::DISCOVER)]
                     .into_iter()
                     .map(|(view, label)| {
-                        let open = view == View::Discover;
-                        Button::new(if open { "discover" } else { "home" })
+                        let open = match view {
+                            View::Discover => self.discover.open,
+                            _ => self.at_home(),
+                        };
+                        Button::new(label)
                             .ghost()
                             .child(
                                 div()
-                                    .text_color(rgb(if self.discover.open == open {
-                                        MINT
-                                    } else {
-                                        MUTED
-                                    }))
+                                    .text_color(rgb(if open { MINT } else { MUTED }))
                                     .child(label),
                             )
                             .on_click(cx.listener(move |app, _, w, cx| {
@@ -75,10 +74,23 @@ impl Launcher {
                     )
                     .child(muted(status)),
             )
-            .when_some(self.items.first(), |row, item| {
+            .when(self.ready(), |row| {
+                let default = self.accounts.list.as_ref().and_then(|list| list.default());
+                let player = self.items.first().map(|item| &item.player);
+                let player = player.or(default.map(|account| &account.name));
+                let label = player.map_or(i18n::ACCOUNTS, |player| player);
+                let color = if self.accounts.open { MINT } else { 0xf1f3f5 };
                 row.child(div().h(px(23.)).w_px().bg(rgb(LINE)).mx_2())
-                    .child(icon("\u{e77b}").text_color(rgb(MINT)))
-                    .child(item.player.clone())
+                    .child(
+                        Button::new("accounts")
+                            .ghost()
+                            .tooltip(i18n::MANAGE_ACCOUNTS)
+                            .child(icon("\u{e77b}").text_color(rgb(MINT)))
+                            .child(div().text_color(rgb(color)).child(label.to_string()))
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.act(WindowAction::Show(View::Accounts), w, cx)
+                            })),
+                    )
             })
     }
 

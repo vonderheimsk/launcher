@@ -403,9 +403,11 @@ mod tests {
         )
         .client("test", Grants::owner());
         client.load_library().unwrap().reply.wait().unwrap();
+        let account = client.create_account("Player").unwrap();
+        account.reply.wait().unwrap();
         let draft = Draft {
             name: "A".into(),
-            player: "Player".into(),
+            account: None,
             config: launcher_core::config::Configuration::reference(false),
         };
         client

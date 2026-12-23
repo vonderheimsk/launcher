@@ -165,6 +165,9 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Done {
         let discover = view == View::Discover;
+        if view == View::Accounts && !self.ready() {
+            return Err(Refusal::Unavailable);
+        }
         let search = discover && self.discover.shown().any(|(_, feed)| feed.idle());
         if search && !by.has(Permission::Search) {
             return Err(Refusal::Denied);
@@ -177,6 +180,7 @@ impl Launcher {
             self.discover.by = Some(by.clone());
         }
         self.discover.open = discover;
+        self.accounts.open = view == View::Accounts;
         self.fetch_catalog(Priority::Automatic, cx)
     }
 

@@ -1,9 +1,10 @@
 mod access;
 mod window;
 
+use crate::accounts::{AccountChange, Accounts, Roster};
 use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::i18n;
-use crate::library::{Draft, Store, Target};
+use crate::library::{Draft, Revision, Store, Target};
 use crate::play::{Games, Gate, Session};
 use crate::queue::{
     Cancel, Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply,
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
 pub use window::{
-    CatalogFilter, CloseAnswer, Done, Field, Layout, LeaveAnswer, Order, Side, Turn, VersionFilter,
-    View, WindowAction, WindowArea,
+    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, Layout, LeaveAnswer, Order, Side,
+    Turn, VersionFilter, View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {
@@ -55,6 +56,8 @@ pub struct Grants {
     pub create: bool,
     /// Lets Play and creation move the window's selection too.
     pub select: bool,
+    /// Manages the accounts, together with access to every instance.
+    pub accounts: bool,
     /// Lets it use the screen, filters and forms, and move or close the window.
     pub window: bool,
     pub instances: Instances,
@@ -83,6 +86,7 @@ impl Grants {
             edit: true,
             create: true,
             select: true,
+            accounts: true,
             window: true,
             instances: Instances::All,
         }
@@ -103,6 +107,11 @@ impl Grants {
         }
     }
 
+    /// One change can reach any instance.
+    fn manages_accounts(&self) -> bool {
+        self.accounts && self.instances == Instances::All
+    }
+
     fn covers(&self, work: &Work) -> bool {
         match work {
             Work::Search { scope, .. } => self.allows(*scope),
@@ -118,6 +127,7 @@ impl Grants {
             Work::EditInstance(id) => self.edit && self.instance(*id),
             Work::SelectInstance(id) => self.select && self.instance(*id),
             Work::ResolveInstance(id) => self.play && self.instance(*id),
+            Work::ChangeAccount(_) => self.manages_accounts(),
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.play && self.instance(*instance)
             }
@@ -166,6 +176,9 @@ pub enum Refusal {
     OtherPlay,
     /// The instance is being prepared or played, so it cannot change.
     InUse,
+    /// The change would reach the instance being prepared or played.
+    AccountInUse,
+    MissingAccount,
     Closing,
     MissingRequest,
     OwnerAccess,
@@ -188,6 +201,8 @@ impl Refusal {
             Self::SamePlay => i18n::SAME_PLAY,
             Self::OtherPlay => i18n::OTHER_PLAY,
             Self::InUse => i18n::INSTANCE_IN_USE,
+            Self::AccountInUse => i18n::ACCOUNT_IN_USE,
+            Self::MissingAccount => i18n::ACCOUNT_MISSING,
             Self::Closing => i18n::CLOSING,
             Self::MissingRequest => i18n::MISSING_REQUEST,
             Self::OwnerAccess => i18n::OWNER_ACCESS,
@@ -224,7 +239,7 @@ enum Value {
     Search(SourceResult),
     Versions(Arc<Catalog>),
     Instances(Vec<Instance>),
-    Instance(Instance),
+    Instance(Box<Instance>),
     Created(i64),
     Done,
 }
@@ -232,10 +247,16 @@ enum Value {
 impl Value {
     fn instance(self) -> Option<Instance> {
         match self {
-            Self::Instance(item) => Some(item),
+            Self::Instance(item) => Some(*item),
             _ => None,
         }
     }
+}
+
+/// Current contents of the library.
+struct Loaded {
+    items: Vec<Instance>,
+    roster: Roster,
 }
 
 struct Inner {
@@ -249,8 +270,8 @@ struct Inner {
     queue: Queue<Value>,
     /// One slot of its own, so slow network work never delays a save.
     library: Queue<Value>,
-    /// Current contents. The library file is locked, so nothing else can change it.
-    loaded: Mutex<Option<Vec<Instance>>>,
+    /// The library file is locked, so nothing else can change it.
+    loaded: Mutex<Option<Loaded>>,
     created: Mutex<HashMap<(String, String), (Draft, i64)>>,
     attempts: AtomicU64,
     /// For clients and their requests.
@@ -375,9 +396,43 @@ impl Inner {
 
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Instance>) -> T) -> Result<T, Stop> {
         match &mut *self.loaded.lock().unwrap() {
-            Some(items) => Ok(change(items)),
+            Some(loaded) => Ok(change(&mut loaded.items)),
             None => Err(Stop::Failed(i18n::LIBRARY_CLOSED.into())),
         }
+    }
+
+    fn accounts(&self) -> Result<Accounts, Stop> {
+        let loaded = self.loaded.lock().unwrap();
+        let loaded = loaded.as_ref();
+        loaded
+            .map(|loaded| loaded.roster.view(&loaded.items))
+            .ok_or_else(|| Stop::Failed(i18n::LIBRARY_CLOSED.into()))
+    }
+
+    fn reaches_game(&self, accounts: &Accounts, change: &AccountChange) -> bool {
+        let affected = accounts.affected(change);
+        affected.into_iter().any(|id| self.in_use(id))
+    }
+
+    /// A client chooses only among the accounts it can see. Another one looks missing.
+    fn may_choose(&self, access: &Access, instance: Option<i64>, draft: &Draft) -> bool {
+        let grants = access.rights().grants.clone();
+        let loaded = self.loaded.lock().unwrap();
+        let Some(Loaded { items, roster }) = &*loaded else {
+            return true;
+        };
+        if grants.instances == Instances::All || instance.is_none() && draft.account.is_none() {
+            return true;
+        }
+        let account = |choice| roster.resolve(choice).map(|(id, _)| *id);
+        let chosen = account(draft.account);
+        items
+            .iter()
+            .filter(|item| grants.instance(item.id))
+            .any(|item| {
+                Some(item.id) == instance && item.account == draft.account
+                    || chosen.is_some() && account(item.account) == chosen
+            })
     }
 
     fn select_loaded(&self, id: i64) -> Result<(), Stop> {
@@ -657,7 +712,11 @@ impl Client {
                 let items = match scope {
                     Instances::All => {
                         let items = inner.store.load(None)?;
-                        *inner.loaded.lock().unwrap() = Some(items.clone());
+                        let roster = inner.store.accounts()?;
+                        *inner.loaded.lock().unwrap() = Some(Loaded {
+                            items: items.clone(),
+                            roster,
+                        });
                         items
                     }
                     Instances::Only(ids) => {
@@ -680,7 +739,72 @@ impl Client {
         if !rights.grants.covers(&Work::LoadLibrary(Instances::All)) {
             return None;
         }
-        self.inner.loaded.lock().unwrap().clone()
+        let loaded = self.inner.loaded.lock().unwrap();
+        loaded.as_ref().map(|loaded| loaded.items.clone())
+    }
+
+    /// Without access to every instance, only the accounts that its instances use.
+    pub fn accounts(&self) -> Option<Accounts> {
+        let rights = self.access.rights();
+        let grants = &rights.grants;
+        if !grants.read {
+            return None;
+        }
+        let loaded = self.inner.loaded.lock().unwrap();
+        let Loaded { items, roster } = loaded.as_ref()?;
+        if grants.instances == Instances::All {
+            return Some(roster.view(items));
+        }
+        let theirs = items.iter().filter(|item| grants.instance(item.id));
+        let theirs: Vec<_> = theirs.cloned().collect();
+        Some(roster.view(&theirs).only_used())
+    }
+
+    /// The first account becomes the default.
+    pub fn create_account(&self, name: &str) -> Result<Pending<()>, Refusal> {
+        self.account_work(AccountChange::Create(name.into()), None)
+    }
+
+    /// `seen` is the revision of the accounts that the choice was made with.
+    pub fn change_account(
+        &self,
+        change: AccountChange,
+        seen: Revision,
+    ) -> Result<Pending<()>, Refusal> {
+        self.account_work(change, Some(seen))
+    }
+
+    fn account_work(
+        &self,
+        change: AccountChange,
+        seen: Option<Revision>,
+    ) -> Result<Pending<()>, Refusal> {
+        let work = Work::ChangeAccount(change.clone());
+        let allowed = self.access.rights().grants.covers(&work);
+        if allowed
+            && let Ok(accounts) = self.inner.accounts()
+            && self.inner.reaches_game(&accounts, &change)
+        {
+            return Err(Refusal::AccountInUse);
+        }
+        self.library_work(
+            work,
+            move |inner| {
+                let accounts = inner.accounts()?;
+                if seen.is_some_and(|seen| seen != accounts.revision) {
+                    return Err(Stop::Failed(i18n::STALE_ACCOUNTS.into()));
+                }
+                // Play may have started while this waited.
+                if inner.reaches_game(&accounts, &change) {
+                    return Err(Stop::Failed(i18n::ACCOUNT_IN_USE.into()));
+                }
+                let (items, roster) = inner.store.change_accounts(&change)?;
+                *inner.loaded.lock().unwrap() = Some(Loaded { items, roster });
+                inner.announce_instances(&accounts.affected(&change));
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
     }
 
     /// Repeating a request with the same key returns the first instance.
@@ -697,6 +821,9 @@ impl Client {
                         return Err(Stop::Failed(i18n::REUSED_REQUEST.into()));
                     }
                     return Ok(Value::Created(*id));
+                }
+                if !inner.may_choose(&access, None, &draft) {
+                    return Err(Stop::Failed(i18n::ACCOUNT_MISSING.into()));
                 }
                 let select = access.rights().grants.select;
                 let item = inner.store.create(&draft, select)?;
@@ -729,6 +856,7 @@ impl Client {
         if allowed && self.inner.in_use(target.instance) {
             return Err(Refusal::InUse);
         }
+        let access = self.access.clone();
         self.library_work(
             work,
             move |inner| {
@@ -737,13 +865,16 @@ impl Client {
                 if inner.in_use(target.instance) {
                     return Err(Stop::Failed(i18n::INSTANCE_IN_USE.into()));
                 }
+                if !inner.may_choose(&access, Some(target.instance), &draft) {
+                    return Err(Stop::Failed(i18n::ACCOUNT_MISSING.into()));
+                }
                 let item = inner.store.edit(target, &draft)?;
                 inner.change(|items| {
                     if let Some(old) = items.iter_mut().find(|old| old.id == item.id) {
                         *old = item.clone();
                     }
                 })?;
-                Ok(Value::Instance(item))
+                Ok(Value::Instance(Box::new(item)))
             },
             Value::instance,
         )
@@ -774,7 +905,7 @@ impl Client {
                 if select {
                     inner.select_loaded(item.id)?;
                 }
-                Ok(Value::Instance(item))
+                Ok(Value::Instance(Box::new(item)))
             },
             Value::instance,
         )
@@ -820,7 +951,8 @@ impl Client {
         let playing = Playing::claim(&self.inner, instance)?;
         let name = {
             let loaded = self.inner.loaded.lock().unwrap();
-            let item = loaded.iter().flatten().find(|item| item.id == instance);
+            let mut items = loaded.iter().flat_map(|loaded| &loaded.items);
+            let item = items.find(|item| item.id == instance);
             item.ok_or(Refusal::MissingProject)?.name.clone()
         };
         let attempt = self.inner.attempt();
@@ -1085,6 +1217,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod accounts;
     mod window;
 
     use super::*;
@@ -1103,6 +1236,7 @@ mod tests {
         unlisted: Arc<AtomicBool>,
         offline: Arc<AtomicBool>,
         items: Arc<Mutex<Vec<Instance>>>,
+        roster: Arc<Mutex<Roster>>,
     }
 
     impl Store for Spy {
@@ -1119,13 +1253,13 @@ mod tests {
             let entry = format!("create {} {select}", draft.name);
             self.ran.lock().unwrap().push(entry);
             let mut items = self.items.lock().unwrap();
-            let item = draft.validated(items.len() as i64 + 1)?;
+            let item = draft.validated(items.len() as i64 + 1, "Player")?;
             items.push(item.clone());
             Ok(item)
         }
         fn edit(&self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
             let item = self.resolve(target, false)?;
-            let new = draft.validated(item.id).map_err(str::to_string)?;
+            let new = draft.validated(item.id, "Player").map_err(str::to_string)?;
             self.ran.lock().unwrap().push(format!("edit {}", item.id));
             let mut items = self.items.lock().unwrap();
             *items.iter_mut().find(|i| i.id == item.id).unwrap() = new.clone();
@@ -1144,6 +1278,29 @@ mod tests {
         fn select(&self, instance: i64) -> Result<(), String> {
             self.ran.lock().unwrap().push(format!("select {instance}"));
             Ok(())
+        }
+        fn accounts(&self) -> Result<Roster, String> {
+            Ok(self.roster.lock().unwrap().clone())
+        }
+        fn change_accounts(
+            &self,
+            change: &AccountChange,
+        ) -> Result<(Vec<Instance>, Roster), String> {
+            self.ran.lock().unwrap().push(format!("{change:?}"));
+            let mut roster = self.roster.lock().unwrap();
+            let mut items = self.items.lock().unwrap();
+            match change {
+                AccountChange::Rename(id, name) => {
+                    let account = roster.accounts.iter_mut().find(|(a, _)| a == id);
+                    account.unwrap().1 = name.clone();
+                }
+                AccountChange::SetDefault(id) => roster.default = Some(*id),
+                _ => unreachable!(),
+            }
+            for item in &mut *items {
+                item.player = roster.player(item.account)?.into();
+            }
+            Ok((items.clone(), roster.clone()))
         }
     }
 
@@ -1270,7 +1427,7 @@ mod tests {
     fn draft(name: &str) -> Draft {
         Draft {
             name: name.into(),
-            player: "Player".into(),
+            account: None,
             config: crate::config::Configuration::reference(false),
         }
     }
@@ -1279,7 +1436,7 @@ mod tests {
     fn library(spy: &Spy) -> Coordinator {
         let items = ["A", "B", "C"].iter().zip(1..);
         *spy.items.lock().unwrap() = items
-            .map(|(name, id)| draft(name).validated(id).unwrap())
+            .map(|(name, id)| draft(name).validated(id, "Player").unwrap())
             .collect();
         spy.coordinator(1, 16)
     }

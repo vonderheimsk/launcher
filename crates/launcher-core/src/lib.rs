@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod config;
 pub mod i18n;
 pub mod library;
@@ -16,31 +17,36 @@ pub use metadata::{GAME_VERSION as GAME, VERSION};
 pub struct Instance {
     pub id: i64,
     pub name: String,
+    /// The nickname in the game, from its account.
     pub player: String,
+    /// The account it keeps. `None` follows the default.
+    pub account: Option<i64>,
     pub config: Configuration,
 }
 
 impl Instance {
     pub fn validated(id: i64, name: &str, player: &str) -> Result<Self, &'static str> {
         let name = name.trim();
-        let player = player.trim();
         if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
             return Err(i18n::INVALID_NAME);
-        }
-        if !(3..=16).contains(&player.len())
-            || !player
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err(i18n::INVALID_NICKNAME);
         }
         Ok(Self {
             id,
             name: name.into(),
-            player: player.into(),
+            player: nickname(player)?,
+            account: None,
             config: Configuration::reference(false),
         })
     }
+}
+
+pub fn nickname(text: &str) -> Result<String, &'static str> {
+    let text = text.trim();
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if !(3..=16).contains(&text.len()) || !text.bytes().all(allowed) {
+        return Err(i18n::INVALID_NICKNAME);
+    }
+    Ok(text.into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

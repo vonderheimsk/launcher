@@ -4,6 +4,7 @@ use crate::closing::{
     tests::{Shown, act, gone, shown},
 };
 use launcher_core::{
+    accounts::{AccountChange, Roster},
     catalog::{Listing, Page, Query, Source, SourceError},
     coordinator::{Permission, Providers, Scope, Search, Sources},
     library::{Revision, Store, Target},
@@ -153,6 +154,12 @@ impl Store for Counted {
     fn select(&self, instance: i64) -> Result<(), String> {
         self.count().select(instance)
     }
+    fn accounts(&self) -> Result<Roster, String> {
+        self.count().accounts()
+    }
+    fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String> {
+        self.count().change_accounts(change)
+    }
 }
 
 /// The last state and every state seen.
@@ -269,10 +276,12 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
     } = demo;
     let first = shown(cx).await;
     until(first.0, &first.1, cx, |app| app.ready()).await;
+    let account = owner.create_account("Player_01").unwrap();
+    account.reply.await.unwrap();
     for (name, pack) in [("Vanilla", false), ("Pack", true)] {
         let draft = Draft {
             name: name.into(),
-            player: "Player_01".into(),
+            account: None,
             config: Configuration::reference(pack),
         };
         let created = owner.create_instance(name, draft).unwrap();

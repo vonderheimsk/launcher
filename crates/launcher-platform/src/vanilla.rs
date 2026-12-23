@@ -398,6 +398,7 @@ fn launch(root: &Path, item: &Instance, install: &Installer) -> Result<()> {
 mod tests {
     use super::*;
     use launcher_core::Progress;
+    use launcher_core::accounts::AccountChange;
     use launcher_core::queue::Cancel;
 
     #[test]
@@ -425,13 +426,16 @@ mod tests {
         let cancel = Cancel::default();
         let mut install = Installer::new(&cancel, &|_| {});
         let mut db = crate::Library::open(&root)?;
+        if db.accounts()?.default.is_none() {
+            db.change_accounts(&AccountChange::Create("Player".into()))?;
+        }
         for (id, version) in [(321, "1.20.6"), (322, "1.21.1")] {
             let mut item = Instance::validated(id, version, "Player").unwrap();
             item.config.minecraft = version.into();
             if !db.list()?.iter().any(|saved| saved.name == version) {
                 let draft = launcher_core::library::Draft {
                     name: version.into(),
-                    player: "Player".into(),
+                    account: None,
                     config: item.config.clone(),
                 };
                 db.create(&draft, true)?;
@@ -538,10 +542,12 @@ mod tests {
         )
         .client("window", Grants::owner());
         window.load_library().unwrap().reply.wait().unwrap();
+        let account = window.create_account("Player").unwrap();
+        account.reply.wait().unwrap();
         for preset in [false, true] {
             let draft = launcher_core::library::Draft {
                 name: format!("Preset {preset}"),
-                player: "Player".into(),
+                account: None,
                 config: launcher_core::config::Configuration::reference(preset),
             };
             let created = window.create_instance(&draft.name, draft.clone()).unwrap();

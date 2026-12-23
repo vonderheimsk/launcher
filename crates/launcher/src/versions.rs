@@ -68,7 +68,7 @@ impl Launcher {
             return Err(Refusal::Denied);
         }
         self.versions.open = true;
-        self.discover.open = false;
+        self.show_home();
         match load {
             true => self.load_versions(by, Priority::Automatic, cx),
             false => Ok(()),

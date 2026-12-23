@@ -1,9 +1,22 @@
-use crate::{Instance, config::Configuration, queue::Stop};
+use crate::{
+    Instance,
+    accounts::{AccountChange, Roster},
+    config::Configuration,
+    queue::Stop,
+};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Computed from the contents, so equal contents share a revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Revision(u64);
+
+impl Revision {
+    pub(crate) fn of(contents: &impl Hash) -> Self {
+        let mut hasher = DefaultHasher::new();
+        contents.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -14,13 +27,16 @@ pub struct Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
     pub name: String,
-    pub player: String,
+    /// `None` follows the default account.
+    pub account: Option<i64>,
     pub config: Configuration,
 }
 
 impl Draft {
-    pub fn validated(&self, id: i64) -> Result<Instance, &'static str> {
-        let mut item = Instance::validated(id, &self.name, &self.player)?;
+    /// `player` is the nickname of the chosen account.
+    pub fn validated(&self, id: i64, player: &str) -> Result<Instance, &'static str> {
+        let mut item = Instance::validated(id, &self.name, player)?;
+        item.account = self.account;
         self.config.validate()?;
         item.config = self.config.clone();
         Ok(item)
@@ -29,9 +45,7 @@ impl Draft {
 
 impl Instance {
     pub fn revision(&self) -> Revision {
-        let mut hasher = DefaultHasher::new();
-        (&self.name, &self.player, &self.config).hash(&mut hasher);
-        Revision(hasher.finish())
+        Revision::of(&(&self.name, &self.player, self.account, &self.config))
     }
 
     pub fn target(&self) -> Target {
@@ -50,4 +64,7 @@ pub trait Store: Send + Sync {
     fn edit(&self, target: Target, draft: &Draft) -> Result<Instance, Stop>;
     fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop>;
     fn select(&self, instance: i64) -> Result<(), String>;
+    fn accounts(&self) -> Result<Roster, String>;
+    /// Returns everything as it is after the change.
+    fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String>;
 }

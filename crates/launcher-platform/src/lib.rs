@@ -11,8 +11,11 @@ pub use vanilla::MinecraftGames;
 
 use anyhow::{Context, Result, ensure};
 use launcher_core::{
-    Instance, i18n,
+    Instance,
+    accounts::{AccountChange, Roster},
+    i18n,
     library::{Draft, Store, Target},
+    nickname,
     queue::Stop,
 };
 use rusqlite::{Connection, params};
@@ -58,12 +61,17 @@ impl Library {
     }
 
     pub fn create(&mut self, draft: &Draft, selected: bool) -> Result<Instance> {
-        let mut item = draft.validated(0).map_err(anyhow::Error::msg)?;
         let tx = self.db.transaction()?;
+        let player = schema::player(&tx, draft.account)?;
+        let mut item = draft.validated(0, &player).map_err(anyhow::Error::msg)?;
         unique(&tx, &item)?;
         tx.execute(
-            "INSERT INTO instances(name,player,config) VALUES (?,?,?)",
-            params![item.name, item.player, serde_json::to_string(&item.config)?],
+            "INSERT INTO instances(name,account,config) VALUES (?,?,?)",
+            params![
+                item.name,
+                item.account,
+                serde_json::to_string(&item.config)?
+            ],
         )?;
         item.id = tx.last_insert_rowid();
         if selected {
@@ -74,17 +82,18 @@ impl Library {
     }
 
     pub fn edit(&mut self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
-        let item = draft
-            .validated(target.instance)
-            .map_err(|e| Stop::Failed(e.into()))?;
         let tx = self.db.transaction().map_err(stop)?;
         current(&tx, target)?;
+        let player = schema::player(&tx, draft.account).map_err(stop)?;
+        let item = draft
+            .validated(target.instance, &player)
+            .map_err(|e| Stop::Failed(e.into()))?;
         let write = || -> Result<()> {
             unique(&tx, &item)?;
             let config = serde_json::to_string(&item.config)?;
             tx.execute(
-                "UPDATE instances SET name=?,player=?,config=? WHERE id=?",
-                params![item.name, item.player, config, item.id],
+                "UPDATE instances SET name=?,account=?,config=? WHERE id=?",
+                params![item.name, item.account, config, item.id],
             )?;
             Ok(())
         };
@@ -106,6 +115,60 @@ impl Library {
     pub fn select(&self, id: i64) -> Result<()> {
         select(&self.db, id)
     }
+
+    pub fn accounts(&self) -> Result<Roster> {
+        schema::accounts(&self.db)
+    }
+
+    /// Returns everything as it is after the change.
+    pub fn change_accounts(&mut self, change: &AccountChange) -> Result<(Vec<Instance>, Roster)> {
+        let tx = self.db.transaction()?;
+        match change {
+            AccountChange::Create(name) => {
+                let name = free_nickname(&tx, name, None)?;
+                tx.execute("INSERT INTO accounts(name) VALUES (?)", [name])?;
+                tx.execute(
+                    "UPDATE settings SET account=COALESCE(account,?)",
+                    [tx.last_insert_rowid()],
+                )?;
+            }
+            AccountChange::Rename(id, name) => {
+                let name = free_nickname(&tx, name, Some(*id))?;
+                let changed =
+                    tx.execute("UPDATE accounts SET name=? WHERE id=?", params![name, id])?;
+                ensure!(changed == 1, i18n::ACCOUNT_MISSING);
+            }
+            AccountChange::Remove(id) => {
+                let accounts = schema::accounts(&tx)?.view(&schema::list(&tx)?);
+                let account = accounts.get(*id).context(i18n::ACCOUNT_MISSING)?;
+                ensure!(accounts.removable(account), i18n::ACCOUNT_IS_DEFAULT);
+                tx.execute("UPDATE instances SET account=NULL WHERE account=?", [id])?;
+                tx.execute("UPDATE settings SET account=NULL WHERE account=?", [id])?;
+                tx.execute("DELETE FROM accounts WHERE id=?", [id])?;
+            }
+            AccountChange::SetDefault(id) => {
+                let changed = tx.execute(
+                    "UPDATE settings SET account=?1 WHERE EXISTS(SELECT 1 FROM accounts WHERE id=?1)",
+                    [id],
+                )?;
+                ensure!(changed == 1, i18n::ACCOUNT_MISSING);
+            }
+        }
+        let after = (schema::list(&tx)?, schema::accounts(&tx)?);
+        tx.commit()?;
+        Ok(after)
+    }
+}
+
+fn free_nickname(db: &Connection, name: &str, except: Option<i64>) -> Result<String> {
+    let name = nickname(name).map_err(anyhow::Error::msg)?;
+    let taken: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE name=? AND id IS NOT ?)",
+        params![name, except],
+        |r| r.get(0),
+    )?;
+    ensure!(!taken, i18n::ACCOUNT_EXISTS);
+    Ok(name)
 }
 
 fn unique(db: &Connection, item: &Instance) -> Result<()> {
@@ -204,6 +267,14 @@ impl Store for LibraryStore {
     fn select(&self, instance: i64) -> Result<(), String> {
         self.with(|library| library.select(instance).map_err(text))
     }
+
+    fn accounts(&self) -> Result<Roster, String> {
+        self.with(|library| library.accounts().map_err(text))
+    }
+
+    fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String> {
+        self.with(|library| library.change_accounts(change).map_err(text))
+    }
 }
 
 #[cfg(test)]
@@ -220,24 +291,32 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         ));
-        let draft = |name: &str, player: &str, pack| Draft {
+        let draft = |name: &str, account, pack| Draft {
             name: name.into(),
-            player: player.into(),
+            account,
             config: Configuration::reference(pack),
         };
         let mut db = Library::open(&dir)?;
         assert!(Library::open(&dir).is_err());
-        let world = db.create(&draft("World", "Player", false), true)?;
-        db.create(&draft("Sky", "Player", true), true)?;
-        let forest = db.edit(world.target(), &draft(" Forest ", "Alex", false));
+        let none = db.create(&draft("World", None, false), true).unwrap_err();
+        assert_eq!(none.to_string(), i18n::NO_ACCOUNT);
+        for name in ["Player", "Alex"] {
+            db.change_accounts(&AccountChange::Create(name.into()))?;
+        }
+        let world = db.create(&draft("World", None, false), true)?;
+        assert_eq!(world.player, "Player");
+        db.create(&draft("Sky", None, true), true)?;
+        let forest = db.edit(world.target(), &draft(" Forest ", Some(2), false));
         let forest = forest.unwrap();
-        let taken = db.edit(forest.target(), &draft("sky", "Steve", false));
+        let taken = db.edit(forest.target(), &draft("sky", None, false));
         assert_eq!(taken, Err(Stop::Failed(i18n::DUPLICATE_NAME.into())));
         drop(db);
         let items = Library::open(&dir)?.list()?;
         assert_eq!(items.len(), 2);
         assert!(items[0].config.preset.is_some());
-        assert_eq!(items[1], Instance::validated(1, "Forest", "Alex").unwrap());
+        let mut expected = Instance::validated(1, "Forest", "Alex").unwrap();
+        expected.account = Some(2);
+        assert_eq!(items[1], expected);
         fs::remove_dir_all(dir)?;
         Ok(())
     }

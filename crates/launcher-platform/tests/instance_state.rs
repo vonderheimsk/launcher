@@ -1,6 +1,7 @@
 use anyhow::Result;
 use launcher_core::{
     Progress,
+    accounts::{AccountChange, Roster},
     config::{Configuration, Java, Loader, Overrides, Preset},
     coordinator::{
         Client, Coordinator, Grants, Instances, ProjectContext, Projects, Providers, Refusal,
@@ -61,10 +62,10 @@ fn historical(pack: bool) -> Configuration {
     }
 }
 
-fn draft(name: &str, player: &str, config: &Configuration) -> Draft {
+fn draft(name: &str, account: Option<i64>, config: &Configuration) -> Draft {
     Draft {
         name: name.into(),
-        player: player.into(),
+        account,
         config: config.clone(),
     }
 }
@@ -148,6 +149,7 @@ fn failed_conversion_rolls_back_and_can_retry() -> Result<()> {
         2
     );
     assert!(db.prepare("SELECT config FROM instances").is_err());
+    assert!(db.prepare("SELECT 1 FROM accounts").is_err());
     assert_eq!(
         db.query_row("SELECT player FROM instances WHERE id=4", [], |r| r
             .get::<_, String>(0))?,
@@ -159,10 +161,161 @@ fn failed_conversion_rolls_back_and_can_retry() -> Result<()> {
         let stored: Vec<_> = items.iter().map(|i| (i.id, i.config.clone())).collect();
         assert_eq!(stored, [(4, historical(false)), (17, historical(true))]);
     }
-    for v in [0, 4, -1] {
+    for v in [0, 5, -1] {
         db.pragma_update(None, "user_version", v)?;
         assert!(Library::open(&root).is_err());
     }
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The schema of dev.11, with equal nicknames and ones that differ only in capitals.
+fn third(root: &Path, selected: Option<i64>) -> Result<Connection> {
+    let db = Connection::open(root.join("library.sqlite3"))?;
+    db.execute_batch("
+        CREATE TABLE instances(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, player TEXT NOT NULL, config TEXT NOT NULL);
+        CREATE TABLE selection(slot INTEGER PRIMARY KEY CHECK(slot=1), instance INTEGER NOT NULL REFERENCES instances(id));
+        PRAGMA user_version=3;")?;
+    let config = serde_json::to_string(&historical(false))?;
+    for (id, player) in PLAYERS {
+        let name = format!("World {id}");
+        db.execute(
+            "INSERT INTO instances VALUES(?1,?2,?3,?4)",
+            rusqlite::params![id, name, player, config],
+        )?;
+    }
+    if let Some(id) = selected {
+        db.execute("INSERT INTO selection VALUES(1,?1)", [id])?;
+    }
+    Ok(db)
+}
+
+const PLAYERS: [(i64, &str); 5] = [
+    (2, "Steve"),
+    (3, "Alex"),
+    (5, "alex"),
+    (8, "Alex"),
+    (9, "Max_1"),
+];
+
+fn players(library: &Library) -> Result<Vec<(i64, String)>> {
+    let items = library.list()?.into_iter();
+    let mut players: Vec<_> = items.map(|i| (i.id, i.player)).collect();
+    players.sort_unstable();
+    Ok(players)
+}
+
+#[test]
+fn nicknames_become_accounts() -> Result<()> {
+    let expected = PLAYERS.map(|(id, player)| (id, player.to_string()));
+    for (selected, default) in [(Some(5), 3), (None, 4)] {
+        let root = temp()?;
+        drop(third(&root, selected)?);
+        for _ in 0..2 {
+            let library = Library::open(&root)?;
+            assert_eq!(players(&library)?, expected);
+            assert!(library.list()?.iter().all(|item| item.account.is_some()));
+            let accounts = ["Steve", "Alex", "alex", "Max_1"];
+            let roster = Roster {
+                accounts: (1..).zip(accounts.map(String::from)).collect(),
+                default: Some(default),
+            };
+            assert_eq!(library.accounts()?, roster);
+        }
+        let files = fs::read_dir(&root)?.filter_map(Result::ok);
+        let mut copies =
+            files.filter(|f| f.file_name().to_string_lossy().starts_with("library-v3"));
+        let copy = Connection::open(copies.next().unwrap().path())?;
+        assert!(copies.next().is_none());
+        let old = {
+            let mut rows = copy.prepare("SELECT id,player FROM instances ORDER BY id")?;
+            let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()?
+        };
+        assert_eq!(old, expected);
+        drop(copy);
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_account_migration_changes_nothing() -> Result<()> {
+    let root = temp()?;
+    let db = third(&root, Some(2))?;
+    // Fails after the accounts exist.
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE ON instances WHEN NEW.id=8 BEGIN SELECT RAISE(ABORT,'stop'); END;")?;
+    assert!(Library::open(&root).is_err());
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(version, 3);
+    assert!(db.prepare("SELECT 1 FROM accounts").is_err());
+    let count = "SELECT count(player) FROM instances";
+    let rows: i64 = db.query_row(count, [], |r| r.get(0))?;
+    assert_eq!(rows, 5);
+    db.execute_batch("DROP TRIGGER stop;")?;
+    drop(db);
+    assert_eq!(players(&Library::open(&root)?)?.len(), 5);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn an_account_change_reaches_only_its_instances() -> Result<()> {
+    use AccountChange::*;
+    use launcher_core::i18n;
+    let root = temp()?;
+    drop(third(&root, Some(2))?);
+    let mut db = Library::open(&root)?;
+    let refused = |db: &mut Library, change, reason: &str| {
+        let before = (db.list().unwrap(), db.accounts().unwrap());
+        let error = db.change_accounts(&change).unwrap_err();
+        assert_eq!(error.to_string(), reason, "{change:?}");
+        assert_eq!((db.list().unwrap(), db.accounts().unwrap()), before);
+    };
+    let follower = db.create(&draft("New", None, &historical(false)), false)?;
+    assert_eq!((follower.id, follower.player.as_str()), (10, "Steve"));
+
+    let changed = |db: &mut Library, change: AccountChange| -> Result<Vec<(i64, String)>> {
+        let before = players(db)?;
+        let view = db.accounts()?.view(&db.list()?);
+        let mut expected = view.affected(&change);
+        expected.sort_unstable();
+        let (items, roster) = db.change_accounts(&change)?;
+        assert_eq!((items, roster), (db.list()?, db.accounts()?));
+        let after: Vec<_> = players(db)?;
+        let moved = after.into_iter().filter(|player| !before.contains(player));
+        let moved: Vec<_> = moved.collect();
+        assert_eq!(moved.iter().map(|m| m.0).collect::<Vec<_>>(), expected);
+        Ok(moved)
+    };
+    let player = |id, name: &str| (id, name.to_string());
+    // The instance that keeps the old default does not move.
+    assert_eq!(changed(&mut db, SetDefault(4))?, [player(10, "Max_1")]);
+    let renamed = [player(3, "Bob"), player(8, "Bob")];
+    assert_eq!(changed(&mut db, Rename(2, " Bob ".into()))?, renamed);
+    refused(&mut db, Remove(4), i18n::ACCOUNT_IS_DEFAULT);
+    let moved = [player(3, "Max_1"), player(8, "Max_1")];
+    assert_eq!(changed(&mut db, Remove(2))?, moved);
+    refused(&mut db, Create("Steve".into()), i18n::ACCOUNT_EXISTS);
+    refused(&mut db, Rename(1, "alex".into()), i18n::ACCOUNT_EXISTS);
+    refused(&mut db, Create("a b".into()), i18n::INVALID_NICKNAME);
+    for missing in [Remove(2), Rename(2, "Zed".into()), SetDefault(2)] {
+        refused(&mut db, missing, i18n::ACCOUNT_MISSING);
+    }
+    // Names differ by capitals, and IDs are not used again.
+    changed(&mut db, Create("STEVE".into()))?;
+    changed(&mut db, Remove(5))?;
+    changed(&mut db, Create("Zed".into()))?;
+    assert_eq!(db.accounts()?.accounts.last(), Some(&(6, "Zed".into())));
+    drop(db);
+    fs::remove_dir_all(root)?;
+
+    let root = temp()?;
+    let mut db = Library::open(&root)?;
+    db.change_accounts(&Create("Only".into()))?;
+    let (items, roster) = db.change_accounts(&Remove(1))?;
+    assert!(items.is_empty() && roster == Roster::default());
     drop(db);
     fs::remove_dir_all(root)?;
     Ok(())
@@ -175,8 +328,9 @@ fn independent_settings_and_launch_guard() -> Result<()> {
     fs::write(root.join("store/test.jar"), b"original")?;
     let mut db = Library::open(&root)?;
     let mut config = Configuration::reference(false);
-    let mut a = db.create(&draft("A", "Alex", &config), true)?;
-    db.create(&draft("B", "Steve", &config), true)?;
+    db.change_accounts(&AccountChange::Create("Alex".into()))?;
+    let mut a = db.create(&draft("A", Some(1), &config), true)?;
+    db.create(&draft("B", None, &config), true)?;
     let other = db.list()?.remove(0);
     assert!(db.select(99).is_err());
     drop(db);
@@ -186,7 +340,7 @@ fn independent_settings_and_launch_guard() -> Result<()> {
         config.overrides.min_mib = Some(512);
         config.overrides.max_mib = Some(4096);
         config.overrides.jvm_args = Some(vec!["-Da=1".into(), "-Db=2".into()]);
-        let edit = Library::open(&root)?.edit(a.target(), &draft("A", "Alex", &config));
+        let edit = Library::open(&root)?.edit(a.target(), &draft("A", Some(1), &config));
         a = edit.unwrap();
         let items = Library::open(&root)?.list()?;
         assert_eq!(items, [other.clone(), a.clone()]);
@@ -209,14 +363,14 @@ fn independent_settings_and_launch_guard() -> Result<()> {
     config.overrides.min_mib = Some(5000);
     assert!(
         Library::open(&root)?
-            .edit(a.target(), &draft("A", "Alex", &config))
+            .edit(a.target(), &draft("A", Some(1), &config))
             .is_err()
     );
     let mut invalid = Configuration::reference(true);
     invalid.minecraft = "1.20.1".into();
     assert!(
         Library::open(&root)?
-            .edit(a.target(), &draft("A", "Alex", &invalid))
+            .edit(a.target(), &draft("A", Some(1), &invalid))
             .is_err()
     );
     fs::remove_dir_all(root)?;
@@ -304,22 +458,36 @@ fn a_client_for_b_edits_the_file_without_moving_the_selection() -> Result<()> {
     let db = Connection::open(root.join("library.sqlite3"))?;
     db.execute("UPDATE instances SET config='{}' WHERE id=4", [])?;
     let b = load(&b_only).unwrap().remove(0);
-    let sky = |player| draft("Sky", player, &historical(true));
-    let edit = b_only.edit_instance(b.target(), sky("Alex")).unwrap();
-    assert_eq!(edit.reply.wait().unwrap().player, "Alex");
-    let refused = b_only.edit_instance(seen[0].target(), sky("Alex")).err();
+    let sky = |name, account| draft(name, Some(account), &historical(true));
+    let edit = b_only.edit_instance(b.target(), sky("Cloud", 2)).unwrap();
+    let b = edit.reply.wait().unwrap();
+    assert_eq!((b.name.as_str(), b.player.as_str()), ("Cloud", "Steve"));
+    let refused = b_only.edit_instance(seen[0].target(), sky("X", 2)).err();
     assert_eq!(refused, Some(Refusal::Denied));
     db.execute(
         "UPDATE instances SET config=?1 WHERE id=4",
         [serde_json::to_string(&historical(false))?],
     )?;
 
-    let old = window.edit_instance(b.target(), sky("Player_1")).unwrap();
+    let old = window
+        .edit_instance(seen[1].target(), sky("Old", 1))
+        .unwrap();
     assert_eq!(old.reply.wait(), Err(Stop::Stale));
     let shown = window.library().unwrap();
-    assert_eq!((shown[0].id, shown[1].player.as_str()), (4, "Alex"));
+    assert_eq!((shown[0].id, shown[1].name.as_str()), (4, "Cloud"));
 
-    let new = || draft("New", "Alex", &historical(false));
+    // The account of A looks the same as one that does not exist, also through the default.
+    let theirs = b_only.accounts().unwrap();
+    let names: Vec<_> = theirs.list.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!((names, &theirs.list[0].own), (vec!["Steve"], &vec![17]));
+    for account in [Some(1), Some(9), None] {
+        let hidden = draft("Sky", account, &historical(true));
+        let hidden = b_only.edit_instance(b.target(), hidden).unwrap();
+        let missing = Stop::Failed(launcher_core::i18n::ACCOUNT_MISSING.into());
+        assert_eq!(hidden.reply.wait(), Err(missing));
+    }
+
+    let new = || draft("New", Some(1), &historical(false));
     let first = window.create_instance("form-1", new()).unwrap();
     let second = window.create_instance("form-1", new()).unwrap();
     let id = first.reply.wait().unwrap();
@@ -329,7 +497,7 @@ fn a_client_for_b_edits_the_file_without_moving_the_selection() -> Result<()> {
     assert_eq!(rows, 3);
     drop((db, window, b_only, coordinator));
     let items = Library::open(&root)?.list()?;
-    assert_eq!((items[0].id, items[1].player.as_str()), (id, "Alex"));
+    assert_eq!((items[0].id, items[1].name.as_str()), (id, "Cloud"));
     fs::remove_dir_all(root)?;
     Ok(())
 }

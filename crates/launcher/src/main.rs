@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod accounts;
 mod actions;
 mod closing;
 mod cover;
@@ -85,7 +86,8 @@ struct Form {
     /// `None` until someone uses the form that opens by itself.
     starter: Option<ClientId>,
     name: Entity<InputState>,
-    player: Entity<InputState>,
+    /// `None` follows the default.
+    account: Option<i64>,
 }
 
 fn coordinator(data: Result<PathBuf, String>, cx: &gpui::App) -> Coordinator {
@@ -118,6 +120,7 @@ struct Launcher {
     tasks_top: bool,
     versions: versions::Picker,
     discover: discover::Discover,
+    accounts: accounts::Screen,
     search: Entity<InputState>,
     list_view: bool,
     library: LibraryState,
@@ -166,6 +169,7 @@ impl Launcher {
             tasks_top: false,
             versions: versions::Picker::new(window, cx),
             discover: discover::Discover::new(window, cx),
+            accounts: accounts::Screen::new(window, cx),
             search,
             list_view: false,
             library: LibraryState::Loading,
@@ -185,7 +189,7 @@ impl Launcher {
         app.focus.focus(window, cx);
         // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
-            let focus = if app.closing.is_some() || app.asks_to_leave() {
+            let focus = if app.closing.is_some() || app.asks_to_leave() || app.accounts.asking() {
                 &app.close_focus
             } else if app.tasks_open {
                 &app.tasks_focus
@@ -242,10 +246,6 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let player = item
-            .or(self.items.first())
-            .map(|i| i.player.clone())
-            .unwrap_or_default();
         let name = item.map(|i| i.name.clone()).unwrap_or_else(|| {
             if self.items.is_empty() {
                 metadata::instance_label()
@@ -254,22 +254,19 @@ impl Launcher {
             }
         });
         self.forms += 1;
-        let mut field = |hint: &'static str, value: String| {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(hint)
-                    .default_value(value)
-            });
-            cx.subscribe(&input, |app, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    app.touch_form(cx);
-                    app.forget_refusal();
-                    cx.notify();
-                }
-            })
-            .detach();
-            input
-        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::NAME_EXAMPLE)
+                .default_value(name)
+        });
+        cx.subscribe(&input, |app, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.touch_form(cx);
+                app.forget_refusal();
+                cx.notify();
+            }
+        })
+        .detach();
         self.form = Some(Form {
             key: format!("form-{}", self.forms),
             saving: false,
@@ -280,8 +277,8 @@ impl Launcher {
                 .map(|i| i.config.clone())
                 .unwrap_or_else(|| Configuration::reference(false)),
             item: item.cloned(),
-            name: field(i18n::NAME_EXAMPLE, name),
-            player: field(i18n::NICKNAME, player),
+            name: input,
+            account: item.and_then(|item| item.account),
         });
         self.clear_message();
         cx.notify();
@@ -339,15 +336,17 @@ impl Launcher {
         if by.owner() {
             self.touch_form(cx);
         }
+        let first = self.no_account();
         let form = self.form.as_mut().filter(|f| !f.saving && !f.stale);
         let form = form.ok_or(Refusal::Unavailable)?;
         let draft = Draft {
             name: form.name.read(cx).value().to_string(),
-            player: form.player.read(cx).value().to_string(),
+            account: form.account,
             config: form.config.clone(),
         };
         let reply = match &form.item {
             Some(_) if !form.changed(cx) => return Err(Refusal::Unavailable),
+            None if first => return Err(Refusal::Unavailable),
             Some(item) => Saving::Edit(by.edit_instance(item.target(), draft)?),
             None => Saving::Create(by.create_instance(&form.key, draft)?),
         };
@@ -434,6 +433,9 @@ impl Launcher {
     fn sync(&mut self) {
         if let Some(items) = self.client.library() {
             self.items = items;
+        }
+        if let Some(accounts) = self.client.accounts() {
+            self.accounts.list = Some(accounts);
         }
         let play = self.client.last_play();
         let active = play.as_ref().filter(|play| play.active());
@@ -599,7 +601,7 @@ impl Launcher {
                             )
                         })
                         .child(instance::name_field(form, form.saving))
-                        .child(instance::player_field(form, form.saving))
+                        .child(self.account_field(form, form.saving, cx))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -618,7 +620,7 @@ impl Launcher {
                                     Button::new("save")
                                         .primary()
                                         .flex_1()
-                                        .disabled(form.saving)
+                                        .disabled(form.saving || self.no_account())
                                         .label(if form.saving {
                                             i18n::SAVING
                                         } else if form.config.preset.is_some() {
@@ -654,7 +656,8 @@ impl Render for Launcher {
             .min_h_0()
             .relative()
             .when(self.discover.open, |el| el.child(self.catalog(window, cx)))
-            .when(self.versions.open && !self.discover.open, |el| {
+            .when(self.accounts.open, |el| el.child(self.accounts_screen(cx)))
+            .when(self.versions.open && self.at_home(), |el| {
                 el.child(
                     v_flex()
                         .flex_1()
@@ -666,7 +669,7 @@ impl Render for Launcher {
             .when_some(
                 self.form
                     .as_ref()
-                    .filter(|_| !self.discover.open && !self.versions.open),
+                    .filter(|_| self.at_home() && !self.versions.open),
                 |el, form| {
                     el.child(div().flex().flex_col().flex_1().min_h_0().px_6().map(|el| {
                         match &form.item {
@@ -677,10 +680,10 @@ impl Render for Launcher {
                 },
             )
             .when(
-                !self.discover.open && self.form.is_none() && !self.items.is_empty(),
+                self.at_home() && self.form.is_none() && !self.items.is_empty(),
                 |el| el.child(self.library(window, cx)),
             )
-            .when(!self.discover.open && !self.ready(), |el| {
+            .when(self.at_home() && !self.ready(), |el| {
                 el.child(self.library_status(cx))
             });
         if self.tasks_open {
@@ -702,6 +705,8 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerClose(CloseAnswer::Back), window, cx);
                 } else if app.asks_to_leave() {
                     app.act(WindowAction::AnswerLeave(LeaveAnswer::Back), window, cx);
+                } else if app.accounts.asking() {
+                    app.act(WindowAction::AnswerAccount(false), window, cx);
                 } else if app.tasks_open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
                 } else {
@@ -748,6 +753,7 @@ impl Render for Launcher {
                 )
             })
             .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
+            .children(self.account_dialog(cx))
             .children(self.closing.and_then(|c| self.close_dialog(c, cx)))
             .children(self.leave_dialog(cx))
     }

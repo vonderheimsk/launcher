@@ -18,6 +18,7 @@ pub enum Permission {
     Edit,
     Create,
     Select,
+    Accounts,
     Window,
     Instance(i64),
     /// Revoking it removes access to every instance.
@@ -64,6 +65,7 @@ impl Grants {
             Permission::Edit => &mut self.edit,
             Permission::Create => &mut self.create,
             Permission::Select => &mut self.select,
+            Permission::Accounts => &mut self.accounts,
             Permission::Window => &mut self.window,
             Permission::Instance(_) | Permission::AllInstances => return None,
         })
@@ -78,6 +80,7 @@ impl Grants {
             Permission::Edit => self.edit,
             Permission::Create => self.create,
             Permission::Select => self.select,
+            Permission::Accounts => self.accounts,
             Permission::Window => self.window,
             Permission::Instance(id) => self.instance(id),
             Permission::AllInstances => self.instances == Instances::All,
@@ -155,6 +158,16 @@ impl Inner {
             .iter()
             .filter_map(|client| client.upgrade())
             .collect()
+    }
+
+    /// Wakes the clients of these instances, which may not see the work that changed them.
+    pub(super) fn announce_instances(&self, ids: &[i64]) {
+        for access in self.connected() {
+            let mut rights = access.rights();
+            if ids.iter().any(|id| rights.grants.instance(*id)) {
+                rights.changed = self.board.touch();
+            }
+        }
     }
 
     /// Wakes the owner and the client concerned.
@@ -251,7 +264,8 @@ impl Client {
         }
         let known = {
             let loaded = inner.loaded.lock().unwrap();
-            loaded.iter().flatten().map(|item| item.id).collect()
+            let items = loaded.iter().flat_map(|loaded| &loaded.items);
+            items.map(|item| item.id).collect()
         };
         let mut rights = access.rights();
         // Revoking every instance also takes the ones allowed one by one.

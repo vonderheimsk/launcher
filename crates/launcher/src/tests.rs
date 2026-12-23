@@ -142,7 +142,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     let ids = |app: &Launcher| app.items.iter().map(|i| i.id).collect::<Vec<_>>();
     let draft = |name: &str| Draft {
         name: name.into(),
-        player: "Player".into(),
+        account: None,
         config: Configuration::reference(false),
     };
 
@@ -173,13 +173,31 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         app.load_library(&client, window, cx).unwrap();
     });
     until(window, view, cx, |app| app.ready() && app.form.is_some()).await;
+    // The first form asks for an account and creates nothing before it.
+    let account = |text: &str| WindowAction::SetAccountName(text.into());
+    act(window, view, cx, |app, window, cx| {
+        app.save(window, cx);
+        assert!(app.no_account() && !app.form.as_ref().unwrap().saving);
+        app.act(account("no spaces"), window, cx);
+        app.accounts.focus_name(window, cx);
+    });
+    press(window, "enter", cx).await;
+    until(window, view, cx, |app| !app.accounts.saving).await;
+    view.read_with(cx, |app, cx| {
+        assert!(app.no_account());
+        let shown = app.accounts.describe(cx);
+        assert!(shown.contains(i18n::INVALID_NICKNAME), "{shown}");
+    });
+    act(window, view, cx, |app, window, cx| {
+        app.act(account("Player"), window, cx)
+    });
+    press(window, "enter", cx).await;
+    until(window, view, cx, |app| !app.no_account()).await;
     for name in ["A", "B"] {
         act(window, view, cx, |app, window, cx| {
             app.act(WindowAction::OpenDraft(None), window, cx);
-            let form = app.form.as_ref().unwrap();
-            for (input, value) in [(&form.name, name), (&form.player, "Player")] {
-                input.update(cx, |input, cx| input.set_value(value, window, cx));
-            }
+            let input = app.form.as_ref().unwrap().name.clone();
+            input.update(cx, |input, cx| input.set_value(name, window, cx));
             app.save(window, cx);
             assert!(app.form.as_ref().unwrap().saving);
             app.save(window, cx);
@@ -193,17 +211,15 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
 
     act(window, view, cx, |app, window, cx| {
         app.act(WindowAction::OpenDraft(None), window, cx);
-        let form = app.form.as_ref().unwrap();
-        for (input, value) in [(&form.name, "C"), (&form.player, "no spaces")] {
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
-        }
+        let input = app.form.as_ref().unwrap().name.clone();
+        input.update(cx, |input, cx| input.set_value("a", window, cx));
         app.save(window, cx);
     });
     until(window, view, cx, |app| app.error).await;
     act(window, view, cx, |app, window, cx| {
-        assert_eq!(app.message, i18n::INVALID_NICKNAME);
-        let player = app.form.as_ref().unwrap().player.clone();
-        player.update(cx, |input, cx| input.focus(window, cx));
+        assert_eq!(app.message, i18n::DUPLICATE_NAME);
+        let name = app.form.as_ref().unwrap().name.clone();
+        name.update(cx, |input, cx| input.focus(window, cx));
     });
     press(window, "backspace", cx).await;
     act(window, view, cx, |app, window, cx| {

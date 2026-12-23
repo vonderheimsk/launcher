@@ -1,4 +1,5 @@
 use crate::Progress;
+use crate::accounts::AccountChange;
 use crate::catalog::{Query, Source};
 use crate::coordinator::{AttemptId, ClientId, Instances, Scope};
 use crate::i18n;
@@ -32,6 +33,7 @@ pub enum Work {
     EditInstance(i64),
     SelectInstance(i64),
     ResolveInstance(i64),
+    ChangeAccount(AccountChange),
     Prepare {
         instance: i64,
         name: String,
@@ -51,6 +53,7 @@ impl Work {
                 | Self::EditInstance(_)
                 | Self::SelectInstance(_)
                 | Self::ResolveInstance(_)
+                | Self::ChangeAccount(_)
         )
     }
 }

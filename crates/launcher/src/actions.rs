@@ -30,7 +30,13 @@ impl Launcher {
         let order = self.client.order(action);
         let done = order.run(|by, action| self.perform(by, action, window, cx));
         // The others either show their reason in place or come from a control that is gone.
-        if let Err(refusal @ (Refusal::MissingProject | Refusal::NotListed | Refusal::InUse)) = done
+        if let Err(
+            refusal @ (Refusal::MissingProject
+            | Refusal::NotListed
+            | Refusal::InUse
+            | Refusal::AccountInUse
+            | Refusal::MissingAccount),
+        ) = done
         {
             self.fail(refusal.message().into());
         }
@@ -57,6 +63,8 @@ impl Launcher {
                 | SetBounds(_)
         );
         let asked = self.leaving.is_some() && !matches!(action, AnswerLeave(_));
+        let asked = asked
+            || self.accounts.asking() && !matches!(action, AnswerAccount(_) | SetAccountName(_));
         if !frame && (self.closing.is_some() || asked) {
             return Err(Refusal::Unavailable);
         }
@@ -87,6 +95,9 @@ impl Launcher {
             }
             AnswerLeave(answer) => return self.answer_leave(by, answer, window, cx),
             Show(view) => return self.show_view(by, view, window, cx),
+            SetAccountName(text) => return self.set_account_name(by, text, window, cx),
+            AskAccount(about) => return self.ask_account(by, about, window, cx),
+            AnswerAccount(yes) => return self.answer_account(by, yes, window, cx),
             OpenVersions => return self.open_versions(by, cx),
             CloseVersions => {
                 self.release_check(by, cx)?;
@@ -114,6 +125,7 @@ impl Launcher {
             PlaceTasks(side) => self.tasks_top = side == Side::Top,
             CloseWindow => {
                 if !by.owner() {
+                    self.guard_accounts(by)?;
                     self.guard_form(by, cx)?;
                 }
                 let saving = self.form.as_ref().is_some_and(|form| form.saving);
@@ -194,7 +206,7 @@ impl Launcher {
             return Ok(());
         }
         self.leave_versions();
-        self.discover.open = false;
+        self.show_home();
         // An open screen belongs to nobody until something changes.
         let starter = item.is_none().then(|| by.id());
         self.edit(item.as_ref(), starter, window, cx);
@@ -223,7 +235,15 @@ impl Launcher {
         }
         match field {
             Field::Name(text) => set_text(&form.name, text, window, cx),
-            Field::Player(text) => set_text(&form.player, text, window, cx),
+            Field::Account(choice) => {
+                let sees = |id| by.accounts().is_some_and(|list| list.get(id).is_some());
+                if choice.is_some_and(|id| !sees(id)) {
+                    return Err(Refusal::MissingAccount);
+                }
+                form.account = choice;
+                form.release(cx);
+                self.forget_refusal();
+            }
             Field::Pack(pack) => {
                 if form.item.is_some() || form.config.minecraft != metadata::GAME_VERSION {
                     return Err(Refusal::Unavailable);

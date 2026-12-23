@@ -14,6 +14,11 @@ pub enum WindowAction {
     SetDraft(Field),
     ReloadDraft,
     DiscardDraft,
+    /// Types a nickname: for a new account, or for the one being renamed.
+    SetAccountName(String),
+    /// Asks before changing an account. A default that nobody follows changes at once.
+    AskAccount(AccountQuestion),
+    AnswerAccount(bool),
     /// For the question about an unsaved change.
     AnswerLeave(LeaveAnswer),
     Show(View),
@@ -55,7 +60,8 @@ pub enum Layout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Field {
     Name(String),
-    Player(String),
+    /// `None` follows the default account.
+    Account(Option<i64>),
     /// The reference pack, or Vanilla.
     Pack(bool),
 }
@@ -64,6 +70,14 @@ pub enum Field {
 pub enum View {
     Home,
     Discover,
+    Accounts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountQuestion {
+    Rename(i64),
+    Remove(i64),
+    SetDefault(i64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +141,9 @@ impl WindowAction {
             Self::DiscardDraft => "draft.discard",
             Self::AnswerLeave(_) => "draft.leave.answer",
             Self::Show(_) => "view.show",
+            Self::SetAccountName(_) => "accounts.name",
+            Self::AskAccount(_) => "accounts.ask",
+            Self::AnswerAccount(_) => "accounts.answer",
             Self::OpenVersions => "versions.open",
             Self::CloseVersions => "versions.back",
             Self::LoadVersions => "versions.load",
@@ -156,6 +173,7 @@ impl WindowAction {
             && match self {
                 Self::OpenDraft(Some(id)) => grants.instance(*id),
                 Self::AnswerLeave(LeaveAnswer::Save) => grants.edit,
+                Self::AskAccount(_) | Self::AnswerAccount(true) => grants.manages_accounts(),
                 Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
                     grants.search
                 }

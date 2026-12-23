@@ -4,10 +4,11 @@ use crate::closing::{
     tests::{Shown, act, gone, shown},
 };
 use launcher_core::{
+    accounts::{AccountChange, Accounts, Roster},
     catalog::{Category, Listing, Loader, Page, Query, Source, SourceError},
     coordinator::{
-        CatalogFilter, Done, Instances, Layout, Permission, Providers, Side, Turn, VersionFilter,
-        WindowArea,
+        AccountQuestion, CatalogFilter, Done, Instances, Layout, Permission, Providers, Side, Turn,
+        VersionFilter, WindowArea,
     },
     library::{Store, Target},
     play::{Games, Session},
@@ -116,23 +117,34 @@ impl Store for Hiding {
     fn select(&self, instance: i64) -> Result<(), String> {
         self.0.select(instance)
     }
+    fn accounts(&self) -> Result<Roster, String> {
+        self.0.accounts()
+    }
+    fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String> {
+        let (mut items, roster) = self.0.change_accounts(change)?;
+        items.retain(|item| !self.hides(item.id));
+        Ok((items, roster))
+    }
 }
 
 fn describe(app: &Launcher, cx: &gpui::App) -> String {
     let form = app.form.as_ref().map(|form| {
-        let (name, player) = (form.name.read(cx).value(), form.player.read(cx).value());
+        let name = form.name.read(cx).value();
+        let list = app.accounts.list.as_ref().unwrap();
+        let account = form.account.map(|id| list.get(id).unwrap().name.clone());
         let target = form.item.as_ref().map(|item| item.id);
         let label = form.config.label();
         let (saving, stale) = (form.saving, form.stale);
         let (refused, asks) = (&form.refused, app.asks_to_leave());
-        format!("{name} {player} {label} {target:?} {saving} {stale} {refused:?} {asks}")
+        format!("{name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks}")
     });
     let library = app.search.read(cx).value();
     let (discover, versions) = (app.discover.describe(cx), app.versions.describe(cx));
+    let accounts = app.accounts.describe(cx);
     let (list, tasks, top) = (app.list_view, app.tasks_open, app.tasks_top);
     let (asking, message) = (app.closing.is_some(), &app.message);
     format!(
-        "{library} {list} {form:?} | {versions} | {discover} | {tasks} {top} {asking} {message}"
+        "{library} {list} {form:?} | {versions} | {discover} | {accounts} | {tasks} {top} {asking} {message}"
     )
 }
 
@@ -151,13 +163,15 @@ enum Step {
 
 /// One session that reaches every action, with the controls that are hidden or disabled.
 fn session() -> Vec<Step> {
-    use Refusal::{InvalidArea, MissingProject, NotListed, Unavailable};
+    use Refusal::{InvalidArea, MissingAccount, MissingProject, NotListed, Unavailable};
     use Step::*;
     use WindowAction::*;
     let ok = |action| Do(action, Ok(()));
     let no = |action| Do(action, Err(Unavailable));
     let name = |text: &str| SetDraft(Field::Name(text.into()));
     let pack = |on| SetDraft(Field::Pack(on));
+    let ask = AskAccount;
+    let typed = |text: &str| SetAccountName(text.into());
     let project = |id: &str| OpenProject {
         source: Source::Modrinth,
         id: id.into(),
@@ -223,8 +237,41 @@ fn session() -> Vec<Step> {
         ok(name("B")),
         ok(DiscardDraft),
         ok(Show(View::Home)),
+        // B follows the default, which is the first account.
+        no(ask(AccountQuestion::Rename(2))),
+        no(typed("X")),
+        no(AnswerAccount(false)),
+        ok(Show(View::Accounts)),
+        ok(typed("New")),
+        ok(typed("")),
+        no(ask(AccountQuestion::SetDefault(1))),
+        no(ask(AccountQuestion::Remove(1))),
+        Do(ask(AccountQuestion::Remove(9)), Err(MissingAccount)),
+        ok(ask(AccountQuestion::Rename(2))),
+        no(AnswerAccount(true)),
+        no(Show(View::Home)),
+        no(ask(AccountQuestion::Rename(1))),
+        ok(typed("a b")),
+        ok(AnswerAccount(true)),
+        ok(typed("First")),
+        ok(AnswerAccount(true)),
+        ok(typed("Renamed")),
+        ok(AnswerAccount(true)),
+        ok(ask(AccountQuestion::Rename(2))),
+        ok(typed("Second")),
+        ok(AnswerAccount(true)),
+        ok(ask(AccountQuestion::Remove(2))),
+        no(typed("X")),
+        ok(AnswerAccount(false)),
+        ok(ask(AccountQuestion::SetDefault(2))),
+        ok(AnswerAccount(true)),
+        ok(ask(AccountQuestion::SetDefault(1))),
+        ok(AnswerAccount(true)),
+        ok(Show(View::Home)),
         ok(OpenDraft(None)),
-        ok(SetDraft(Field::Player("Someone".into()))),
+        Do(SetDraft(Field::Account(Some(9))), Err(MissingAccount)),
+        ok(SetDraft(Field::Account(Some(2)))),
+        ok(SetDraft(Field::Account(None))),
         ok(pack(true)),
         no(OpenVersions),
         ok(pack(false)),
@@ -315,7 +362,7 @@ async fn run(
 }
 
 fn saving(app: &Launcher, _: &gpui::App) -> bool {
-    app.form.as_ref().is_some_and(|form| form.saving)
+    app.accounts.saving || app.form.as_ref().is_some_and(|form| form.saving)
 }
 
 async fn play_session(
@@ -363,14 +410,10 @@ async fn play_session(
             }
             Step::Outdate => {
                 let item = named(owner, 1);
-                let player = if item.player == "First" {
-                    "Other"
-                } else {
-                    "First"
-                };
+                let account = if item.account == Some(1) { 3 } else { 1 };
                 let draft = Draft {
                     name: item.name.clone(),
-                    player: player.into(),
+                    account: Some(account),
                     config: item.config.clone(),
                 };
                 let edit = owner.edit_instance(item.target(), draft).unwrap();
@@ -407,7 +450,7 @@ async fn edit(owner: &Client, id: i64, name: &str) {
     let item = named(owner, id);
     let draft = Draft {
         name: name.into(),
-        player: item.player.clone(),
+        account: item.account,
         config: item.config.clone(),
     };
     let edit = owner.edit_instance(item.target(), draft).unwrap();
@@ -468,10 +511,10 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     fake.hold_game.store(false, Ordering::Relaxed);
     pause(cx).await;
 
-    // Tab reaches the first shortcut after Home, Discover and the tasks, then the cards.
+    // Tab reaches the first shortcut after the header, then the cards.
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
-    for _ in 0..4 {
+    for _ in 0..5 {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
@@ -479,7 +522,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
-    for _ in 0..6 {
+    for _ in 0..7 {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
@@ -554,7 +597,7 @@ async fn screens(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
         assert_eq!(set, Err(Refusal::InUse));
         let draft = Draft {
             name: "X".into(),
-            player: two.player.clone(),
+            account: two.account,
             config: two.config.clone(),
         };
         let direct = by.unwrap_or(&owner).edit_instance(two.target(), draft);
@@ -662,6 +705,124 @@ async fn type_in(shown: &Shown, key: &'static str, cx: &mut AsyncApp) {
     press(shown.0, key, cx).await;
 }
 
+/// Who owns a question, what is confirmed, and the accounts of the open game.
+async fn accounts(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut AsyncApp) {
+    use AccountQuestion::*;
+    use WindowAction::*;
+    let [client, other] = clients;
+    let owner = shown.1.read_with(cx, |app, _| app.client.clone());
+    let list = || owner.accounts().unwrap();
+    let typed = |text: &str| SetAccountName(text.into());
+    let in_use = Err(Refusal::FormInUse);
+    let asking = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.accounts.asking());
+    let go = async |by: Option<&Client>, action: WindowAction, cx: &mut AsyncApp| {
+        let label = format!("{action:?}");
+        assert_eq!(run(shown, by, action, cx).await, Ok(()), "{label}");
+    };
+    let change = async |change, seen: &Accounts| {
+        let pending = client.change_account(change, seen.revision).unwrap();
+        pending.reply.await
+    };
+
+    // What the user types or asks stays with the user, who can answer for anyone.
+    go(None, Show(View::Accounts), cx).await;
+    go(None, typed("Mine"), cx).await;
+    for action in [typed("Theirs"), typed(""), CloseWindow] {
+        assert_eq!(run(shown, Some(client), action, cx).await, in_use);
+    }
+    go(None, typed(""), cx).await;
+    go(None, AskAccount(Rename(3)), cx).await;
+    for action in [typed("Theirs"), AnswerAccount(true), AnswerAccount(false)] {
+        assert_eq!(run(shown, Some(client), action, cx).await, in_use);
+    }
+    settle(shown.0, cx).await;
+    press(shown.0, "escape", cx).await;
+    assert!(!asking(cx));
+    go(Some(client), AskAccount(Remove(3)), cx).await;
+    let answer = run(shown, Some(other), AnswerAccount(true), cx).await;
+    assert_eq!(answer, in_use);
+    go(None, AnswerAccount(false), cx).await;
+
+    // The accounts changed behind the question, so it asks again with the new list.
+    go(None, AskAccount(Rename(2)), cx).await;
+    let old = list();
+    change(AccountChange::Rename(3, "Third".into()), &old)
+        .await
+        .unwrap();
+    let stale = change(AccountChange::Rename(2, "X".into()), &old).await;
+    assert_eq!(stale, Err(Stop::Failed(i18n::STALE_ACCOUNTS.into())));
+    go(None, typed("Changed"), cx).await;
+    go(None, AnswerAccount(true), cx).await;
+    assert!(asking(cx) && seen(shown, cx).contains(i18n::STALE_ACCOUNTS));
+    assert_eq!(list().get(2).unwrap().name, "Second");
+    go(None, AnswerAccount(true), cx).await;
+    assert!(!asking(cx));
+    assert_eq!(list().get(2).unwrap().name, "Changed");
+
+    // The menu of the screen, with the keyboard: the second account comes after the default.
+    go(None, Show(View::Home), cx).await;
+    go(None, OpenDraft(Some(1)), cx).await;
+    act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
+    settle(shown.0, cx).await;
+    for _ in 0..12 {
+        press(shown.0, "tab", cx).await;
+        if focus_in(shown.0, "Popover", cx) {
+            break;
+        }
+    }
+    press(shown.0, "space", cx).await;
+    assert!(focus_in(shown.0, "PopupMenu", cx), "no account menu");
+    for _ in 0..3 {
+        press(shown.0, "down", cx).await;
+    }
+    press(shown.0, "enter", cx).await;
+    shown.1.read_with(cx, |app, cx| {
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.account, form.changed(cx)), (Some(2), true));
+    });
+    // An unsaved change is asked about before the accounts open.
+    go(None, Show(View::Accounts), cx).await;
+    assert!(shown.1.read_with(cx, |app, _| app.asks_to_leave()));
+    go(None, AnswerLeave(LeaveAnswer::Discard), cx).await;
+    assert!(shown.1.read_with(cx, |app, _| app.accounts.open));
+
+    // Removing the account that A keeps makes it follow the default.
+    let item = named(&owner, 1);
+    let draft = Draft {
+        name: item.name.clone(),
+        account: Some(3),
+        config: item.config.clone(),
+    };
+    let edit = owner.edit_instance(item.target(), draft).unwrap();
+    edit.reply.await.unwrap();
+    pause(cx).await;
+    go(None, AskAccount(Remove(3)), cx).await;
+    go(None, AnswerAccount(true), cx).await;
+    let item = named(&owner, 1);
+    assert_eq!((item.account, item.player.as_str()), (None, "First"));
+    assert!(list().get(3).is_none());
+
+    // Nothing may change the player of the open game.
+    fake.hold_game.store(true, Ordering::Relaxed);
+    act(shown, cx, |app, _, cx| {
+        app.start(&app.client.clone(), &item, cx).unwrap();
+    });
+    pause(cx).await;
+    for about in [Rename(1), SetDefault(2)] {
+        let asked = run(shown, None, AskAccount(about), cx).await;
+        assert_eq!(asked, Err(Refusal::AccountInUse));
+    }
+    let direct = client.change_account(AccountChange::SetDefault(2), list().revision);
+    assert_eq!(direct.err(), Some(Refusal::AccountInUse));
+    go(None, AskAccount(Rename(2)), cx).await;
+    go(None, typed("Second"), cx).await;
+    go(None, AnswerAccount(true), cx).await;
+    assert_eq!(list().get(2).unwrap().name, "Second");
+    fake.hold_game.store(false, Ordering::Relaxed);
+    pause(cx).await;
+    go(None, Show(View::Home), cx).await;
+}
+
 /// The form that opens by itself is free until the user changes it.
 async fn first_form(shown: &Shown, client: &Client, cx: &mut AsyncApp) {
     let name = |text: &str| WindowAction::SetDraft(Field::Name(text.into()));
@@ -715,11 +876,11 @@ async fn forms(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Async
     let item = client.library().unwrap()[0].clone();
     let draft = Draft {
         name: item.name.clone(),
-        player: "Direct".into(),
+        account: Some(2),
         config: item.config.clone(),
     };
     let edit = client.edit_instance(item.target(), draft).unwrap();
-    assert_eq!(edit.reply.await.unwrap().player, "Direct");
+    assert_eq!(edit.reply.await.unwrap().player, "Second");
     fake.hold_check.store(false, Ordering::Relaxed);
     pause(cx).await;
     assert!(seen(shown, cx).contains("Mine"));
@@ -787,6 +948,13 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     expect(AnswerLeave(LeaveAnswer::Save), denied, cx).await;
     expect(AnswerLeave(LeaveAnswer::Discard), Ok(()), cx).await;
     expect(OpenDraft(None), Ok(()), cx).await;
+    // It cannot read the accounts, so none can be chosen.
+    let missing = Err(Refusal::MissingAccount);
+    expect(SetDraft(Field::Account(Some(1))), missing, cx).await;
+    expect(Show(View::Accounts), Ok(()), cx).await;
+    let ask = AskAccount(AccountQuestion::Rename(1));
+    expect(ask, denied, cx).await;
+    expect(Show(View::Home), Ok(()), cx).await;
     expect(OpenVersions, denied, cx).await;
     expect(DiscardDraft, Ok(()), cx).await;
     // With the results already there, no search starts.
@@ -926,10 +1094,14 @@ fn both_clients_use_the_same_window_actions() {
         let owner = first.1.read_with(cx, |app, _| app.client.clone());
         until(first.0, &first.1, cx, |app| app.form.is_some()).await;
         first_form(&first, &client, cx).await;
+        for name in ["First", "Second", "Other"] {
+            let account = client.create_account(name).unwrap();
+            account.reply.await.unwrap();
+        }
 
         let draft = Draft {
             name: "A".into(),
-            player: "First".into(),
+            account: Some(1),
             config: Configuration::reference(false),
         };
         let created = client.create_instance("a", draft).unwrap();
@@ -940,7 +1112,7 @@ fn both_clients_use_the_same_window_actions() {
         };
         let draft = Draft {
             name: "Second".into(),
-            player: "Second".into(),
+            account: None,
             config: Configuration::reference(false),
         };
         let maker = shared.client("maker", maker);
@@ -958,6 +1130,7 @@ fn both_clients_use_the_same_window_actions() {
 
         cards(&first, &fake, cx).await;
         screens(&first, &fake, [&client, &other], cx).await;
+        accounts(&first, &fake, [&client, &other], cx).await;
         forms(&first, &fake, [&client, &other], cx).await;
         permissions(&first, &shared, cx).await;
         closing(first, &fake, &client, cx).await;

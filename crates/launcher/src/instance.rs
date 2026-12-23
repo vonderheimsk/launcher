@@ -11,7 +11,7 @@ impl Form {
     /// The instance screen has something to save.
     pub fn changed(&self, cx: &gpui::App) -> bool {
         self.item.as_ref().is_some_and(|item| {
-            self.name.read(cx).value() != item.name || self.player.read(cx).value() != item.player
+            self.name.read(cx).value() != item.name || self.account != item.account
         })
     }
 
@@ -34,14 +34,6 @@ pub(super) fn name_field(form: &Form, off: bool) -> Div {
         .child(Input::new(&form.name).disabled(off))
 }
 
-pub(super) fn player_field(form: &Form, off: bool) -> Div {
-    v_flex()
-        .gap_1()
-        .child(i18n::LOCAL_PROFILE)
-        .child(Input::new(&form.player).disabled(off))
-        .child(muted(i18n::NICKNAME_HINT))
-}
-
 impl Launcher {
     pub(super) fn unsaved(&self, id: i64, cx: &gpui::App) -> bool {
         self.form.as_ref().is_some_and(|form| {
@@ -56,7 +48,7 @@ impl Launcher {
     fn fill(&mut self, item: Instance, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
         actions::set_text(&form.name, item.name.clone(), window, cx);
-        actions::set_text(&form.player, item.player.clone(), window, cx);
+        form.account = item.account;
         form.config = item.config.clone();
         form.item = Some(item);
         form.starter = None;
@@ -286,7 +278,7 @@ impl Launcher {
                             .child(section().child(top))
                             .when(used, |el| el.child(muted(i18n::INSTANCE_IN_USE)))
                             .child(section().child(name_field(form, off)))
-                            .child(section().child(player_field(form, off))),
+                            .child(section().child(self.account_field(form, off, cx))),
                     ),
             )
             .child(

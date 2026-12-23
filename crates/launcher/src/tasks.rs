@@ -2,6 +2,7 @@ use super::*;
 use gpui::{Div, Stateful, Window};
 use gpui_component::Sizable;
 use launcher_core::{
+    accounts::AccountChange,
     coordinator::{Done, Instances, Side},
     tasks::{State, Task, Work},
 };
@@ -31,6 +32,12 @@ pub(super) fn title(work: &Work, items: &[Instance]) -> String {
         Work::EditInstance(id) => i18n::task_edit(name(id)),
         Work::SelectInstance(id) => i18n::task_select(name(id)),
         Work::ResolveInstance(id) => i18n::task_resolve(name(id)),
+        Work::ChangeAccount(change) => match change {
+            AccountChange::Create(name) => i18n::task_account_add(name),
+            AccountChange::Rename(_, name) => i18n::task_account_rename(name),
+            AccountChange::Remove(_) => i18n::TASK_ACCOUNT_REMOVE.into(),
+            AccountChange::SetDefault(_) => i18n::TASK_ACCOUNT_DEFAULT.into(),
+        },
         Work::Prepare { name, .. } => i18n::task_prepare(name),
         Work::Game { name, .. } => i18n::task_game(name),
     }
@@ -268,7 +275,8 @@ impl Launcher {
             | Work::CreateInstance
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
-            | Work::ResolveInstance(_) => false,
+            | Work::ResolveInstance(_)
+            | Work::ChangeAccount(_) => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 self.job.is_none()
                     && self.form.as_ref().is_none_or(|form| form.item.is_some())
@@ -299,7 +307,7 @@ impl Launcher {
             Work::LoadLibrary(_) => self.load_library(by, window, cx),
             Work::CheckVersion(id) => {
                 self.form_for(by, cx)?;
-                self.discover.open = false;
+                self.show_home();
                 self.check_selection(by, id, window, cx)
             }
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
@@ -309,7 +317,8 @@ impl Launcher {
             Work::CreateInstance
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
-            | Work::ResolveInstance(_) => Err(Refusal::Unavailable),
+            | Work::ResolveInstance(_)
+            | Work::ChangeAccount(_) => Err(Refusal::Unavailable),
         }
     }
 }

@@ -237,7 +237,7 @@ impl Launcher {
         let Some(Closing::Leaving { cancel }) = self.closing else {
             return true;
         };
-        let saving = self.form.as_ref().is_some_and(|f| f.saving);
+        let saving = self.accounts.saving || self.form.as_ref().is_some_and(|f| f.saving);
         if saving || self.coordinator.activity().library || cancel && !self.coordinator.stopped() {
             return false;
         }
@@ -481,9 +481,11 @@ pub(super) mod tests {
             run(coordinator, None, cx);
             cx.spawn(async move |cx| {
                 let first = shown(cx).await;
+                let account = client.create_account("Player").unwrap();
+                account.reply.await.unwrap();
                 let draft = Draft {
                     name: "A".into(),
-                    player: "Player".into(),
+                    account: None,
                     config: Configuration::reference(false),
                 };
                 client
@@ -497,9 +499,8 @@ pub(super) mod tests {
                 act(&first, cx, |app, window, cx| {
                     app.act(WindowAction::OpenDraft(None), window, cx);
                     let form = app.form.as_ref().unwrap();
-                    for (input, value) in [(&form.name, "A"), (&form.player, "Player")] {
-                        input.update(cx, |input, cx| input.set_value(value, window, cx));
-                    }
+                    let name = form.name.clone();
+                    name.update(cx, |input, cx| input.set_value("A", window, cx));
                     app.save(window, cx);
                     app.request_close(window, cx);
                     assert!(app.closing == Some(Closing::Leaving { cancel: false }));

@@ -24,7 +24,46 @@ pub const SWITCH_VANILLA: &str = "Switch to Vanilla";
 pub const USE_PACK: &str = "Use NeoForge + Waystones";
 pub const PACK_DEFAULT_NAME: &str = "Waystones 1.21.1";
 pub const INSTANCE_NAME: &str = "Instance name";
-pub const LOCAL_PROFILE: &str = "Local profile";
+pub const ACCOUNT: &str = "Account";
+pub const ACCOUNTS: &str = "Accounts";
+pub const ACCOUNTS_HINT: &str =
+    "Local profiles, without signing in. The nickname decides which player you are in a world.";
+pub const FIRST_ACCOUNT: &str = "Add a local profile to play.";
+pub const ADD_ACCOUNT: &str = "Add account";
+pub const MANAGE_ACCOUNTS: &str = "Manage accounts";
+pub const DEFAULT: &str = "Default";
+pub const MAKE_DEFAULT: &str = "Make default";
+pub const RENAME: &str = "Rename";
+pub const REMOVE: &str = "Remove";
+pub const NOT_USED: &str = "Not used by any instance";
+pub fn follows_default(player: impl Display) -> String {
+    format!("Default · {player}")
+}
+pub fn used_by(names: &str) -> String {
+    format!("Used by {names}")
+}
+pub fn new_player(player: impl Display) -> String {
+    format!("Existing worlds will treat {player} as a new player.")
+}
+pub fn rename_title(player: impl Display) -> String {
+    format!("Rename {player}?")
+}
+pub fn remove_title(player: impl Display) -> String {
+    format!("Remove {player}?")
+}
+pub fn default_title(player: impl Display) -> String {
+    format!("Make {player} the default?")
+}
+pub fn rename_warning(names: &str) -> String {
+    format!(
+        "This changes the player in {names}. Existing worlds will treat the new nickname as a new player, without the old inventory and position."
+    )
+}
+pub fn change_warning(names: &str, player: impl Display) -> String {
+    format!(
+        "{names} will play as {player}. Existing worlds will treat it as a different player, with its own inventory and position."
+    )
+}
 pub const CANCEL: &str = "Cancel";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
@@ -170,6 +209,15 @@ pub const LIBRARY_BUSY: &str =
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_IN_USE: &str =
     "This instance is being prepared or played. Edit it when that ends.";
+pub const NO_ACCOUNT: &str = "Add an account first.";
+pub const ACCOUNT_MISSING: &str = "Account not found.";
+pub const ACCOUNT_EXISTS: &str = "An account with this nickname already exists.";
+pub const ACCOUNT_IS_DEFAULT: &str =
+    "This is the default account. Make another one the default first.";
+pub const ACCOUNT_IN_USE: &str =
+    "This would change an instance that is being prepared or played. Try again when that ends.";
+pub const STALE_ACCOUNTS: &str = "The accounts changed meanwhile. Check them and confirm again.";
+pub const MIGRATION_CHANGED_PLAYER: &str = "The migration would change a player.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
 pub const STALE_INSTANCE: &str =
     "This instance changed since you opened it. Review the current version and try again.";
@@ -193,6 +241,12 @@ pub fn unsupported_schema(version: impl Display) -> String {
 }
 pub fn invalid_whitespace(id: impl Display) -> String {
     format!("Invalid whitespace in instance {id}.")
+}
+pub fn invalid_account(id: impl Display) -> String {
+    format!("Invalid nickname in account {id}.")
+}
+pub fn no_account_for(id: impl Display) -> String {
+    format!("Instance {id} has no account.")
 }
 pub fn invalid_config(id: impl Display) -> String {
     format!("Invalid configuration for instance {id}.")
@@ -276,6 +330,14 @@ pub fn task_select(name: impl Display) -> String {
 pub fn task_resolve(name: impl Display) -> String {
     format!("Open {name}")
 }
+pub fn task_account_add(name: impl Display) -> String {
+    format!("Add account {name}")
+}
+pub fn task_account_rename(name: impl Display) -> String {
+    format!("Rename account to {name}")
+}
+pub const TASK_ACCOUNT_REMOVE: &str = "Remove account";
+pub const TASK_ACCOUNT_DEFAULT: &str = "Change default account";
 pub fn unnamed_instance(id: impl Display) -> String {
     format!("instance {id}")
 }
