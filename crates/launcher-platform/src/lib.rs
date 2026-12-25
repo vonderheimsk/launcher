@@ -1,3 +1,4 @@
+pub mod art;
 pub mod catalog;
 mod clock;
 mod download;
@@ -5,6 +6,7 @@ mod endpoints;
 mod folders;
 mod java;
 pub mod memory;
+pub mod motion;
 mod pack;
 mod schema;
 pub mod shell;

@@ -1,10 +1,8 @@
 use super::*;
+use crate::closing::Dialog;
 use crate::home::icon;
-use gpui::{Div, Stateful};
-use gpui_component::{
-    Sizable,
-    menu::{DropdownMenu, PopupMenuItem},
-};
+use gpui::Div;
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use launcher_core::{
     accounts::{Account, AccountChange, Accounts},
     coordinator::AccountQuestion,
@@ -107,10 +105,6 @@ fn draft_change(about: AccountQuestion) -> (i64, AccountChange) {
         AccountQuestion::Remove(id) => (id, AccountChange::Remove(id)),
         AccountQuestion::SetDefault(id) => (id, AccountChange::SetDefault(id)),
     }
-}
-
-fn reason(text: String) -> Div {
-    div().text_color(rgb(0xff9f92)).child(text)
 }
 
 impl Launcher {
@@ -259,7 +253,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Done {
         let pending = by.change_account(change, seen)?;
-        self.follow_change(pending, window, cx);
+        self.follow_change(pending, None, window, cx);
         Ok(())
     }
 
@@ -269,13 +263,20 @@ impl Launcher {
             return;
         }
         match self.client.create_account(&name) {
-            Ok(pending) => self.follow_change(pending, window, cx),
+            Ok(pending) => self.follow_change(pending, Some(name), window, cx),
             Err(refusal) => self.accounts.refused = Some(refusal.message().into()),
         }
         cx.notify();
     }
 
-    fn follow_change(&mut self, pending: Pending<()>, window: &Window, cx: &mut Context<Self>) {
+    /// `added` is the nickname of a new account.
+    fn follow_change(
+        &mut self,
+        pending: Pending<()>,
+        added: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.accounts.saving = true;
         self.accounts.refused = None;
         let asked = self.accounts.asking();
@@ -290,6 +291,9 @@ impl Launcher {
                     Ok(()) => {
                         actions::set_text(&app.accounts.name, String::new(), window, cx);
                         app.accounts.starter = None;
+                        if let Some(name) = added {
+                            app.confirm(i18n::account_added(name), cx);
+                        }
                     }
                     Err(stop) => {
                         app.accounts.refused = Some(stop.message());
@@ -330,42 +334,39 @@ impl Launcher {
         names.collect::<Vec<_>>().join(", ")
     }
 
-    fn new_account(&self, cx: &mut Context<Self>) -> Div {
+    fn new_account(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let screen = &self.accounts;
         let empty = screen.name.read(cx).value().trim().is_empty();
         let refused = screen.refused.clone().filter(|_| !screen.asking());
+        let off = empty || screen.saving;
+        let input = Input::new(&screen.name).aria_label(i18n::NICKNAME);
+        let input = field("new-nickname", input.disabled(screen.saving), window, cx);
+        let add = button("add-account", Kind::Main, off, window, cx)
+            .h(px(36.))
+            .label(i18n::ADD_ACCOUNT)
+            .on_click(cx.listener(|app, _, w, cx| app.add_account(w, cx)));
         v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&screen.name).disabled(screen.saving)),
-                    )
-                    .child(
-                        Button::new("add-account")
-                            .primary()
-                            .label(i18n::ADD_ACCOUNT)
-                            .disabled(empty || screen.saving)
-                            .on_click(cx.listener(|app, _, w, cx| app.add_account(w, cx))),
-                    ),
-            )
+            .gap_2()
+            .child(h_flex().gap_2().child(input.flex_1().min_w_0()).child(add))
             .map(|el| match refused {
-                Some(text) => el.child(reason(text)),
+                Some(text) => el.child(small(text, ERROR)),
                 None => el.child(muted(i18n::NICKNAME_HINT)),
             })
     }
 
     /// Chooses an account, or adds the first one.
-    pub(super) fn account_field(&self, form: &Form, off: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn account_field(
+        &self,
+        form: &Form,
+        off: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let field = v_flex().gap_1().child(i18n::ACCOUNT);
         let Some(accounts) = self.accounts.list.as_ref().filter(|a| !a.list.is_empty()) else {
             return field
                 .child(muted(i18n::FIRST_ACCOUNT))
-                .child(self.new_account(cx));
+                .child(self.new_account(window, cx));
         };
         let follow = accounts.default().map(|a| i18n::follows_default(&a.name));
         let mut options = vec![(None, follow.unwrap_or_default())];
@@ -420,14 +421,19 @@ impl Launcher {
             })
     }
 
-    fn account_row(&self, accounts: &Accounts, account: &Account, cx: &mut Context<Self>) -> Div {
-        let button =
-            |name: &'static str, label, about, shown: bool, cx: &mut Context<Self>| {
-                let off = !shown || self.reaches_game(accounts, &draft_change(about).1);
-                Button::new((name, account.id as usize))
-                    .small()
+    fn account_row(
+        &self,
+        accounts: &Accounts,
+        account: &Account,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut ask =
+            |name: &'static str, label, about, shown: bool| {
+                let used = self.reaches_game(accounts, &draft_change(about).1);
+                let off = !shown || used || self.accounts.saving;
+                button((name, account.id as usize), Kind::Quiet, off, window, cx)
                     .label(label)
-                    .disabled(off || self.accounts.saving)
                     .on_click(cx.listener(move |app, _, w, cx| {
                         app.act(WindowAction::AskAccount(about), w, cx)
                     }))
@@ -443,95 +449,66 @@ impl Launcher {
             true => i18n::NOT_USED.into(),
             false => i18n::used_by(&self.names(&users)),
         };
-        h_flex()
-            .gap_3()
-            .p_3()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .rounded_xl()
-            .child(icon("\u{e77b}").text_color(rgb(if account.default { MINT } else { MUTED })))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(account.name.clone()),
-                            )
-                            .when(account.default, |row| {
-                                row.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(MINT))
-                                        .child(i18n::DEFAULT),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .text_color(rgb(MUTED))
-                            .child(users),
-                    ),
-            )
-            .when(!account.default, |row| {
-                let about = AccountQuestion::SetDefault(id);
-                row.child(button("default", i18n::MAKE_DEFAULT, about, true, cx))
-            })
-            .child(button(
-                "rename",
-                i18n::RENAME,
-                AccountQuestion::Rename(id),
-                true,
-                cx,
-            ))
-            .child(button(
-                "remove",
-                i18n::REMOVE,
-                AccountQuestion::Remove(id),
-                accounts.removable(account),
-                cx,
-            ))
+        use AccountQuestion::{Remove, Rename, SetDefault};
+        let default =
+            (!account.default).then(|| ask("default", i18n::MAKE_DEFAULT, SetDefault(id), true));
+        let removable = accounts.removable(account);
+        let controls = h_flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .children(default)
+            .child(ask("rename", i18n::RENAME, Rename(id), true))
+            .child(ask("remove", i18n::REMOVE, Remove(id), removable));
+        let name = h_flex()
+            .gap_2()
+            .child(account.name.clone())
+            .when(account.default, |row| {
+                row.child(badge(i18n::DEFAULT, TORCH))
+            });
+        row(name, users, controls)
     }
 
-    pub(super) fn accounts_screen(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn accounts_screen(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let accounts = self.accounts.list.as_ref();
         let used = accounts.is_some_and(|accounts| {
             let mut ids = accounts.list.iter().map(|account| account.id);
             ids.any(|id| self.reaches_game(accounts, &AccountChange::Rename(id, String::new())))
         });
-        div()
-            .id("accounts-screen")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_6()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(840.))
-                    .mx_auto()
-                    .py_4()
-                    .gap_3()
-                    .child(heading(i18n::ACCOUNTS))
-                    .child(muted(i18n::ACCOUNTS_HINT))
-                    .child(self.new_account(cx))
-                    .when(used, |el| el.child(muted(i18n::ACCOUNT_IN_USE)))
-                    .children(accounts.into_iter().flat_map(|accounts| {
-                        let rows = accounts.list.iter();
-                        rows.map(|account| self.account_row(accounts, account, cx))
-                            .collect::<Vec<_>>()
-                    })),
-            )
+        let rows = accounts.into_iter().flat_map(|accounts| {
+            let rows = accounts.list.iter();
+            rows.map(|account| self.account_row(accounts, account, window, cx))
+                .collect::<Vec<_>>()
+        });
+        let rows: Vec<_> = rows.collect();
+        let new = self.new_account(window, cx);
+        let content = page(968., i18n::ACCOUNTS, Some(i18n::ACCOUNTS_HINT))
+            .child(new.mt_4())
+            .when(used, |el| {
+                el.child(small(i18n::ACCOUNT_IN_USE, WARN).mt(px(10.)))
+            })
+            .map(|el| match rows.is_empty() {
+                true => el.child(muted(i18n::FIRST_ACCOUNT).py_12().text_center()),
+                false => el.child(panel(rows).mt_6()),
+            });
+        let scroll = div().id("accounts-screen").size_full();
+        enter(
+            "accounts-enter",
+            360,
+            10.,
+            scroll.overflow_y_scroll().child(content),
+        )
     }
 
-    pub(super) fn account_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn account_dialog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let screen = &self.accounts;
         let Question { about, seen, .. } = screen.question.as_ref()?;
         let (id, change) = draft_change(*about);
@@ -560,51 +537,39 @@ impl Launcher {
             true => i18n::NOT_USED.into(),
             false => warning,
         };
-        let content = v_flex()
-            .child(
-                div()
-                    .text_size(px(23.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+        let renaming = screen.renaming();
+        let off = screen.saving || screen.change(cx).is_none();
+        let input = renaming.then(|| {
+            let input = Input::new(&screen.new_name).aria_label(i18n::NICKNAME);
+            let input = field("rename-field", input.disabled(screen.saving), window, cx);
+            v_flex()
+                .mt_2()
+                .gap_2()
+                .child(input)
+                .child(muted(i18n::NICKNAME_HINT))
+        });
+        let mut answer = |id: &'static str, kind, off, label, yes| {
+            button(id, kind, off, window, cx).label(label).on_click(
+                cx.listener(move |app, _, w, cx| app.act(WindowAction::AnswerAccount(yes), w, cx)),
             )
-            .child(
-                div()
-                    .id("account-warning")
-                    .max_h(px(180.))
-                    .overflow_y_scroll()
-                    .text_color(rgb(MUTED))
-                    .child(warning),
-            )
-            .when(screen.renaming(), |el| {
-                el.child(
-                    v_flex()
-                        .gap_1()
-                        .child(Input::new(&screen.new_name).disabled(screen.saving))
-                        .child(muted(i18n::NICKNAME_HINT)),
-                )
-            })
-            .children(screen.refused.clone().map(reason))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("account-confirm")
-                            .primary()
-                            .label(label)
-                            .disabled(screen.saving || screen.change(cx).is_none())
-                            .on_click(cx.listener(|app, _, w, cx| {
-                                app.act(WindowAction::AnswerAccount(true), w, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("account-back")
-                            .label(i18n::GO_BACK)
-                            .disabled(screen.saving)
-                            .on_click(cx.listener(|app, _, w, cx| {
-                                app.act(WindowAction::AnswerAccount(false), w, cx)
-                            })),
-                    ),
-            );
-        Some(self.dialog(content))
+        };
+        let saving = screen.saving;
+        let mut content = Dialog::new("account", title)
+            .text(warning)
+            .answer(answer(
+                "account-back",
+                Kind::Plain,
+                saving,
+                i18n::GO_BACK,
+                false,
+            ))
+            .answer(answer("account-confirm", Kind::Main, off, label, true));
+        if let Some(input) = input {
+            content = content.child(input);
+        }
+        if !saving {
+            content = content.back(WindowAction::AnswerAccount(false));
+        }
+        Some(self.dialog(content.refused(screen.refused.clone()), cx))
     }
 }

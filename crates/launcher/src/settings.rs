@@ -1,12 +1,10 @@
 use super::*;
 use gpui::Div;
-use gpui_component::Sizable;
+use gpui_component::{ActiveTheme, Sizable};
 use launcher_core::{
     coordinator::{JvmField, Permission},
     jvm::{self, Conflict, JvmSettings, Memory, Settings},
 };
-
-const AMBER: u32 = 0xf2c46d;
 
 /// Memory and JVM options as typed, for the defaults or for one instance.
 pub(super) struct Fields {
@@ -192,7 +190,7 @@ pub(super) fn section(title: &'static str, state: String, button: Option<Button>
 }
 
 pub(super) fn notes(notes: Vec<String>) -> impl Iterator<Item = Div> {
-    let note = |text| div().text_size(px(13.)).text_color(rgb(AMBER)).child(text);
+    let note = |text| div().text_size(px(13.)).text_color(rgb(WARN)).child(text);
     notes.into_iter().map(note)
 }
 
@@ -315,6 +313,7 @@ impl Launcher {
                 match result {
                     Ok(()) => {
                         app.restore_settings(window, cx);
+                        app.confirm(i18n::SETTINGS_SAVED.into(), cx);
                         app.finish_leaving(window, cx);
                     }
                     Err(stop) => {
@@ -412,7 +411,11 @@ impl Launcher {
         [memory, options]
     }
 
-    pub(super) fn settings_screen(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn settings_screen(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let screen = &self.settings;
         let (off, changed) = (screen.saving, screen.changed(cx));
         let users = |ids: Option<&Vec<i64>>| match ids {
@@ -420,78 +423,160 @@ impl Launcher {
             _ => i18n::NOT_USED.into(),
         };
         let current = screen.current.as_ref();
+        // Beside what was typed, what someone else saved meanwhile.
+        let now = current.filter(|_| screen.stale).map(|now| &now.values);
         let fields = &screen.fields;
-        let options = fields.options(cx).unwrap_or_default();
-        let max = fields.memory(cx).ok().map(|memory| memory.max_mib);
-        let memory = users(current.map(|now| &now.memory_users));
-        let memory = section(i18n::MEMORY, memory, None)
-            .child(fields.memory_inputs(off))
-            .children(notes(self.memory_notes(max, &options)));
-        let list = users(current.map(|now| &now.options_users));
-        // The pack may be among the instances that follow the defaults.
-        let list = section(i18n::JVM_OPTIONS, list, None)
-            .child(fields.options_input(off))
-            .children(notes(Self::option_notes(&options, true)));
-        let button = |id, label, action: WindowAction, cx: &mut Context<Self>| {
-            let button = Button::new(id).label(label);
-            button.on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
-        };
-        let label = if off { i18n::SAVING } else { i18n::SAVE };
-        let buttons = h_flex()
-            .gap_2()
-            .child(
-                Button::new("save-settings")
-                    .primary()
-                    .disabled(off || screen.stale || !changed)
-                    .label(label)
-                    .on_click(cx.listener(|app, _, w, cx| {
-                        let client = app.client.clone();
-                        match app.save_settings(&client, w, cx) {
-                            // The button was already off.
-                            Ok(()) | Err(Refusal::Unavailable) => {}
-                            Err(refusal) => {
-                                app.settings.refused = Some(refusal.message().into());
-                                cx.notify();
-                            }
-                        }
-                    })),
-            )
-            .when(changed && !off && !screen.stale, |row| {
-                let action = WindowAction::DiscardSettings;
-                row.child(button("discard-settings", i18n::DISCARD, action, cx))
-            })
-            .when(screen.stale && !off, |row| {
-                let action = WindowAction::ReloadSettings;
-                row.child(button("reload-settings", i18n::RELOAD, action, cx))
+        let (typed_memory, typed_options) = (fields.memory(cx), fields.options(cx));
+        let wrong = typed_memory.is_err() || typed_options.is_err();
+        let options = typed_options.clone().unwrap_or_default();
+        let max = typed_memory.as_ref().ok().map(|memory| memory.max_mib);
+        let error = |reason: Option<&'static str>| reason.map(|text| small(text, ERROR).mt_2());
+        let warn = |notes: Vec<String>| notes.into_iter().map(|text| small(text, WARN).mt_2());
+
+        let mut input = |id: &'static str, label, state, mono: bool| {
+            let input = Input::new(state).aria_label(label).disabled(off);
+            let input = input.when(mono, |input| {
+                let font = cx.theme().mono_font_family.clone();
+                input.font_family(font).text_size(px(13.))
             });
-        let page = || v_flex().w_full().max_w(px(840.)).mx_auto().gap_3();
-        v_flex()
+            field(id, input, window, cx)
+        };
+        let min = input("min-memory", i18n::MIN_MEMORY, &fields.min, false);
+        let top = input("max-memory", i18n::MAX_MEMORY, &fields.max, false);
+        let list = input("jvm-options", i18n::JVM_OPTIONS, &fields.options, true);
+        let labeled = |label, field| {
+            let label = muted(label);
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .child(label)
+                .child(field)
+        };
+        let wide = || h_flex().w(px(400.)).max_w_full().gap_3();
+        let pair = wide()
+            .child(labeled(i18n::MIN_MEMORY, min))
+            .child(labeled(i18n::MAX_MEMORY, top));
+        let memory_now = now.map(|now| now.memory);
+        let memory_now = memory_now.filter(|now| typed_memory.as_ref() != Ok(now));
+        let memory_now = memory_now.map(|now| i18n::now(i18n::memory(now.min_mib, now.max_mib)));
+        let memory = users(current.map(|now| &now.memory_users));
+        let memory = row(i18n::MEMORY, memory, pair)
+            .children(warn(memory_now.into_iter().collect()))
+            .children(error(typed_memory.err()))
+            .children(warn(self.memory_notes(max, &options)));
+        let options_now = now.map(|now| &now.options);
+        let options_now = options_now.filter(|now| typed_options.as_ref() != Ok(now));
+        let options_now = options_now.map(|now| match now.is_empty() {
+            true => i18n::now(i18n::NO_JVM_OPTIONS),
+            false => i18n::now(jvm::render(now)),
+        });
+        let list = row(
+            i18n::JVM_OPTIONS,
+            users(current.map(|now| &now.options_users)),
+            wide().child(list.flex_1().min_w_0()),
+        )
+        .child(muted(i18n::JVM_OPTIONS_HINT).mt_2())
+        .children(warn(options_now.into_iter().collect()))
+        .children(error(typed_options.err()))
+        // The pack may be among the instances that follow the defaults.
+        .children(warn(Self::option_notes(&options, true)));
+        let default = self.accounts.list.as_ref().and_then(|list| list.default());
+        let default = default.map_or(i18n::FIRST_ACCOUNT.into(), |a| {
+            i18n::follows_default(&a.name)
+        });
+        let manage = button("settings-accounts", Kind::Quiet, off, window, cx)
+            .label(i18n::MANAGE_ACCOUNTS)
+            .on_click(
+                cx.listener(|app, _, w, cx| app.act(WindowAction::Show(View::Accounts), w, cx)),
+            );
+        let accounts = row(i18n::ACCOUNTS, default, div().child(manage));
+        let foot = |text: String| small(text, MUTED).text_size(px(12.));
+        let content = page(968., i18n::SETTINGS, Some(i18n::SETTINGS_HINT))
+            .child(panel([memory, list, accounts]).mt_6())
+            .child(
+                h_flex()
+                    .mt_4()
+                    .px_1()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(foot(i18n::LICENSE_NOTICE.into()))
+                    .child(foot(format!("v{}", metadata::VERSION))),
+            );
+        let scroll = div().id("settings-screen").size_full();
+        let scroll = scroll.overflow_y_scroll().child(content);
+        let bar = (changed || off).then(|| self.settings_bar(wrong, window, cx));
+        div()
+            .relative()
             .flex_1()
             .min_h_0()
-            .px_6()
-            .child(
-                div()
-                    .id("settings-screen")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        page()
-                            .pt_4()
-                            .child(heading(i18n::SETTINGS))
-                            .child(muted(i18n::SETTINGS_HINT))
-                            .child(memory)
-                            .child(list),
-                    ),
-            )
-            .child(
-                page()
-                    .flex_shrink_0()
-                    .py_3()
-                    .when_some(screen.refused.clone(), |el, reason| {
-                        el.child(div().text_color(rgb(0xff9f92)).child(reason))
-                    })
-                    .child(buttons),
-            )
+            .child(enter("settings-enter", 360, 10., scroll))
+            .children(bar)
+    }
+
+    /// Only while something typed waits.
+    fn settings_bar(&self, wrong: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let screen = &self.settings;
+        let (off, stale) = (screen.saving, screen.stale);
+        // The reason is already beside its field.
+        let refused = screen.refused.clone().filter(|_| !wrong);
+        let (text, ink) = match refused {
+            Some(reason) => (reason, ERROR),
+            None => (i18n::UNSAVED_SETTINGS.into(), SOFT),
+        };
+        let (id, label, action) = match stale {
+            true => (
+                "reload-settings",
+                i18n::RELOAD,
+                WindowAction::ReloadSettings,
+            ),
+            false => (
+                "discard-settings",
+                i18n::DISCARD,
+                WindowAction::DiscardSettings,
+            ),
+        };
+        let drop = button(id, Kind::Plain, off, window, cx)
+            .label(label)
+            .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)));
+        let label = if off { i18n::SAVING } else { i18n::SAVE };
+        let save = button(
+            "save-settings",
+            Kind::Main,
+            off || stale || wrong,
+            window,
+            cx,
+        )
+        .label(label)
+        .on_click(cx.listener(|app, _, w, cx| {
+            let client = app.client.clone();
+            match app.save_settings(&client, w, cx) {
+                // The button was already off.
+                Ok(()) | Err(Refusal::Unavailable) => {}
+                Err(refusal) => {
+                    app.settings.refused = Some(refusal.message().into());
+                    cx.notify();
+                }
+            }
+        }));
+        let bar = floating(h_flex())
+            .occlude()
+            .w_full()
+            .max_w(px(620.))
+            .pl_5()
+            .pr_2()
+            .py_2()
+            .gap_2()
+            .child(div().flex_1().min_w_0().text_color(rgb(ink)).child(text))
+            .child(drop)
+            .when(!stale, |bar| bar.child(save));
+        let bar = h_flex().w_full().justify_center().child(bar);
+        div()
+            .absolute()
+            .bottom(px(20.))
+            .left_4()
+            .right_4()
+            .child(enter("settings-bar", 280, 8., bar))
     }
 }

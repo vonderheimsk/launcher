@@ -1,4 +1,5 @@
 use super::*;
+use crate::closing::Dialog;
 use gpui::Div;
 use launcher_core::config::Overrides;
 
@@ -247,7 +248,7 @@ impl Launcher {
         }
     }
 
-    pub(super) fn leave_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn leave_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if !self.asks_to_leave() {
             return None;
         }
@@ -259,37 +260,38 @@ impl Launcher {
             let off = form.stale || self.in_use(item.id);
             (off, i18n::unsaved_text(&item.name))
         };
-        let answer = |id: &'static str, label, answer, cx: &mut Context<Self>| {
-            Button::new(id).label(label).on_click(
+        let mut answer = |id: &'static str, kind, off, label, answer| {
+            button(id, kind, off, window, cx).label(label).on_click(
                 cx.listener(move |app, _, w, cx| app.act(WindowAction::AnswerLeave(answer), w, cx)),
             )
         };
-        let content = v_flex()
-            .child(heading(i18n::UNSAVED_TITLE))
-            .child(div().text_color(rgb(MUTED)).child(text))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        answer("leave-save", i18n::SAVE_NOW, LeaveAnswer::Save, cx)
-                            .primary()
-                            .disabled(off),
-                    )
-                    .child(answer(
-                        "leave-discard",
-                        i18n::DISCARD,
-                        LeaveAnswer::Discard,
-                        cx,
-                    ))
-                    .child(answer("leave-back", i18n::GO_BACK, LeaveAnswer::Back, cx)),
-            );
-        Some(self.dialog(content))
+        use LeaveAnswer::{Back, Discard, Save};
+        let content = Dialog::new("leaving", i18n::UNSAVED_TITLE)
+            .child(div().child(text))
+            .back(WindowAction::AnswerLeave(Back))
+            .answer(answer(
+                "leave-back",
+                Kind::Plain,
+                false,
+                i18n::GO_BACK,
+                Back,
+            ))
+            .answer(answer(
+                "leave-discard",
+                Kind::Quiet,
+                false,
+                i18n::DISCARD,
+                Discard,
+            ))
+            .answer(answer("leave-save", Kind::Main, off, i18n::SAVE_NOW, Save));
+        Some(self.dialog(content, cx))
     }
 
     pub(super) fn instance_screen(
         &self,
         form: &Form,
         item: &Instance,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let (used, changed) = (self.in_use(item.id), form.changed(cx));
@@ -374,7 +376,7 @@ impl Launcher {
                             .child(section().child(top))
                             .when(used, |el| el.child(muted(i18n::INSTANCE_IN_USE)))
                             .child(section().child(name_field(form, off)))
-                            .child(section().child(self.account_field(form, off, cx)))
+                            .child(section().child(self.account_field(form, off, window, cx)))
                             .child(self.java_section(form, item, off, cx))
                             .children(self.jvm_sections(form, item, off, cx))
                             .child(section().child(self.folder_section(item, form.saving, cx)))
@@ -386,7 +388,7 @@ impl Launcher {
                     .flex_shrink_0()
                     .py_3()
                     .when_some(form.refused.clone(), |el, reason| {
-                        el.child(div().text_color(rgb(0xff9f92)).child(reason))
+                        el.child(div().text_color(rgb(ERROR)).child(reason))
                     })
                     .child(buttons),
             )

@@ -325,7 +325,7 @@ impl Launcher {
             )
             .child(muted(i18n::COMPATIBILITY_HINT))
             .when_some(picker.error.clone(), |el, message| {
-                el.child(div().text_color(rgb(0xff9f92)).child(message))
+                el.child(div().text_color(rgb(ERROR)).child(message))
             })
             .child(Input::new(&picker.search))
             .child(

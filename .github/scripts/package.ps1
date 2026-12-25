@@ -6,7 +6,8 @@ if (!$version) { throw "Missing launcher version" }
 
 $source = 'target/release/launcher.exe'
 $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "package-windows-$([guid]::NewGuid())")
-Copy-Item -LiteralPath $source, 'LICENSE' -Destination $dir.FullName
+$licenses = 'LICENSE', 'crates/launcher/fonts/Inter-LICENSE.txt', 'crates/launcher/fonts/Geist-LICENSE.txt'
+Copy-Item -LiteralPath (@($source) + $licenses) -Destination $dir.FullName
 $hash = (Get-FileHash -Algorithm SHA256 $source).Hash
 if ((Get-FileHash "$dir/launcher.exe").Hash -ne $hash) { throw "Executable hash mismatch" }
 @{

@@ -1,5 +1,6 @@
 //! What the window shows about each Play, and what it asks before one.
 use super::*;
+use crate::closing::Dialog;
 use gpui::Div;
 use launcher_core::{jvm::Crowd, runs::now};
 
@@ -281,7 +282,7 @@ impl Launcher {
         self.start_with(by, &item, java, cx)
     }
 
-    pub(super) fn play_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn play_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let question = self.questions.front()?;
         let name = self.name(question.instance);
         let (title, text) = match &question.about {
@@ -296,24 +297,21 @@ impl Launcher {
             }
         };
         let memory = self.asks_memory();
-        let answer = |id: &'static str, label, yes, cx: &mut Context<Self>| {
-            let action = match memory {
-                true => WindowAction::AnswerMemory(yes),
-                false => WindowAction::AnswerJava(yes),
-            };
-            Button::new(id)
-                .label(label)
-                .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
+        let action = move |yes| match memory {
+            true => WindowAction::AnswerMemory(yes),
+            false => WindowAction::AnswerJava(yes),
         };
-        let content = v_flex()
-            .child(heading(title))
-            .child(div().text_color(rgb(MUTED)).child(text))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(answer("play-anyway", i18n::PLAY_ANYWAY, true, cx).primary())
-                    .child(answer("play-cancel", i18n::CANCEL, false, cx)),
-            );
-        Some(self.dialog(content))
+        let mut answer = |id: &'static str, kind, label, yes| {
+            button(id, kind, false, window, cx)
+                .label(label)
+                .on_click(cx.listener(move |app, _, w, cx| app.act(action(yes), w, cx)))
+        };
+        let id = if memory { "play-memory" } else { "play-java" };
+        let content = Dialog::new(id, title)
+            .text(text)
+            .back(action(false))
+            .answer(answer("play-cancel", Kind::Plain, i18n::CANCEL, false))
+            .answer(answer("play-anyway", Kind::Main, i18n::PLAY_ANYWAY, true));
+        Some(self.dialog(content, cx))
     }
 }

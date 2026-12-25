@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{AnyWindowHandle, App, AsyncApp, Div, Global, WeakEntity, rgba};
+use gpui::{AnyElement, AnyWindowHandle, App, AsyncApp, Div, Global, WeakEntity};
 use gpui_component::FocusTrapElement;
 use launcher_core::{Progress, coordinator::Order, tasks::Play};
 use launcher_platform::signal::Signal;
@@ -175,6 +175,7 @@ fn open(cx: &mut App) {
     };
     cx.open_window(options, |window, cx| {
         window.set_window_title(&metadata::window_title());
+        watch_motion(window, cx);
         let host = cx.global::<Host>();
         let (coordinator, seen) = (host.coordinator.clone(), host.seen.clone());
         let view = cx.new(|cx| Launcher::new(coordinator, seen, window, cx));
@@ -273,7 +274,12 @@ impl Launcher {
         }
     }
 
-    pub(super) fn close_dialog(&self, closing: Closing, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn close_dialog(
+        &self,
+        closing: Closing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let activity = self.coordinator.activity();
         let (text, keep, cancel) = match (activity.game, activity.other) {
             (true, false) => (i18n::CLOSE_WITH_GAME, i18n::KEEP_RUNNING, None),
@@ -293,57 +299,136 @@ impl Launcher {
             true => format!("{text} {}", i18n::PAUSED_RESUMES),
             false => text.into(),
         };
-        let panel = v_flex();
-        let panel = match closing {
-            Closing::Leaving { cancel: false } => return None,
-            Closing::Leaving { cancel: true } => panel.child(heading(i18n::CANCELING)),
-            Closing::Asking => panel
-                .child(heading(i18n::CLOSE_TITLE))
-                .child(div().text_color(rgb(MUTED)).child(text))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(Button::new("close-keep").primary().label(keep).on_click(
-                            cx.listener(|app, _, w, cx| {
-                                app.act(WindowAction::AnswerClose(CloseAnswer::Keep), w, cx)
-                            }),
-                        ))
-                        .when_some(cancel, |el, label| {
-                            el.child(Button::new("close-cancel").label(label).on_click(
-                                cx.listener(|app, _, w, cx| {
-                                    app.act(WindowAction::AnswerClose(CloseAnswer::Cancel), w, cx)
-                                }),
-                            ))
-                        })
-                        .child(Button::new("close-back").label(i18n::GO_BACK).on_click(
-                            cx.listener(|app, _, w, cx| {
-                                app.act(WindowAction::AnswerClose(CloseAnswer::Back), w, cx)
-                            }),
-                        )),
-                ),
+        if let Closing::Leaving { cancel } = closing {
+            let content = Dialog::new("canceling", i18n::CANCELING);
+            return cancel.then(|| self.dialog(content, cx));
+        }
+        let mut answer = |id: &'static str, kind, label, answer| {
+            button(id, kind, false, window, cx).label(label).on_click(
+                cx.listener(move |app, _, w, cx| app.act(WindowAction::AnswerClose(answer), w, cx)),
+            )
         };
-        Some(self.dialog(panel))
+        let content = Dialog::new("closing", i18n::CLOSE_TITLE)
+            .text(text)
+            .back(WindowAction::AnswerClose(CloseAnswer::Back))
+            .answer(answer(
+                "close-back",
+                Kind::Plain,
+                i18n::GO_BACK,
+                CloseAnswer::Back,
+            ))
+            .answers(
+                cancel.map(|label| answer("close-cancel", Kind::Quiet, label, CloseAnswer::Cancel)),
+            )
+            .answer(answer("close-keep", Kind::Main, keep, CloseAnswer::Keep));
+        Some(self.dialog(content, cx))
     }
 
     /// Over the whole window, which waits for the answer.
-    pub(super) fn dialog(&self, content: Div) -> Div {
-        let panel = content
-            .w(px(420.))
+    pub(super) fn dialog(&self, dialog: Dialog, cx: &mut Context<Self>) -> Div {
+        let Dialog {
+            id,
+            title,
+            body,
+            answers,
+            back,
+        } = dialog;
+        let text = v_flex()
+            .id("dialog-text")
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_2()
+            .text_color(rgb(SOFT))
+            .child(heading(title).text_color(rgb(TEXT)))
+            .children(body);
+        // Room for the ring of the focus, which the scrolling area would cut.
+        let panel = floating(v_flex())
+            .id("dialog")
+            .occlude()
+            .w_full()
+            .max_w(px(440.))
+            .max_h_full()
             .p_6()
-            .gap_4()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .rounded_xl();
+            .gap(px(22.))
+            .child(text.m(px(-4.)).p_1())
+            .when(!answers.is_empty(), |panel| {
+                let row = h_flex().flex_shrink_0().flex_wrap().justify_end().gap_2();
+                panel.child(row.children(answers))
+            })
+            .focus_trap("close-dialog", &self.close_focus);
+        let panel = v_flex().size_full().items_center().child(panel);
+        let shade = div().id("shade").absolute().inset_0();
+        let shade = shade.bg(gpui::black().opacity(0.5));
         div()
             .occlude()
             .absolute()
             .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000099))
-            .child(panel.focus_trap("close-dialog", &self.close_focus))
+            .child(shade.when_some(back, |shade, back| {
+                shade.on_click(cx.listener(move |app, _, w, cx| app.act(back.clone(), w, cx)))
+            }))
+            .child(
+                div()
+                    .size_full()
+                    .px_4()
+                    .pt(px(92.))
+                    .pb_4()
+                    .child(enter(id, 280, -8., panel)),
+            )
+    }
+}
+
+/// A question, or what the window waits for.
+pub(super) struct Dialog {
+    /// Each one enters once.
+    id: &'static str,
+    title: String,
+    body: Vec<AnyElement>,
+    answers: Vec<Button>,
+    /// What a click outside does.
+    back: Option<WindowAction>,
+}
+
+impl Dialog {
+    pub fn new(id: &'static str, title: impl Into<String>) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            body: vec![],
+            answers: vec![],
+            back: None,
+        }
+    }
+
+    pub fn child(mut self, part: impl IntoElement) -> Self {
+        self.body.push(part.into_any_element());
+        self
+    }
+
+    pub fn text(self, text: impl Into<String>) -> Self {
+        self.child(div().child(text.into()))
+    }
+
+    /// Why the last answer failed.
+    pub fn refused(self, reason: Option<String>) -> Self {
+        match reason {
+            Some(reason) => self.child(div().text_color(rgb(ERROR)).child(reason)),
+            None => self,
+        }
+    }
+
+    /// The main one comes last.
+    pub fn answer(self, answer: Button) -> Self {
+        self.answers(Some(answer))
+    }
+
+    pub fn answers(mut self, answers: impl IntoIterator<Item = Button>) -> Self {
+        self.answers.extend(answers);
+        self
+    }
+
+    pub fn back(mut self, action: WindowAction) -> Self {
+        self.back = Some(action);
+        self
     }
 }
 
@@ -454,6 +539,7 @@ pub(super) mod tests {
         app.client.submit(search, Priority::Explicit).unwrap();
     }
 
+    /// Counts from the main answer, which comes last.
     async fn choose(shown: &Shown, button: usize, cx: &mut AsyncApp) {
         act(shown, cx, |app, window, cx| {
             app.request_close(window, cx);
@@ -461,7 +547,7 @@ pub(super) mod tests {
         });
         settle(shown.0, cx).await;
         for _ in 0..button {
-            press(shown.0, "tab", cx).await;
+            press(shown.0, "shift-tab", cx).await;
         }
         let _ = shown.0.update(cx, |_, window, cx| {
             let keystroke = gpui::Keystroke::parse("enter").unwrap();

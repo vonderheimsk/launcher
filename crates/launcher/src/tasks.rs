@@ -62,14 +62,14 @@ fn status(task: &Task) -> (String, u32) {
         .map(|(step, done, total)| i18n::progress(step, done, total));
     match &task.state {
         State::Queued => (i18n::TASK_QUEUED.into(), MUTED),
-        State::Running => (step.unwrap_or(i18n::TASK_RUNNING.into()), MINT),
+        State::Running => (step.unwrap_or(i18n::TASK_RUNNING.into()), TORCH),
         State::Pausing | State::Paused => {
             let label = held(&task.state).unwrap_or_default();
             let text = step.map_or(label.into(), |step| i18n::held(label, &step));
             (text, MUTED)
         }
         State::Succeeded => (i18n::TASK_DONE.into(), MUTED),
-        State::Failed(_) => (i18n::TASK_FAILED.into(), 0xff9f92),
+        State::Failed(_) => (i18n::TASK_FAILED.into(), ERROR),
         State::Canceled => (i18n::TASK_CANCELED.into(), MUTED),
     }
 }
@@ -104,9 +104,9 @@ impl Launcher {
         let queued = count(|s| *s == State::Queued);
         let failed = count(|s| matches!(s, State::Failed(_)));
         let color = if running + queued > 0 {
-            MINT
+            TORCH
         } else if failed > 0 {
-            0xff9f92
+            ERROR
         } else {
             MUTED
         };
@@ -130,7 +130,7 @@ impl Launcher {
             .h(px(36.))
             .flex_shrink_0()
             .px_4()
-            .bg(rgb(0x121215))
+            .bg(rgb(BG))
             .border_t_1()
             .border_color(rgb(LINE))
             .child(self.task_summary(cx))
@@ -150,7 +150,7 @@ impl Launcher {
             .when(!top, |el| el.bottom_0().border_t_1())
             .max_h(px(260.))
             .bg(rgb(PANEL))
-            .border_color(rgb(MINT))
+            .border_color(rgb(TORCH))
             .child(
                 h_flex()
                     .px_4()
@@ -265,7 +265,7 @@ impl Launcher {
                     State::Failed(reason) => Some(reason),
                     _ => None,
                 },
-                |el, reason| el.child(div().text_color(rgb(0xff9f92)).child(reason)),
+                |el, reason| el.child(div().text_color(rgb(ERROR)).child(reason)),
             )
     }
 

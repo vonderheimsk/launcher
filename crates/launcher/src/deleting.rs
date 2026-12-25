@@ -1,5 +1,6 @@
 //! The folder of the instance on screen, and the question before deleting it.
 use super::*;
+use crate::closing::Dialog;
 use gpui::Div;
 use launcher_core::library::Contents;
 
@@ -217,7 +218,7 @@ impl Launcher {
         )
     }
 
-    pub(super) fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn delete_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let question = self.deleting.as_ref()?;
         let text = question.contents.map(i18n::delete_text);
         let text = match &question.refused {
@@ -225,8 +226,8 @@ impl Launcher {
             _ => text.unwrap_or(i18n::DELETE_CHECKING.into()),
         };
         let unsaved = self.unsaved(question.item.id, cx);
-        let answer = |id: &'static str, label, yes, cx: &mut Context<Self>| {
-            Button::new(id).label(label).on_click(
+        let mut answer = |id: &'static str, kind, off, label, yes| {
+            button(id, kind, off, window, cx).label(label).on_click(
                 cx.listener(move |app, _, w, cx| app.act(WindowAction::AnswerDelete(yes), w, cx)),
             )
         };
@@ -234,28 +235,26 @@ impl Launcher {
             true => i18n::DELETING,
             false => i18n::DELETE_INSTANCE,
         };
-        let content = v_flex()
-            .child(heading(i18n::delete_title(&question.item.name)))
-            .child(div().text_color(rgb(MUTED)).child(text))
-            .when(unsaved, |el| el.child(i18n::DELETE_UNSAVED))
-            .when_some(question.refused.clone(), |el, reason| {
-                el.child(div().text_color(rgb(0xff9f92)).child(reason))
-            })
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        answer("delete-cancel", i18n::CANCEL, false, cx)
-                            .track_focus(&question.cancel)
-                            .disabled(question.saving),
-                    )
-                    .child(
-                        answer("delete-confirm", label, true, cx)
-                            .danger()
-                            .disabled(question.saving || question.contents.is_none()),
-                    ),
-            );
-        Some(self.dialog(content))
+        let off = question.saving || question.contents.is_none();
+        let cancel = answer(
+            "delete-cancel",
+            Kind::Plain,
+            question.saving,
+            i18n::CANCEL,
+            false,
+        );
+        let mut content = Dialog::new("deleting", i18n::delete_title(&question.item.name))
+            .text(text)
+            .refused(question.refused.clone())
+            .answer(cancel.track_focus(&question.cancel))
+            .answer(answer("delete-confirm", Kind::Danger, off, label, true));
+        if unsaved {
+            content = content.text(i18n::DELETE_UNSAVED);
+        }
+        if !question.saving {
+            content = content.back(WindowAction::AnswerDelete(false));
+        }
+        Some(self.dialog(content, cx))
     }
 
     #[cfg(test)]

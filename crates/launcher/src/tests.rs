@@ -445,6 +445,9 @@ fn keyboard_and_retry_guards() {
             assert!(focus_in(window, "PopupMenu", cx), "no filter menu opened");
             press(window, "escape", cx).await;
             assert!(!focus_in(window, "PopupMenu", cx));
+            assert!(view.read_with(cx, |app, _| app.discover.open));
+            press(window, "escape", cx).await;
+            assert!(!view.read_with(cx, |app, _| app.discover.open));
 
             check_versions(window, &view, cx).await;
 

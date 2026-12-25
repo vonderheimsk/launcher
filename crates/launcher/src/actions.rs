@@ -9,7 +9,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub(super) const MIN_WIDTH: f32 = 660.;
 pub(super) const MIN_HEIGHT: f32 = 565.;
 
-fn handle(window: &Window) -> Option<isize> {
+pub(super) fn handle(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,

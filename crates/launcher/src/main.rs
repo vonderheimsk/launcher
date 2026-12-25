@@ -9,6 +9,8 @@ mod games;
 mod home;
 mod instance;
 mod java;
+mod loader;
+mod look;
 mod settings;
 mod tasks;
 mod versions;
@@ -18,7 +20,7 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 use gpui_component::{
-    Disableable, Root, Theme, ThemeMode,
+    Disableable, Root,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -44,13 +46,9 @@ use launcher_platform::{
     signal::{Claim, claim},
     versions::MojangVersions,
 };
+use look::*;
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
-const BG: u32 = 0x0c0c0f;
-const PANEL: u32 = 0x18181b;
-const LINE: u32 = 0x2c2c31;
-const MUTED: u32 = 0xa1a1aa;
-const MINT: u32 = 0x53e4a0;
 /// Test limits until P05 is measured.
 const LIMITS: Limits = Limits {
     running: 4,
@@ -153,6 +151,10 @@ struct Launcher {
     running: bool,
     held: Option<&'static str>,
     error: bool,
+    /// Shown for a moment, with a number that tells it from the next one.
+    notice: Option<(usize, String)>,
+    notices: usize,
+    loader: Entity<loader::Loader>,
     /// The message says why a Play stopped, so progress does not replace it.
     stuck: bool,
     /// Opens a page in the browser.
@@ -207,6 +209,9 @@ impl Launcher {
             running: false,
             held: None,
             error: false,
+            notice: None,
+            notices: 0,
+            loader: cx.new(|cx| loader::Loader::new(window, cx)),
             stuck: false,
             browse: |url, cx| cx.open_url(url),
         };
@@ -279,6 +284,31 @@ impl Launcher {
             let _ = app.load_library(&client, window, cx);
         }
         app
+    }
+
+    /// Confirms what was done. Errors stay beside their control instead.
+    fn confirm(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notices += 1;
+        let id = self.notices;
+        self.notice = Some((id, text));
+        cx.spawn(async move |this, cx| {
+            let time = Duration::from_millis(2600);
+            cx.background_executor().timer(time).await;
+            let _ = this.update(cx, |app, cx| {
+                app.notice.take_if(|(shown, _)| *shown == id);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn notice_panel(&self) -> Option<impl IntoElement> {
+        let (id, text) = self.notice.as_ref()?;
+        let text = floating(div().px_4().py_2()).child(text.clone());
+        let text = h_flex().w_full().justify_center().child(text);
+        let top = div().absolute().top(px(70.)).left_0().right_0();
+        Some(top.child(enter(("notice", *id), 280, -8., text)))
     }
 
     fn fail(&mut self, reason: String) {
@@ -514,7 +544,7 @@ impl Launcher {
         match &self.library {
             LibraryState::Failed(reason) => body
                 .child(heading(i18n::LIBRARY_FAILED))
-                .child(div().text_color(rgb(0xff9f92)).child(reason.clone()))
+                .child(div().text_color(rgb(ERROR)).child(reason.clone()))
                 .child(
                     Button::new("library-retry")
                         .primary()
@@ -528,7 +558,12 @@ impl Launcher {
         }
     }
 
-    fn editor(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
+    fn editor(
+        &self,
+        form: &Form,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let first = self.items.is_empty();
         h_flex().flex_1().min_h_0().justify_center().child(
             h_flex()
@@ -609,7 +644,7 @@ impl Launcher {
                             )
                         })
                         .child(instance::name_field(form, form.saving))
-                        .child(self.account_field(form, form.saving, cx))
+                        .child(self.account_field(form, form.saving, window, cx))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -644,19 +679,6 @@ impl Launcher {
     }
 }
 
-fn muted(text: impl Into<String>) -> impl IntoElement {
-    div()
-        .text_size(px(13.))
-        .text_color(rgb(MUTED))
-        .child(text.into())
-}
-fn heading(text: impl Into<gpui::SharedString>) -> impl IntoElement {
-    div()
-        .text_size(px(23.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
-}
-
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut screen = v_flex()
@@ -664,8 +686,12 @@ impl Render for Launcher {
             .min_h_0()
             .relative()
             .when(self.discover.open, |el| el.child(self.catalog(window, cx)))
-            .when(self.accounts.open, |el| el.child(self.accounts_screen(cx)))
-            .when(self.settings.open, |el| el.child(self.settings_screen(cx)))
+            .when(self.accounts.open, |el| {
+                el.child(self.accounts_screen(window, cx))
+            })
+            .when(self.settings.open, |el| {
+                el.child(self.settings_screen(window, cx))
+            })
             .when(self.versions.open && self.at_home(), |el| {
                 el.child(
                     v_flex()
@@ -682,8 +708,8 @@ impl Render for Launcher {
                 |el, form| {
                     el.child(div().flex().flex_col().flex_1().min_h_0().px_6().map(|el| {
                         match &form.item {
-                            Some(item) => el.child(self.instance_screen(form, item, cx)),
-                            None => el.child(self.editor(form, cx)),
+                            Some(item) => el.child(self.instance_screen(form, item, window, cx)),
+                            None => el.child(self.editor(form, window, cx)),
                         }
                     }))
                 },
@@ -703,14 +729,18 @@ impl Render for Launcher {
             .size_full()
             .relative()
             .bg(rgb(BG))
-            .text_color(rgb(0xf1f3f5))
+            .text_color(rgb(TEXT))
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_action(cx.listener(|app, _: &tasks::ToggleTasks, window, cx| {
                 app.act(WindowAction::ShowTasks(!app.tasks_open), window, cx)
             }))
             .on_action(cx.listener(|app, _: &tasks::CloseTasks, window, cx| {
-                if app.closing == Some(closing::Closing::Asking) {
+                let menu = |context: &gpui::KeyContext| context.contains("PopupMenu");
+                if window.context_stack().iter().any(menu) {
+                    // The menu closes itself.
+                    cx.propagate();
+                } else if app.closing == Some(closing::Closing::Asking) {
                     app.act(WindowAction::AnswerClose(CloseAnswer::Back), window, cx);
                 } else if app.asks_to_leave() {
                     app.act(WindowAction::AnswerLeave(LeaveAnswer::Back), window, cx);
@@ -724,11 +754,13 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerJava(false), window, cx);
                 } else if app.tasks_open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
+                } else if !app.at_home() {
+                    app.act(WindowAction::Show(View::Home), window, cx);
                 } else {
                     cx.propagate();
                 }
             }))
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .child(screen)
             .when(!notice.is_empty(), |el| {
                 el.child(
@@ -748,7 +780,7 @@ impl Render for Launcher {
                                 .min_w_0()
                                 .max_h(px(120.))
                                 .overflow_y_scroll()
-                                .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
+                                .text_color(rgb(if self.error { ERROR } else { SOFT }))
                                 .child(notice),
                         )
                         .when_some(
@@ -765,11 +797,12 @@ impl Render for Launcher {
                 )
             })
             .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
-            .children(self.account_dialog(cx))
-            .children(self.delete_dialog(cx))
-            .children(self.play_dialog(cx))
-            .children(self.closing.and_then(|c| self.close_dialog(c, cx)))
-            .children(self.leave_dialog(cx))
+            .children(self.notice_panel())
+            .children(self.account_dialog(window, cx))
+            .children(self.delete_dialog(window, cx))
+            .children(self.play_dialog(window, cx))
+            .children(self.closing.and_then(|c| self.close_dialog(c, window, cx)))
+            .children(self.leave_dialog(window, cx))
     }
 }
 
@@ -789,13 +822,10 @@ fn main() {
         gpui_component::init(cx);
         tasks::bind_keys(cx);
         gpui_component::set_locale(i18n::LOCALE);
-        Theme::change(ThemeMode::Dark, None, cx);
-        let theme = Theme::global_mut(cx);
-        theme.button_primary = rgb(MINT).into();
-        theme.button_primary_hover = rgb(0x99f3c8).into();
-        theme.button_primary_active = rgb(0x59c79e).into();
-        theme.button_primary_foreground = rgb(0x092a21).into();
-        theme.ring = rgb(MINT).into();
+        look::apply(cx);
+        if let Ok(data) = &data {
+            cx.set_global(loader::ArtRoot(data.clone()));
+        }
         closing::run(coordinator(data, cx), signal, cx);
     });
 }

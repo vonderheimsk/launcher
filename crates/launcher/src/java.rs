@@ -303,7 +303,7 @@ impl Launcher {
             List::Loading => return row.child(label).child(muted(i18n::JAVA_LOADING)),
             List::Unread => return row.child(label).child(again(i18n::JAVA_CHANGE, cx)),
             List::Failed(reason) => {
-                let reason = div().text_color(rgb(0xff9f92)).child(reason.clone());
+                let reason = div().text_color(rgb(ERROR)).child(reason.clone());
                 let row = row.child(label).child(again(i18n::RETRY, cx));
                 return v_flex().gap_2().child(row).child(reason);
             }

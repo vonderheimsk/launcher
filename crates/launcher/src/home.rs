@@ -17,16 +17,21 @@ pub(super) fn art(item: &Instance) -> Div {
 }
 
 impl Launcher {
-    pub(super) fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn header(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let narrow = window.viewport_size().width < px(760.);
         h_flex()
             .h(px(58.))
             .flex_shrink_0()
             .px_5()
-            .gap_3()
-            .bg(rgb(0x121215))
+            .gap(px(if narrow { 6. } else { 12. }))
+            .bg(rgb(BG))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(icon("\u{e80a}").text_color(rgb(MINT)).text_size(px(22.)))
+            .child(icon("\u{e80a}").text_color(rgb(TORCH)).text_size(px(22.)))
             .child(
                 div()
                     .text_size(px(18.))
@@ -46,7 +51,7 @@ impl Launcher {
                             .ghost()
                             .child(
                                 div()
-                                    .text_color(rgb(if open { MINT } else { MUTED }))
+                                    .text_color(rgb(if open { TORCH } else { MUTED }))
                                     .child(label),
                             )
                             .on_click(cx.listener(move |app, _, w, cx| {
@@ -58,27 +63,29 @@ impl Launcher {
             .when(self.tasks_top, |row| row.child(self.task_summary(cx)))
             .child(
                 h_flex()
+                    .min_w_0()
                     .gap_2()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .size(px(7.))
                             .rounded_full()
-                            .bg(rgb(if self.job.is_some() { MINT } else { MUTED })),
+                            .bg(rgb(if self.job.is_some() { TORCH } else { MUTED })),
                     )
-                    .child(muted(self.status())),
+                    .child(muted(self.status()).truncate()),
             )
             .when(self.ready(), |row| {
                 let default = self.accounts.list.as_ref().and_then(|list| list.default());
                 let player = self.items.first().map(|item| &item.player);
                 let player = player.or(default.map(|account| &account.name));
                 let label = player.map_or(i18n::ACCOUNTS, |player| player);
-                let color = if self.accounts.open { MINT } else { 0xf1f3f5 };
+                let color = if self.accounts.open { TORCH } else { TEXT };
                 row.child(div().h(px(23.)).w_px().bg(rgb(LINE)).mx_2())
                     .child(
                         Button::new("accounts")
                             .ghost()
                             .tooltip(i18n::MANAGE_ACCOUNTS)
-                            .child(icon("\u{e77b}").text_color(rgb(MINT)))
+                            .child(icon("\u{e77b}").text_color(rgb(TORCH)))
                             .child(div().text_color(rgb(color)).child(label.to_string()))
                             .on_click(cx.listener(|app, _, w, cx| {
                                 app.act(WindowAction::Show(View::Accounts), w, cx)
@@ -89,7 +96,7 @@ impl Launcher {
                             .ghost()
                             .tooltip(i18n::SETTINGS)
                             .child(icon("\u{e713}").text_color(rgb(if self.settings.open {
-                                MINT
+                                TORCH
                             } else {
                                 MUTED
                             })))
@@ -108,12 +115,12 @@ impl Launcher {
             .items_center()
             .py_4()
             .gap_3()
-            .bg(rgb(0x121215))
+            .bg(rgb(BG))
             .border_r_1()
             .border_color(rgb(LINE))
             .child(
                 icon("\u{e8f1}")
-                    .text_color(rgb(MINT))
+                    .text_color(rgb(TORCH))
                     .text_size(px(20.))
                     .my_2(),
             )
@@ -133,7 +140,7 @@ impl Launcher {
                             .flex_shrink_0()
                             .rounded_lg()
                             .border_1()
-                            .border_color(rgb(if selected { MINT } else { LINE }))
+                            .border_color(rgb(if selected { TORCH } else { LINE }))
                             .p(px(3.))
                             .child(art(item).size_full())
                             .tooltip(move |w, cx| {
@@ -201,7 +208,7 @@ impl Launcher {
             .on_click(
                 cx.listener(move |app, _, w, cx| app.act(WindowAction::OpenDraft(Some(id)), w, cx)),
             )
-            .focus_visible(|el| el.border_color(rgb(MINT)))
+            .focus_visible(|el| el.border_color(rgb(TORCH)))
             .flex()
             .gap_3()
             .p_3()
@@ -314,7 +321,7 @@ impl Launcher {
                                     Button::new(if list { "list-view" } else { "grid-view" })
                                         .tooltip(title)
                                         .child(icon(glyph).text_color(rgb(
-                                            if self.list_view == list { MINT } else { MUTED },
+                                            if self.list_view == list { TORCH } else { MUTED },
                                         )))
                                         .on_click(cx.listener(move |app, _, w, cx| {
                                             app.act(WindowAction::ArrangeLibrary(layout), w, cx)

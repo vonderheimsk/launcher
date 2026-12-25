@@ -1,10 +1,7 @@
 use super::*;
 use crate::home::icon;
-use gpui::Div;
-use gpui_component::{
-    Sizable,
-    menu::{DropdownMenu, PopupMenuItem},
-};
+use gpui::{AnyElement, Role, ScrollHandle};
+use gpui_component::menu::PopupMenuItem;
 use launcher_core::{
     catalog::{Category, Listing, Loader, Page, Query, Source, projects},
     coordinator::{CatalogFilter, Done, Permission, Scope, Search, SourceResult, Sources, Turn},
@@ -15,6 +12,8 @@ use launcher_core::{
 struct Feed {
     active: Option<Query>,
     result: Option<Result<Page, &'static str>>,
+    /// The results before the current search, until new ones arrive or every source fails.
+    old: Vec<Listing>,
 }
 
 impl Feed {
@@ -33,6 +32,12 @@ impl Feed {
     }
     fn items(&self) -> &[Listing] {
         self.page().map_or(&[], |p| &p.items)
+    }
+    /// Starts over. Results that were on screen stay until an answer arrives.
+    fn restart(&mut self) {
+        if let Some(Ok(page)) = self.result.take() {
+            self.old = page.items;
+        }
     }
 }
 
@@ -54,6 +59,7 @@ pub(super) struct Discover {
     feeds: [Feed; 2],
     /// Who asked for the current query. Its permissions cover the searches.
     by: Option<Client>,
+    scroll: ScrollHandle,
 }
 
 impl Discover {
@@ -75,6 +81,7 @@ impl Discover {
             source: None,
             feeds: Default::default(),
             by: None,
+            scroll: ScrollHandle::new(),
         }
     }
     fn retry_slot(&self, work: &Work) -> Option<usize> {
@@ -125,6 +132,23 @@ impl Discover {
             self.feeds[i].items()
         } else {
             &[]
+        }
+    }
+    /// The previous results of a source, while they still wait for the current search.
+    fn old(&self, i: usize) -> &[Listing] {
+        match self.waits() && self.includes(i) {
+            true => &self.feeds[i].old,
+            false => &[],
+        }
+    }
+    fn waits(&self) -> bool {
+        let mut feeds = self.shown();
+        self.loading() && feeds.all(|(_, feed)| feed.page().is_none())
+    }
+    /// One page replaces everything that was on screen.
+    fn answered(&mut self) {
+        if !self.waits() {
+            self.feeds.iter_mut().for_each(|feed| feed.old.clear());
         }
     }
 }
@@ -281,9 +305,8 @@ impl Launcher {
         d.query = query;
         d.source = source;
         if refresh {
-            for feed in &mut d.feeds {
-                feed.result = None;
-            }
+            d.feeds.iter_mut().for_each(Feed::restart);
+            d.scroll.set_offset(Default::default());
         }
         self.fetch_catalog(Priority::Explicit, cx)
     }
@@ -327,6 +350,7 @@ impl Launcher {
                         let _ = this.update(cx, |app, cx| {
                             let d = &mut app.discover;
                             d.feeds[i].finish(&d.query, result);
+                            d.answered();
                             let _ = app.fetch_catalog(Priority::Explicit, cx);
                         });
                     })
@@ -338,6 +362,7 @@ impl Launcher {
                 for source in idle {
                     self.discover.feeds[slot(source)].result = Some(Err(refusal.message()));
                 }
+                self.discover.answered();
                 Err(refusal)
             }
         }
@@ -345,285 +370,337 @@ impl Launcher {
 
     fn filter<T: Clone + PartialEq + 'static>(
         &self,
-        id: &'static str,
+        (id, name): (&'static str, &'static str),
         current: T,
         options: Vec<(T, &'static str)>,
         set: fn(T) -> CatalogFilter,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<T> {
         let app = cx.weak_entity();
         let label = options
             .iter()
             .find(|(v, _)| *v == current)
             .map_or(id, |(_, name)| *name);
-        Button::new(id)
-            .small()
+        let trigger = button(id, Kind::Quiet, false, window, cx)
+            .h(px(36.))
             .label(label)
-            .child(icon("\u{e70d}").text_size(px(10.)))
-            .dropdown_menu(move |mut menu, _, _| {
-                for (value, name) in options.clone() {
-                    let app = app.clone();
-                    let checked = value == current;
-                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(
-                        move |_, window, cx| {
-                            let _ = app.update(cx, |app, cx| {
-                                let filter = set(value.clone());
-                                app.act(WindowAction::FilterCatalog(filter), window, cx);
-                            });
-                        },
-                    ));
-                }
-                menu
-            })
+            .accessibility_label(format!("{name}: {label}"))
+            .child(icon("\u{e70d}").text_size(px(10.)));
+        dropdown(id, trigger, move |mut menu| {
+            for (value, name) in options.clone() {
+                let app = app.clone();
+                let checked = value == current;
+                menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(
+                    move |_, window, cx| {
+                        let _ = app.update(cx, |app, cx| {
+                            let filter = set(value.clone());
+                            app.act(WindowAction::FilterCatalog(filter), window, cx);
+                        });
+                    },
+                ));
+            }
+            menu
+        })
     }
 
-    pub(super) fn catalog(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn source_choice(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let sources = [
+            (None, i18n::ALL_SOURCES),
+            (Some(Source::Modrinth), "Modrinth"),
+            (Some(Source::CurseForge), "CurseForge"),
+        ];
+        let current = self.discover.source;
+        let chosen = sources.iter().position(|(source, _)| *source == current);
+        let options = sources.map(|(source, name)| {
+            let id = source.map_or("all-sources", Source::name);
+            segment(id, name, source == current, window, cx).on_click(cx.listener(
+                move |app, _, w, cx| {
+                    let filter = CatalogFilter::Source(source);
+                    app.act(WindowAction::FilterCatalog(filter), w, cx);
+                },
+            ))
+        });
+        segments("source", options, chosen.unwrap_or(0), window, cx)
+    }
+
+    fn filters(&self, window: &mut Window, cx: &mut Context<Self>) -> [AnyElement; 4] {
+        let q = &self.discover.query;
+        let version = std::iter::once((None, i18n::ALL_VERSIONS))
+            .chain(VERSIONS.map(|v| (Some(v.into()), v)))
+            .collect();
+        let loader = vec![
+            (None, i18n::ALL_LOADERS),
+            (Some(Loader::NeoForge), "NeoForge"),
+            (Some(Loader::Fabric), "Fabric"),
+            (Some(Loader::Forge), "Forge"),
+        ];
+        let category = vec![
+            (None, i18n::ALL_CATEGORIES),
+            (Some(Category::Adventure), i18n::ADVENTURE),
+            (Some(Category::Magic), i18n::MAGIC),
+            (Some(Category::Storage), i18n::STORAGE),
+            (Some(Category::Technology), i18n::TECHNOLOGY),
+        ];
+        let order = vec![(false, i18n::RANK), (true, i18n::DOWNLOADS)];
+        use CatalogFilter as Set;
+        let version = self.filter(
+            ("version", i18n::VERSIONS),
+            q.version.clone(),
+            version,
+            Set::Version,
+            window,
+            cx,
+        );
+        let loader = self.filter(
+            ("loader", i18n::LOADER),
+            q.loader,
+            loader,
+            Set::Loader,
+            window,
+            cx,
+        );
+        let category = self.filter(
+            ("category", i18n::CATEGORY),
+            q.category,
+            category,
+            Set::Category,
+            window,
+            cx,
+        );
+        let order = self.filter(
+            ("sort", i18n::ORDER),
+            q.downloads,
+            order,
+            Set::Downloads,
+            window,
+            cx,
+        );
+        [
+            version.into_any_element(),
+            loader.into_any_element(),
+            category.into_any_element(),
+            order.into_any_element(),
+        ]
+    }
+
+    pub(super) fn catalog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = &self.discover;
-        let q = &d.query;
-        let rows = projects(d.rows(0), d.rows(1));
+        let old = projects(d.old(0), d.old(1));
+        let dim = !old.is_empty();
+        let rows = match dim {
+            true => old,
+            false => projects(d.rows(0), d.rows(1)),
+        };
         let (loading, more) = (d.loading(), d.more());
-        let compact = window.viewport_size().width < px(850.);
-        let mut body = v_flex()
-            .flex_1()
-            .min_h_0()
-            .px_5()
-            .py_4()
-            .gap_3()
+        let input = Input::new(&d.input)
+            .aria_label(i18n::SEARCH_MODS)
+            .prefix(icon("\u{e721}").text_color(rgb(MUTED)));
+        let input = field("mod-search", input, window, cx);
+        let search = button("find-mods", Kind::Main, false, window, cx)
+            .h(px(36.))
+            .label(i18n::SEARCH)
+            .on_click(cx.listener(|app, _, w, cx| app.search_typed(w, cx)));
+        let sources = self.source_choice(window, cx);
+        let filters = self.filters(window, cx);
+        let failed = d.shown().filter_map(|(i, feed)| match &feed.result {
+            Some(Err(error)) => {
+                let name = SOURCES[i].name();
+                let retry = button(("retry", i), Kind::Quiet, false, window, cx)
+                    .label(i18n::RETRY)
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.act(WindowAction::RetrySource(SOURCES[i]), w, cx);
+                    }));
+                let text = small(format!("{name}  ·  {error}"), WARN);
+                let line = h_flex().mt_3().gap_3();
+                Some(line.child(text.min_w_0()).child(retry))
+            }
+            _ => None,
+        });
+        let failed: Vec<_> = failed.collect();
+        let answered = d.shown().any(|(_, feed)| feed.page().is_some());
+        let none = !loading && rows.is_empty() && answered;
+        let wide = (f32::from(window.viewport_size().width) - 48.).min(1312.);
+        let columns = ((wide + 12.) / 412.).floor().max(1.) as u16;
+        let count = rows.len();
+        let cards: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| project_card(i, row, dim, window, cx))
+            .collect();
+        let first = loading && count == 0;
+        let waiting = d.shown().find(|(_, feed)| feed.result.is_none());
+        let state = match waiting {
+            Some(_) if dim => i18n::SEARCHING_MODS.into(),
+            Some((i, _)) => i18n::searching(SOURCES[i].name()),
+            None => i18n::project_count(count),
+        };
+        let mut turn = |id: &'static str, label, off, turn| {
+            button(id, Kind::Quiet, off, window, cx)
+                .label(label)
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    app.act(WindowAction::PageCatalog(turn), w, cx);
+                }))
+        };
+        let previous = turn("prev", i18n::PREVIOUS, d.query.page == 0, Turn::Previous);
+        let next = turn("next", i18n::NEXT, loading || !more, Turn::Next);
+        let content = page(1360., i18n::DISCOVER_MODS, None)
             .child(
                 h_flex()
-                    .gap_3()
-                    .child(heading(i18n::DISCOVER_MODS))
-                    .child(div().flex_1())
-                    .children(
-                        [
-                            (None, i18n::ALL_SOURCES),
-                            (Some(Source::Modrinth), "Modrinth"),
-                            (Some(Source::CurseForge), "CurseForge"),
-                        ]
-                        .into_iter()
-                        .map(|(source, name)| {
-                            Button::new(source.map_or("all-sources", Source::name))
-                                .small()
-                                .when(source == d.source, |b| b.primary())
-                                .label(name)
-                                .on_click(cx.listener(move |app, _, w, cx| {
-                                    let filter = CatalogFilter::Source(source);
-                                    app.act(WindowAction::FilterCatalog(filter), w, cx);
-                                }))
-                        }),
-                    ),
-            )
-            .child(
-                h_flex()
+                    .mt_4()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(
-                        Input::new(&d.input).prefix(icon("\u{e721}").text_color(rgb(MUTED))),
-                    ))
-                    .child(
-                        Button::new("find-mods")
-                            .primary()
-                            .label(i18n::SEARCH)
-                            .on_click(cx.listener(|app, _, w, cx| app.search_typed(w, cx))),
-                    ),
+                    .child(input.flex_1().min_w_0())
+                    .child(search),
             )
             .child(
                 h_flex()
+                    .mt_3()
                     .flex_wrap()
                     .gap_2()
-                    .child(
-                        self.filter(
-                            "version",
-                            q.version.clone(),
-                            std::iter::once((None, i18n::ALL_VERSIONS))
-                                .chain(VERSIONS.map(|v| (Some(v.into()), v)))
-                                .collect(),
-                            CatalogFilter::Version,
-                            cx,
-                        ),
-                    )
-                    .child(self.filter(
-                        "loader",
-                        q.loader,
-                        vec![
-                            (None, i18n::ALL_LOADERS),
-                            (Some(Loader::NeoForge), "NeoForge"),
-                            (Some(Loader::Fabric), "Fabric"),
-                            (Some(Loader::Forge), "Forge"),
-                        ],
-                        CatalogFilter::Loader,
-                        cx,
-                    ))
-                    .child(self.filter(
-                        "category",
-                        q.category,
-                        vec![
-                            (None, i18n::ALL_CATEGORIES),
-                            (Some(Category::Adventure), i18n::ADVENTURE),
-                            (Some(Category::Magic), i18n::MAGIC),
-                            (Some(Category::Storage), i18n::STORAGE),
-                            (Some(Category::Technology), i18n::TECHNOLOGY),
-                        ],
-                        CatalogFilter::Category,
-                        cx,
-                    ))
+                    .child(sources)
                     .child(div().flex_1())
-                    .child(self.filter(
-                        "sort",
-                        q.downloads,
-                        vec![(false, i18n::RANK), (true, i18n::DOWNLOADS)],
-                        CatalogFilter::Downloads,
-                        cx,
-                    )),
-            );
-        for (i, feed) in d.shown() {
-            let name = SOURCES[i].name();
-            match &feed.result {
-                Some(Err(error)) => {
-                    body = body.child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(0xeac489))
-                                    .child(format!("{name}  ·  {error}")),
-                            )
-                            .child(
-                                Button::new(("retry", i))
-                                    .small()
-                                    .label(i18n::RETRY)
-                                    .on_click(cx.listener(move |app, _, w, cx| {
-                                        app.act(WindowAction::RetrySource(SOURCES[i]), w, cx);
-                                    })),
-                            ),
-                    )
-                }
-                None => body = body.child(muted(i18n::searching(name))),
-                _ => {}
-            }
-        }
-        body.child(
-            v_flex()
-                .id(("mod-results", q.page))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .gap_2()
-                .when(
-                    !loading && rows.is_empty() && d.shown().any(|(_, f)| f.page().is_some()),
-                    |el| el.child(div().p_5().child(muted(i18n::NO_MODS))),
+                    .children(filters),
+            )
+            .children(failed)
+            .when(first, |el| {
+                el.child(
+                    v_flex()
+                        .h(px(240.))
+                        .items_center()
+                        .justify_center()
+                        .gap(px(14.))
+                        .text_color(rgb(MUTED))
+                        .child(self.loader.clone())
+                        .child(i18n::SEARCHING_MODS),
                 )
-                .children(
-                    rows.iter()
-                        .enumerate()
-                        .map(|(i, row)| project_row(i, row, compact, cx)),
-                ),
-        )
-        .child(
-            h_flex()
-                .gap_3()
-                .child(muted(i18n::project_count(rows.len())))
-                .child(div().flex_1())
-                .child(
-                    Button::new("prev")
-                        .small()
-                        .disabled(q.page == 0)
-                        .label(i18n::PREVIOUS)
-                        .on_click(cx.listener(|app, _, w, cx| {
-                            app.act(WindowAction::PageCatalog(Turn::Previous), w, cx);
-                        })),
+            })
+            .when(none, |el| {
+                el.child(muted(i18n::NO_MODS).p_12().text_center())
+            })
+            .when(count > 0, |el| {
+                el.child(
+                    div()
+                        .mt_5()
+                        .grid()
+                        .grid_cols(columns)
+                        .gap_3()
+                        .when(dim, |el| el.opacity(0.5))
+                        .children(cards),
                 )
-                .child(i18n::page(q.page + 1))
-                .child(
-                    Button::new("next")
-                        .small()
-                        .disabled(loading || !more)
-                        .label(i18n::NEXT)
-                        .on_click(cx.listener(|app, _, w, cx| {
-                            app.act(WindowAction::PageCatalog(Turn::Next), w, cx);
-                        })),
-                ),
-        )
+            })
+            .when(!first, |el| {
+                el.child(
+                    h_flex()
+                        .mt_4()
+                        .gap_2()
+                        .child(muted(state))
+                        .child(div().flex_1())
+                        .child(previous)
+                        .child(div().px(px(6.)).child(i18n::page(d.query.page + 1)))
+                        .child(next),
+                )
+            });
+        let scroll = div().id("discover-screen").size_full().overflow_y_scroll();
+        let scroll = scroll.track_scroll(&d.scroll).child(content);
+        enter("discover-enter", 360, 10., scroll)
     }
 }
 
-fn project_row(index: usize, row: &[&Listing], compact: bool, cx: &mut Context<Launcher>) -> Div {
+/// A project of one source opens with a click. One of both sources has a button for each.
+fn project_card(
+    index: usize,
+    row: &[&Listing],
+    dim: bool,
+    window: &mut Window,
+    cx: &mut Context<Launcher>,
+) -> AnyElement {
     let item = row[0];
-    let tint = match item.source {
-        Source::Modrinth => MINT,
-        Source::CurseForge => 0xff996c,
+    let single = row.len() == 1;
+    let open = |listing: &Listing| {
+        let (source, id) = (listing.source, listing.id.clone());
+        move |app: &mut Launcher,
+              _: &gpui::ClickEvent,
+              w: &mut Window,
+              cx: &mut Context<Launcher>| {
+            let id = id.clone();
+            app.act(WindowAction::OpenProject { source, id }, w, cx)
+        }
     };
-    h_flex()
-        .flex_shrink_0()
-        .p_3()
-        .gap_3()
-        .rounded_lg()
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(LINE))
-        .hover(|d| d.border_color(rgb(0x47474f)))
-        .when(!compact, |d| {
-            d.child(
-                h_flex()
-                    .justify_center()
-                    .size(px(48.))
-                    .rounded_lg()
-                    .bg(rgb(0x27272d))
-                    .text_color(rgb(tint))
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(21.))
-                    .child(item.title.chars().take(2).collect::<String>()),
+    let line = |text: String, size: f32, ink| {
+        div()
+            .truncate()
+            .text_size(px(size))
+            .text_color(rgb(ink))
+            .child(text)
+    };
+    let count = i18n::download_count(item.downloads);
+    let by = match single {
+        true => i18n::project_origin(&item.author, item.source.name(), &count),
+        false => item.author.clone(),
+    };
+    let links: Vec<_> = row
+        .iter()
+        .enumerate()
+        .filter(|_| !single)
+        .map(|(j, listing)| {
+            let count = i18n::download_count(listing.downloads);
+            let id = ("project", index * 2 + j);
+            h_flex().gap_2().child(muted(count)).child(
+                button(id, Kind::Quiet, dim, window, cx)
+                    .h(px(28.))
+                    .px_2()
+                    .label(listing.source.name())
+                    .child(icon("\u{e8a7}").text_size(px(11.)))
+                    .on_click(cx.listener(open(listing))),
             )
         })
+        .collect();
+    card(("mod", index), single && !dim, window, cx)
+        .min_h(px(98.))
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .px_4()
+        .py(px(14.))
+        .when(single && !dim, |el| {
+            el.tab_index(0)
+                .role(Role::Link)
+                .aria_label(format!("{}, {}", item.title, item.source.name()))
+                .on_click(cx.listener(open(item)))
+        })
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .justify_center()
+                .size(px(48.))
+                .rounded(px(10.))
+                .bg(white(0.07))
+                .text_color(rgb(MUTED))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(18.))
+                .child(item.title.chars().take(2).collect::<String>()),
+        )
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(16.))
-                        .child(item.title.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(MUTED))
-                        .text_size(px(13.))
-                        .child(item.summary.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(tint))
-                        .text_size(px(12.))
-                        .child(item.author.clone()),
-                ),
+                .gap(px(3.))
+                .child(line(item.title.clone(), 15., TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(line(item.summary.clone(), 13., SOFT))
+                .child(line(by, 12., MUTED)),
         )
-        .child(
-            v_flex()
-                .gap_1()
-                .items_end()
-                .children(row.iter().enumerate().map(|(j, listing)| {
-                    let (source, id) = (listing.source, listing.id.clone());
-                    h_flex()
-                        .gap_2()
-                        .child(muted(i18n::download_count(listing.downloads)))
-                        .child(
-                            Button::new(("project", index * 2 + j))
-                                .small()
-                                .label(listing.source.name())
-                                .child(icon("\u{e8a7}").text_size(px(11.)))
-                                .on_click(cx.listener(move |app, _, w, cx| {
-                                    let id = id.clone();
-                                    app.act(WindowAction::OpenProject { source, id }, w, cx)
-                                })),
-                        )
-                })),
-        )
+        .when(!single, |el| {
+            el.child(v_flex().flex_shrink_0().gap_1().items_end().children(links))
+        })
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -666,6 +743,37 @@ impl Launcher {
             assert!(self.discover.feeds.iter().all(|f| f.page().is_some()));
         }
         assert!(self.client.tasks().is_empty());
+        self.check_old_results(page);
+    }
+
+    /// They stay, without opening, until new ones arrive or every source fails.
+    fn check_old_results(&mut self, empty: Page) {
+        let item = Listing {
+            source: Source::Modrinth,
+            id: "a".into(),
+            slug: "a".into(),
+            title: "A".into(),
+            summary: String::new(),
+            author: String::new(),
+            downloads: 1,
+        };
+        let full = Page {
+            items: vec![item],
+            more: false,
+        };
+        for last in [Ok(empty), Err("failed")] {
+            self.discover.feeds[0].result = Some(Ok(full.clone()));
+            assert!(self.project_url(Source::Modrinth, "a").is_ok());
+            self.discover.feeds.iter_mut().for_each(Feed::restart);
+            self.discover.feeds[1].result = Some(Err("no key"));
+            self.discover.answered();
+            assert_eq!(self.discover.old(0).len(), 1);
+            let refused = self.project_url(Source::Modrinth, "a");
+            assert!(matches!(refused, Err(Refusal::NotListed)));
+            self.discover.feeds[0].result = Some(last);
+            self.discover.answered();
+            assert!(self.discover.feeds[0].old.is_empty());
+        }
     }
 }
 
@@ -682,7 +790,7 @@ mod tests {
         };
         let mut feed = Feed {
             active: Some(old),
-            result: None,
+            ..Feed::default()
         };
         feed.finish(&current, Err(SourceError::Unreachable));
         assert!(feed.active.is_none() && feed.result.is_none());

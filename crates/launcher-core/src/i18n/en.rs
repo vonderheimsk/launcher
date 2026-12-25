@@ -31,6 +31,9 @@ pub const FIRST_ACCOUNT: &str = "Add a local profile to play.";
 pub const ADD_ACCOUNT: &str = "Add account";
 pub const MANAGE_ACCOUNTS: &str = "Manage accounts";
 pub const DEFAULT: &str = "Default";
+pub fn account_added(name: impl Display) -> String {
+    format!("{name} added")
+}
 pub const MAKE_DEFAULT: &str = "Make default";
 pub const RENAME: &str = "Rename";
 pub const REMOVE: &str = "Remove";
@@ -168,6 +171,10 @@ pub fn unsaved_text(name: impl Display) -> String {
 }
 pub const UNSAVED_SETTINGS: &str = "The settings have changes that are not saved.";
 pub const SAVE_NOW: &str = "Save";
+pub const SETTINGS_SAVED: &str = "Changes saved";
+pub fn now(value: impl Display) -> String {
+    format!("Now  ·  {value}")
+}
 pub const SAVE_TO_PLAY: &str = "Save or discard your changes to play.";
 pub const NICKNAME_HINT: &str = "3–16 characters (A–Z, a–z, 0–9, _)";
 pub const CONFIRM_PACK: &str = "Confirm pack";
@@ -267,6 +274,13 @@ pub const NO_MODS: &str = "No matches. Try a different keyword or fewer filters.
 pub const PREVIOUS: &str = "Previous";
 pub const NEXT: &str = "Next";
 pub const SEARCH: &str = "Search";
+pub const SEARCHING_MODS: &str = "Searching mods";
+pub const ORDER: &str = "Order";
+pub const LOADER: &str = "Loader";
+pub const CATEGORY: &str = "Category";
+pub fn project_origin(author: &str, source: &str, downloads: &str) -> String {
+    format!("{author}  ·  {source}  ·  {downloads}")
+}
 pub fn searching(name: impl Display) -> String {
     format!("Searching {name}…")
 }
