@@ -178,7 +178,7 @@ fn temurin(root: &Path, version: &str, install: &Installer) -> Result<PathBuf> {
     let zip = root.join("java").join(format!("temurin-{version}.zip"));
     let major = temurin_major(version).context(i18n::INVALID_JAVA)?;
     install.batch(i18n::java_label(major), &[(zip.clone(), spec)])?;
-    let _writer = install.writer(&dir)?;
+    let _writer = install.exclusive(&dir)?;
     if !java.is_file() {
         unpack(&zip, &dir, major, install)?;
     }
@@ -214,7 +214,8 @@ fn extract(zip: &Path, stage: &Path, install: &Installer) -> Result<()> {
     let mut left = LARGEST;
     let mut top = None;
     for index in 0..archive.len() {
-        install.step()?;
+        // Others may wait for this Java, so a pause waits until it is ready.
+        install.check()?;
         let mut entry = archive.by_index(index).context(i18n::JAVA_ARCHIVE)?;
         let name = entry.enclosed_name().context(i18n::JAVA_ARCHIVE)?;
         ensure!(!entry.is_symlink(), i18n::JAVA_ARCHIVE);

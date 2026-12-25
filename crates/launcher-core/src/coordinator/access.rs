@@ -1,5 +1,5 @@
 use super::{Client, Coordinator, Grants, Inner, Instances, Refusal};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub(super) struct Access {
     pub id: ClientId,
     pub caller: String,
     pub owner: bool,
+    /// It accepted that memory may run short. For the owner, see `Inner`.
+    pub crowded: AtomicBool,
     rights: Mutex<Rights>,
 }
 
@@ -139,6 +141,7 @@ impl Inner {
             id: ClientId(self.ids.fetch_add(1, Ordering::Relaxed) + 1),
             caller: caller.into(),
             owner,
+            crowded: AtomicBool::new(false),
             rights: Mutex::new(Rights {
                 grants,
                 requests: vec![],

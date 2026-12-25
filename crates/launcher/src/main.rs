@@ -4,6 +4,7 @@ mod actions;
 mod closing;
 mod cover;
 mod discover;
+mod games;
 mod home;
 mod instance;
 mod java;
@@ -42,7 +43,7 @@ use launcher_platform::{
     signal::{Claim, claim},
     versions::MojangVersions,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
 const BG: u32 = 0x0c0c0f;
 const PANEL: u32 = 0x18181b;
@@ -138,27 +139,29 @@ struct Launcher {
     form: Option<Form>,
     leaving: Option<instance::Leaving>,
     message: String,
-    /// The last Play shown here.
-    play: Option<Play>,
+    /// The latest Play of each instance, as last shown here.
+    plays: Vec<Play>,
+    /// The active Play that started last. The message bar follows it.
     job: Option<TaskId>,
-    playing: Option<i64>,
-    /// The last Play that started here, and who asked for it.
-    started: Option<(TaskId, Client)>,
-    java_question: Option<java::Question>,
+    /// The active ones that started here, and who asked for each.
+    started: Vec<(TaskId, Client)>,
+    questions: VecDeque<games::Question>,
     java_list: java::List,
+    /// These two are about `job`.
     running: bool,
-    /// Set while the preparation is pausing or paused.
     held: Option<&'static str>,
     error: bool,
+    /// The message says why a Play stopped, so progress does not replace it.
+    stuck: bool,
     /// Opens a page in the browser.
     browse: fn(&str, &mut gpui::App),
 }
 
 impl Launcher {
-    /// `seen` is the last Play an earlier window showed.
+    /// `seen` are the Plays that an earlier window showed.
     fn new(
         coordinator: Coordinator,
-        seen: Option<Play>,
+        mut seen: Vec<Play>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -170,6 +173,7 @@ impl Launcher {
             }
         })
         .detach();
+        seen.retain(|play| !play.active());
         let mut app = Self {
             client: coordinator.owner("window"),
             coordinator,
@@ -192,21 +196,21 @@ impl Launcher {
             form: None,
             leaving: None,
             message: String::new(),
-            play: seen.filter(|play| !play.active()),
+            plays: seen,
             job: None,
-            playing: None,
-            started: None,
-            java_question: None,
+            started: vec![],
+            questions: VecDeque::new(),
             java_list: Default::default(),
             running: false,
             held: None,
             error: false,
+            stuck: false,
             browse: |url, cx| cx.open_url(url),
         };
         app.focus.focus(window, cx);
         // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
-            let asking = app.asks_to_leave() || app.accounts.asking() || app.asks_java();
+            let asking = app.asks_to_leave() || app.accounts.asking() || app.asks();
             let focus = if app.closing.is_some() || asking {
                 &app.close_focus
             } else if app.tasks_open {
@@ -255,6 +259,7 @@ impl Launcher {
 
     fn fail(&mut self, reason: String) {
         self.error = true;
+        self.stuck = false;
         self.message = reason;
     }
 
@@ -326,13 +331,6 @@ impl Launcher {
         }
     }
 
-    /// The message of an active Play stays.
-    fn clear_message(&mut self) {
-        if self.job.is_none() {
-            self.message.clear();
-        }
-    }
-
     /// The instance screen shows the reason in place, because a Play may be using the message.
     fn refuse(&mut self, reason: String) {
         match &mut self.form {
@@ -349,8 +347,7 @@ impl Launcher {
         let form = self.form.as_mut().filter(|form| !form.stale);
         let refused = form.and_then(|form| form.refused.take());
         if refused.is_some_and(|reason| reason == self.message) {
-            self.error = false;
-            self.message.clear();
+            self.clear_message();
         }
     }
 
@@ -480,52 +477,7 @@ impl Launcher {
         if let Some(settings) = self.client.settings() {
             self.settings.current = Some(settings);
         }
-        let play = self.client.last_play();
-        let active = play.as_ref().filter(|play| play.active());
-        self.job = active.map(|play| play.task);
-        self.playing = active.map(|play| play.instance);
-        self.running = active.is_some_and(|play| play.progress == Progress::Running);
-        self.held = self.job.and_then(|job| {
-            let tasks = self.client.tasks();
-            tasks::held(&tasks.iter().find(|task| task.id == job)?.state)
-        });
-        if play == self.play {
-            return;
-        }
-        self.play = play;
-        self.error = false;
-        match self.play.as_ref().map(|play| play.progress.clone()) {
-            Some(Progress::Preparing(label, n, total)) => {
-                self.message = i18n::progress(label, n, total)
-            }
-            Some(Progress::Running) => self.message = i18n::GAME_RUNNING.into(),
-            Some(Progress::Finished) => self.message = i18n::GAME_CLOSED.into(),
-            Some(Progress::Canceled) => self.message = i18n::SETUP_CANCELED_RESUME.into(),
-            Some(stop @ (Progress::AskJava(_) | Progress::Failed(_))) => {
-                match (stop, self.play.clone()) {
-                    (Progress::AskJava(mismatch), Some(play)) => self.ask_java(&play, mismatch),
-                    (Progress::Failed(reason), _) => self.fail(reason),
-                    _ => {}
-                }
-                // The reason needs a window, unless the user canceled the work.
-                if self.closing != Some(closing::Closing::Leaving { cancel: true }) {
-                    self.closing = None;
-                }
-            }
-            None => {}
-        }
-        if self.job.is_none() {
-            self.started = None;
-        }
-    }
-
-    fn notice(&self) -> String {
-        match (self.held, self.play.as_ref().map(|play| &play.progress)) {
-            (Some(held), Some(Progress::Preparing(label, n, total))) if !self.error => {
-                i18n::held(held, &i18n::progress(label, *n, *total))
-            }
-            _ => self.message.clone(),
-        }
+        self.sync_plays();
     }
 
     fn library_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -550,40 +502,6 @@ impl Launcher {
                 ),
             _ => body.child(muted(i18n::LOADING_LIBRARY)),
         }
-    }
-
-    fn start(
-        &mut self,
-        by: &Client,
-        item: &Instance,
-        cx: &mut Context<Self>,
-    ) -> Result<(), Refusal> {
-        self.start_with(by, item, None, cx)
-    }
-
-    fn start_with(
-        &mut self,
-        by: &Client,
-        item: &Instance,
-        accepted: Option<Mismatch>,
-        cx: &mut Context<Self>,
-    ) -> Result<(), Refusal> {
-        if self.job.is_some() || self.asks_java() || self.unsaved(item.id, cx) {
-            return Err(Refusal::Unavailable);
-        }
-        cx.notify();
-        let started = match accepted {
-            Some(accepted) => by.play_anyway(item.target(), accepted, |_| {}),
-            None => by.play(item.target(), |_| {}),
-        };
-        match &started {
-            Ok(task) => {
-                self.started = Some((*task, by.clone()));
-                self.sync();
-            }
-            Err(refusal) => self.fail(refusal.message().into()),
-        }
-        started.map(drop)
     }
 
     fn editor(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
@@ -774,7 +692,9 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerLeave(LeaveAnswer::Back), window, cx);
                 } else if app.accounts.asking() {
                     app.act(WindowAction::AnswerAccount(false), window, cx);
-                } else if app.asks_java() {
+                } else if app.asks_memory() {
+                    app.act(WindowAction::AnswerMemory(false), window, cx);
+                } else if app.asks() {
                     app.act(WindowAction::AnswerJava(false), window, cx);
                 } else if app.tasks_open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
@@ -805,25 +725,22 @@ impl Render for Launcher {
                                 .text_color(rgb(if self.error { 0xff9f92 } else { MINT }))
                                 .child(notice),
                         )
-                        .when_some(self.job.filter(|_| !self.running), |el, job| {
-                            el.child(self.pause_button("pause", job, self.held.is_some(), cx))
-                        })
-                        .when(self.job.is_some() && !self.running, |el| {
-                            el.child(
-                                Button::new("stop")
-                                    .label(i18n::CANCEL)
-                                    .on_click(cx.listener(|app, _, _, _| {
-                                        if let Some(task) = app.job {
-                                            app.client.cancel(task);
-                                        }
-                                    })),
-                            )
-                        }),
+                        .when_some(
+                            self.job.filter(|_| !self.running && !self.stuck),
+                            |el, job| {
+                                el.child(self.pause_button("pause", job, self.held.is_some(), cx))
+                                    .child(Button::new("stop").label(i18n::CANCEL).on_click(
+                                        cx.listener(move |app, _, _, _| {
+                                            app.client.cancel(job);
+                                        }),
+                                    ))
+                            },
+                        ),
                 )
             })
             .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
             .children(self.account_dialog(cx))
-            .children(self.java_dialog(cx))
+            .children(self.play_dialog(cx))
             .children(self.closing.and_then(|c| self.close_dialog(c, cx)))
             .children(self.leave_dialog(cx))
     }

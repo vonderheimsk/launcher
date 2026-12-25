@@ -275,6 +275,10 @@ impl Games for MinecraftGames {
             }
         })
     }
+
+    fn memory_mib(&self) -> Option<u32> {
+        crate::memory::total_mib()
+    }
 }
 
 fn launch(root: &Path, item: &Instance, jvm: &JvmSettings, install: &Installer) -> Result<()> {
@@ -660,20 +664,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "Requires a disposable copy of the reference cache in A05_TEST_ROOT and a connection"]
-    fn play_beside_searches() -> Result<()> {
-        use launcher_core::coordinator::{
-            Coordinator, Grants, ProjectContext, Projects, Refusal, Scope, Search, Sources,
-        };
-        use launcher_core::queue::{Limits, Priority};
+    /// A client over the real games of `root`, with an instance per preset.
+    fn client(root: PathBuf, presets: &[bool]) -> launcher_core::coordinator::Client {
+        use launcher_core::coordinator::{Coordinator, Grants, ProjectContext, Projects};
+        use launcher_core::queue::Limits;
         struct NoProjects;
         impl Projects for NoProjects {
             fn search_context(&self, _: i64) -> Option<ProjectContext> {
                 None
             }
         }
-        let root = PathBuf::from(std::env::var("A05_TEST_ROOT")?);
         let window = Coordinator::new(
             crate::catalog::PublicCatalogs::default(),
             crate::versions::MojangVersions { root: root.clone() },
@@ -692,15 +692,50 @@ mod tests {
         window.load_library().unwrap().reply.wait().unwrap();
         let account = window.create_account("Player").unwrap();
         account.reply.wait().unwrap();
-        for preset in [false, true] {
+        for (n, preset) in presets.iter().enumerate() {
             let draft = launcher_core::library::Draft {
-                name: format!("Preset {preset}"),
+                name: format!("Preset {preset} {n}"),
                 account: None,
-                config: launcher_core::config::Configuration::reference(preset),
+                config: launcher_core::config::Configuration::reference(*preset),
             };
             let created = window.create_instance(&draft.name, draft.clone()).unwrap();
             created.reply.wait().unwrap();
         }
+        window
+    }
+
+    #[test]
+    #[ignore = "Requires a disposable copy of the reference cache without NeoForge in B04_TEST_ROOT and downloads NeoForge"]
+    fn two_packs_install_the_loader_together() -> Result<()> {
+        let root = PathBuf::from(std::env::var("B04_TEST_ROOT")?);
+        ensure!(!root.join("neoforge-21.1.172").exists(), "Remove NeoForge.");
+        let window = client(root.clone(), &[true, true, false]);
+        let begun = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for item in window.library().unwrap() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let send = move |progress| drop(tx.send(progress));
+                window.play(item.target(), send).unwrap();
+                scope.spawn(move || {
+                    let last = rx.into_iter().last();
+                    println!("{:?} {} {last:?}", begun.elapsed(), item.name);
+                    assert_eq!(last, Some(Progress::Finished));
+                });
+            }
+        });
+        assert!(root.join("neoforge-21.1.172/ready").is_file());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a disposable copy of the reference cache in A05_TEST_ROOT and a connection"]
+    fn play_beside_searches() -> Result<()> {
+        use launcher_core::coordinator::{Refusal, Scope, Search, Sources};
+        use launcher_core::queue::Priority;
+        let window = client(
+            PathBuf::from(std::env::var("A05_TEST_ROOT")?),
+            &[false, true],
+        );
         for item in window.library().unwrap() {
             let begun = std::time::Instant::now();
             let (tx, rx) = std::sync::mpsc::channel();

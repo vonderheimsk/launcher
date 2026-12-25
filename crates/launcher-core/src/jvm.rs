@@ -69,6 +69,34 @@ impl Memory {
     }
 }
 
+/// What stays free for Windows beside the games.
+const RESERVED_MIB: u32 = 4096;
+
+/// The maximums of the active instances and a new one do not fit well in this PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crowd {
+    /// Already being prepared or played.
+    pub active: usize,
+    pub new_mib: u32,
+    pub all_mib: u32,
+    pub pc_mib: u32,
+}
+
+impl Crowd {
+    /// `None` when it fits, when nothing else is active or when the PC does not tell its memory.
+    pub fn check(active: &[u32], new_mib: u32, pc_mib: Option<u32>) -> Option<Self> {
+        let pc_mib = pc_mib?;
+        let all_mib = active.iter().fold(new_mib, |sum, m| sum.saturating_add(*m));
+        let fits = u64::from(all_mib) + u64::from(RESERVED_MIB) <= u64::from(pc_mib);
+        (!fits && !active.is_empty()).then_some(Self {
+            active: active.len(),
+            new_mib,
+            all_mib,
+            pc_mib,
+        })
+    }
+}
+
 /// Values with nothing left to follow.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct JvmSettings {
@@ -493,5 +521,21 @@ mod tests {
         assert_eq!(found("-DignoreList=x", true), [property]);
         // What follows the program belongs to it.
         assert_eq!(found("-jar a.jar -Xmx4G", false).len(), 1);
+    }
+
+    #[test]
+    fn games_leave_memory_for_windows() {
+        for (active, new, pc, asks) in [
+            (&[][..], 65536, Some(16384), false),
+            (&[4096], 4096, Some(12288), false),
+            (&[4096], 4097, Some(12288), true),
+            (&[4096, 4096], 4096, Some(16384), false),
+            (&[4096, 4096, 1], 4096, Some(16384), true),
+            (&[4096], 4096, None, false),
+            (&[u32::MAX], u32::MAX, Some(u32::MAX), true),
+        ] {
+            let crowd = Crowd::check(active, new, pc);
+            assert_eq!(crowd.is_some(), asks, "{active:?} {new} {pc:?}");
+        }
     }
 }

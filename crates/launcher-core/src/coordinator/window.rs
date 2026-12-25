@@ -27,6 +27,8 @@ pub enum WindowAction {
     AnswerLeave(LeaveAnswer),
     /// Whether to play with a Java that Minecraft does not ask for.
     AnswerJava(bool),
+    /// Whether to play although memory may run short.
+    AnswerMemory(bool),
     Show(View),
     OpenVersions,
     CloseVersions,
@@ -175,6 +177,7 @@ impl WindowAction {
             Self::DiscardDraft => "draft.discard",
             Self::AnswerLeave(_) => "draft.leave.answer",
             Self::AnswerJava(_) => "game.java.answer",
+            Self::AnswerMemory(_) => "game.memory.answer",
             Self::Show(_) => "view.show",
             Self::SetAccountName(_) => "accounts.name",
             Self::AskAccount(_) => "accounts.ask",
@@ -212,7 +215,7 @@ impl WindowAction {
                 Self::OpenDraft(Some(id)) => grants.instance(*id),
                 // The question is about an instance or about the defaults.
                 Self::AnswerLeave(LeaveAnswer::Save) => grants.edit || grants.edits_settings(),
-                Self::AnswerJava(true) => grants.play,
+                Self::AnswerJava(true) | Self::AnswerMemory(true) => grants.play,
                 Self::AskAccount(_) | Self::AnswerAccount(true) => grants.manages_accounts(),
                 Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
                     grants.search

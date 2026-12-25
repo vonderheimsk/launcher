@@ -187,6 +187,28 @@ impl<'a> Installer<'a> {
         }
     }
 
+    /// Like `writer`, for work of several steps that others wait for. Waits without the slot,
+    /// which that work may need. Do not pause while holding it.
+    pub(crate) fn exclusive(&self, path: &Path) -> Result<Writer> {
+        loop {
+            self.step()?;
+            let mut writing = WRITING.lock().unwrap();
+            if writing.insert(path.into()) {
+                return Ok(Writer(path.into()));
+            }
+            drop(writing);
+            self.leave();
+            writing = WRITING.lock().unwrap();
+            while writing.contains(path) {
+                self.check()?;
+                let wait = Duration::from_millis(100);
+                writing = WRITTEN.wait_timeout(writing, wait).unwrap().0;
+            }
+            drop(writing);
+            self.enter()?;
+        }
+    }
+
     pub(crate) fn metadata(&self, url: &str) -> Result<Vec<u8>> {
         self.check()?;
         ensure!(!self.offline, i18n::OFFLINE_METADATA);
@@ -329,7 +351,7 @@ impl<'a> Installer<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use launcher_core::coordinator::{Client, Coordinator, Grants, ProjectContext, Projects};
     use launcher_core::library::Draft;
@@ -433,7 +455,10 @@ mod tests {
             _: &launcher_core::jvm::JvmSettings,
             session: &Session,
         ) -> Result<(), Stop> {
-            (self.0)(session).map_err(|err| Stop::Failed(format!("{err:#}")))
+            (self.0)(session).map_err(|err| match err.is::<Canceled>() {
+                true => Stop::Canceled,
+                false => Stop::Failed(format!("{err:#}")),
+            })
         }
     }
 
@@ -443,35 +468,7 @@ mod tests {
         act: impl Fn(&Client, TaskId, &Progress),
         script: impl Fn(&Session) -> Result<()> + Send + Sync + 'static,
     ) -> Progress {
-        let client = Coordinator::new(
-            crate::catalog::PublicCatalogs::default(),
-            crate::versions::MojangVersions { root: root.into() },
-            NoProjects,
-            crate::LibraryStore::new(Ok(root.into())),
-            Script(script),
-            Limits {
-                running: 4,
-                waiting: 4,
-                passes: 4,
-                play: 3,
-            },
-            Box::new(|job| drop(std::thread::spawn(job))),
-        )
-        .client("test", Grants::owner());
-        client.load_library().unwrap().reply.wait().unwrap();
-        let account = client.create_account("Player").unwrap();
-        account.reply.wait().unwrap();
-        let draft = Draft {
-            name: "A".into(),
-            account: None,
-            config: launcher_core::config::Configuration::reference(false),
-        };
-        client
-            .create_instance("a", draft)
-            .unwrap()
-            .reply
-            .wait()
-            .unwrap();
+        let client = player(root, 1, script);
         let target = client.library().unwrap()[0].target();
         let (tx, rx) = std::sync::mpsc::channel();
         let task = client.play(target, move |p| drop(tx.send(p))).unwrap();
@@ -481,6 +478,42 @@ mod tests {
             last = progress;
         }
         last
+    }
+
+    /// A client whose library has `count` instances, which all play `script`.
+    pub fn player(
+        root: &Path,
+        count: usize,
+        script: impl Fn(&Session) -> Result<()> + Send + Sync + 'static,
+    ) -> Client {
+        let client = Coordinator::new(
+            crate::catalog::PublicCatalogs::default(),
+            crate::versions::MojangVersions { root: root.into() },
+            NoProjects,
+            crate::LibraryStore::new(Ok(root.into())),
+            Script(script),
+            Limits {
+                running: 4,
+                waiting: 16,
+                passes: 4,
+                play: 3,
+            },
+            Box::new(|job| drop(std::thread::spawn(job))),
+        )
+        .client("test", Grants::owner());
+        client.load_library().unwrap().reply.wait().unwrap();
+        let account = client.create_account("Player").unwrap();
+        account.reply.wait().unwrap();
+        for name in (0..count).map(|n| format!("A{n}")) {
+            let draft = Draft {
+                name: name.clone(),
+                account: None,
+                config: launcher_core::config::Configuration::reference(false),
+            };
+            let new = client.create_instance(&name, draft).unwrap();
+            new.reply.wait().unwrap();
+        }
+        client
     }
 
     struct NoProjects;
@@ -514,7 +547,7 @@ mod tests {
         (url, server)
     }
 
-    fn folder(name: &str) -> PathBuf {
+    pub fn folder(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("launcher-{name}-{}", std::process::id()))
     }
 
@@ -660,7 +693,7 @@ mod tests {
         (url, asked)
     }
 
-    fn until(done: impl Fn() -> bool) {
+    pub fn until(done: impl Fn() -> bool) {
         for _ in 0..1000 {
             if done() {
                 return;
@@ -670,7 +703,7 @@ mod tests {
         panic!("never happened");
     }
 
-    fn state(client: &Client, task: TaskId) -> State {
+    pub fn state(client: &Client, task: TaskId) -> State {
         let tasks = client.tasks();
         tasks.into_iter().find(|t| t.id == task).unwrap().state
     }

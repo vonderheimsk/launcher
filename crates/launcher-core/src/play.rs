@@ -8,6 +8,11 @@ use std::time::Duration;
 pub trait Games: Send + Sync {
     /// `jvm` has the values from when Play was accepted. Returns when the game closes.
     fn play(&self, item: &Instance, jvm: &JvmSettings, session: &Session) -> Result<(), Stop>;
+
+    /// The memory of this PC. `None` if it is not known.
+    fn memory_mib(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Decides once whether a Play was canceled or launched, and holds it while paused.

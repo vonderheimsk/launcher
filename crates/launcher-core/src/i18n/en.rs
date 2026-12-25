@@ -142,6 +142,21 @@ pub fn java_question(name: &str, needed: impl Display, found: impl Display) -> S
         "{name} uses Java {found}, but Minecraft asks for Java {needed}. The game may not open or may close while you play. Your answer is kept until the Java or the Minecraft version changes."
     )
 }
+pub const MEMORY_TITLE: &str = "Memory may run short";
+/// `other` is the name of the active instance, when there is only one.
+pub fn memory_question(name: &str, other: Option<&str>, crowd: &crate::jvm::Crowd) -> String {
+    let gb = |mib: u32| format!("{} GB", (f64::from(mib) / 102.4).round() / 10.);
+    let with = match other {
+        Some(other) => other.to_string(),
+        None => format!("the {} instances", crowd.active),
+    };
+    format!(
+        "{name} can use up to {}. With {with} already active, that makes {}, and this PC has {}. The games can slow down or close. Play anyway is remembered until the launcher closes.",
+        gb(crowd.new_mib),
+        gb(crowd.all_mib),
+        gb(crowd.pc_mib),
+    )
+}
 pub const CANCEL: &str = "Cancel";
 pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
@@ -159,7 +174,7 @@ pub const CONFIRM_PACK: &str = "Confirm pack";
 pub const CREATE: &str = "Create instance";
 pub const CLOSE_TITLE: &str = "Close the launcher?";
 pub const CLOSE_WORK: &str = "Tasks are still running.";
-pub const CLOSE_PAUSED: &str = "The preparation is paused. Keep working in background resumes it.";
+pub const PAUSED_RESUMES: &str = "Paused preparations resume in background.";
 pub const CLOSE_WITH_GAME: &str =
     "Minecraft is open. Closing the launcher does not close the game.";
 pub const CLOSE_GAME_AND_WORK: &str =
@@ -184,6 +199,16 @@ pub fn instance_heading(config: impl Display) -> String {
 pub const IN_GAME: &str = "In game";
 pub const PREPARING: &str = "Preparing";
 pub const IDLE: &str = "No instances running";
+pub fn active(preparing: usize, games: usize) -> String {
+    let preparing = (preparing > 0).then(|| format!("{preparing} preparing"));
+    let games = (games > 0).then(|| format!("{games} in game"));
+    let counts: Vec<_> = preparing.into_iter().chain(games).collect();
+    counts.join(", ")
+}
+/// Names the instance that a message is about.
+pub fn about(name: &str, message: &str) -> String {
+    format!("{name}   ·   {message}")
+}
 pub const HOME: &str = "Home";
 pub const DISCOVER: &str = "Discover";
 pub const UNSUPPORTED: &str = "Unsupported";
@@ -351,7 +376,7 @@ pub const UNREACHABLE: &str = "Could not reach the catalog. Check your connectio
 pub const SEARCH_CANCELED: &str = "Search canceled.";
 pub const INTERRUPTED: &str = "Search interrupted. Retry.";
 pub const SAME_PLAY: &str = "This instance is already being prepared or played.";
-pub const OTHER_PLAY: &str = "Another game is being prepared or played.";
+pub const MEMORY_SHORT: &str = "Memory may run short with the other instances that are active.";
 pub const QUEUE_FULL: &str = "Too many tasks are waiting. Retry in a moment.";
 pub const CYCLIC_WORK: &str = "This work depends on itself.";
 pub const ACTION_DENIED: &str = "This client is not allowed to run this action.";

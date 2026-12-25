@@ -179,6 +179,9 @@ impl Launcher {
             return Ok(());
         }
         self.form.take_if(|form| form.item.is_some());
+        if self.stuck {
+            self.clear_message();
+        }
         if search {
             self.discover.by = Some(by.clone());
         }

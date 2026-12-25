@@ -252,7 +252,7 @@ impl Launcher {
         } else {
             let form = self.form.as_ref()?;
             let item = form.item.as_ref()?;
-            let off = form.stale || self.playing == Some(item.id);
+            let off = form.stale || self.in_use(item.id);
             (off, i18n::unsaved_text(&item.name))
         };
         let answer = |id: &'static str, label, answer, cx: &mut Context<Self>| {
@@ -288,7 +288,7 @@ impl Launcher {
         item: &Instance,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (used, changed) = (self.playing == Some(item.id), form.changed(cx));
+        let (used, changed) = (self.in_use(item.id), form.changed(cx));
         let off = form.saving || used;
         let section = || {
             v_flex()

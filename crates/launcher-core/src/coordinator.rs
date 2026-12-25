@@ -6,7 +6,7 @@ use crate::catalog::{Loader, Page, Query, Source, SourceError};
 use crate::config::{Configuration, Java, Overrides};
 use crate::i18n;
 use crate::java::Mismatch;
-use crate::jvm::{JvmSettings, Settings};
+use crate::jvm::{Crowd, JvmSettings, Settings};
 use crate::library::{Draft, Revision, Store, Target};
 use crate::play::{Games, Gate, Session};
 use crate::queue::{
@@ -201,7 +201,8 @@ pub enum Refusal {
     MissingProject,
     Cyclic,
     SamePlay,
-    OtherPlay,
+    /// Playing needs `Client::accept_memory` first.
+    Memory(Crowd),
     /// The instance is being prepared or played, so it cannot change.
     InUse,
     /// The change would reach the instance being prepared or played.
@@ -227,7 +228,7 @@ impl Refusal {
             Self::MissingProject => i18n::INSTANCE_MISSING,
             Self::Cyclic => i18n::CYCLIC_WORK,
             Self::SamePlay => i18n::SAME_PLAY,
-            Self::OtherPlay => i18n::OTHER_PLAY,
+            Self::Memory(_) => i18n::MEMORY_SHORT,
             Self::InUse => i18n::INSTANCE_IN_USE,
             Self::AccountInUse => i18n::ACCOUNT_IN_USE,
             Self::MissingAccount => i18n::ACCOUNT_MISSING,
@@ -295,8 +296,10 @@ struct Inner {
     projects: Box<dyn Projects>,
     store: Box<dyn Store>,
     games: Box<dyn Games>,
-    /// Only one game at a time.
-    playing: Mutex<Option<i64>>,
+    /// The instances being prepared or played, with the maximum memory of each.
+    playing: Mutex<Vec<(i64, u32)>>,
+    /// The user already accepted that memory may run short, in this process.
+    crowded: AtomicBool,
     queue: Queue<Value>,
     /// One slot of its own, so slow network work never delays a save.
     library: Queue<Value>,
@@ -340,6 +343,7 @@ impl Coordinator {
             store: Box::new(store),
             games: Box::new(games),
             playing: Mutex::default(),
+            crowded: AtomicBool::new(false),
             queue: lane(limits.running),
             library: lane(1),
             loaded: Mutex::default(),
@@ -357,7 +361,7 @@ impl Coordinator {
         self.0.board.activity()
     }
 
-    /// Refuses new work and cancels everything except library work and an open game.
+    /// Refuses new work and cancels everything except library work and open games.
     pub fn close(&self) {
         self.0.closing.store(true, Ordering::SeqCst);
         for task in self.0.board.active() {
@@ -417,7 +421,8 @@ impl Inner {
     }
 
     fn in_use(&self, instance: i64) -> bool {
-        *self.playing.lock().unwrap() == Some(instance)
+        let playing = self.playing.lock().unwrap();
+        playing.iter().any(|(id, _)| *id == instance)
     }
 
     fn attempt(&self) -> AttemptId {
@@ -536,25 +541,40 @@ impl Drop for Shown {
     }
 }
 
-struct Playing(Arc<Inner>);
+/// Keeps an instance in use until it is dropped.
+struct Playing {
+    inner: Arc<Inner>,
+    instance: i64,
+}
 
 impl Playing {
-    fn claim(inner: &Arc<Inner>, instance: i64) -> Result<Self, Refusal> {
+    fn claim(
+        inner: &Arc<Inner>,
+        instance: i64,
+        max_mib: u32,
+        accepted: bool,
+    ) -> Result<Self, Refusal> {
         let mut playing = inner.playing.lock().unwrap();
-        match *playing {
-            Some(id) if id == instance => Err(Refusal::SamePlay),
-            Some(_) => Err(Refusal::OtherPlay),
-            None => {
-                *playing = Some(instance);
-                Ok(Self(inner.clone()))
-            }
+        if playing.iter().any(|(id, _)| *id == instance) {
+            return Err(Refusal::SamePlay);
         }
+        let active: Vec<_> = playing.iter().map(|(_, max)| *max).collect();
+        let asks = !accepted && !active.is_empty();
+        if asks && let Some(crowd) = Crowd::check(&active, max_mib, inner.games.memory_mib()) {
+            return Err(Refusal::Memory(crowd));
+        }
+        playing.push((instance, max_mib));
+        Ok(Self {
+            inner: inner.clone(),
+            instance,
+        })
     }
 }
 
 impl Drop for Playing {
     fn drop(&mut self) {
-        *self.0.playing.lock().unwrap() = None;
+        let mut playing = self.inner.playing.lock().unwrap();
+        playing.retain(|(id, _)| *id != self.instance);
     }
 }
 
@@ -1144,6 +1164,25 @@ impl Client {
         self.play_with(target, Some(accepted), report)
     }
 
+    /// From now on this client plays even if memory may run short. The answer of the user lasts
+    /// as long as the process.
+    pub fn accept_memory(&self) -> Result<(), Refusal> {
+        self.admit(
+            |grants| grants.play,
+            || {
+                self.crowded().store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+    }
+
+    fn crowded(&self) -> &AtomicBool {
+        match self.access.owner {
+            true => &self.inner.crowded,
+            false => &self.access.crowded,
+        }
+    }
+
     fn play_with(
         &self,
         target: Target,
@@ -1164,14 +1203,16 @@ impl Client {
         report: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Result<TaskId, Refusal> {
         let instance = target.instance;
-        let playing = Playing::claim(&self.inner, instance)?;
-        let (name, defaults) = {
+        let (name, defaults, max_mib) = {
             let loaded = self.inner.loaded.lock().unwrap();
             let loaded = loaded.as_ref().ok_or(Refusal::MissingProject)?;
             let item = loaded.items.iter().find(|item| item.id == instance);
-            let name = item.ok_or(Refusal::MissingProject)?.name.clone();
-            (name, loaded.defaults.clone())
+            let item = item.ok_or(Refusal::MissingProject)?;
+            let memory = loaded.defaults.with(&item.config.overrides).memory;
+            (item.name.clone(), loaded.defaults.clone(), memory.max_mib)
         };
+        let accepts = self.crowded().load(Ordering::SeqCst);
+        let playing = Playing::claim(&self.inner, instance, max_mib, accepts)?;
         let attempt = self.inner.attempt();
         let gate = Arc::new(Gate::default());
         let setup = self.inner.board.start(
@@ -1344,10 +1385,16 @@ impl Client {
         self.inner.hold(task, Gate::resume, self.control(task))
     }
 
-    pub fn last_play(&self) -> Option<Play> {
+    /// The latest Play of each instance, in the order they started.
+    pub fn plays(&self) -> Vec<Play> {
         let rights = self.access.rights();
         let visible = |work: &Work| rights.grants.covers(work);
-        self.inner.board.last_play(visible)
+        self.inner.board.plays(visible)
+    }
+
+    /// The one that started last.
+    pub fn last_play(&self) -> Option<Play> {
+        self.plays().pop()
     }
 }
 
@@ -2317,15 +2364,8 @@ mod tests {
     }
 
     #[test]
-    fn only_one_game_at_a_time() {
-        let (open, wait) = std::sync::mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let (spy, coordinator, window) = scripted(Spy::default(), move |_, session| {
-            assert!(session.launch());
-            session.report(Progress::Running);
-            wait.lock().unwrap().recv().unwrap();
-            Ok(())
-        });
+    fn each_instance_opens_one_game() {
+        let (spy, coordinator, window, end) = open_games();
         let b_only = coordinator.client("test", only(&[2]));
         let denied = b_only.play(target(&window, 1), |_| {}).err();
         assert_eq!(denied, Some(Refusal::Denied));
@@ -2338,8 +2378,6 @@ mod tests {
         let before = window.tasks().len();
         let again = window.play(target(&window, 1), |_| {}).err();
         assert_eq!(again, Some(Refusal::SamePlay));
-        let other = b_only.play(target(&window, 2), |_| {}).err();
-        assert_eq!(other, Some(Refusal::OtherPlay));
         let edit = |client: &Client, target| client.edit_instance(target, draft("X")).err();
         assert_eq!(edit(&window, target(&window, 1)), Some(Refusal::InUse));
         assert_eq!(edit(&b_only, target(&window, 1)), Some(Refusal::Denied));
@@ -2354,13 +2392,171 @@ mod tests {
             .map(|n| window.check_version(&n.to_string(), Explicit).unwrap())
             .collect();
         checks.into_iter().for_each(|c| c.reply.wait().unwrap());
-        open.send(()).unwrap();
-        assert!(matches!(reports.iter().last(), Some(Progress::Finished)));
 
-        let (_, reports) = start(&b_only, target(&window, 2));
-        open.send(()).unwrap();
-        assert!(matches!(reports.iter().last(), Some(Progress::Finished)));
+        // B opens beside A, and each one ends on its own.
+        let (_, second) = start(&b_only, target(&window, 2));
+        assert!(matches!(second.recv(), Ok(Progress::Running)));
         assert_eq!(spy.ran().last().unwrap(), "resolve 2 false");
+        let order = |client: &Client| {
+            client
+                .plays()
+                .iter()
+                .map(|p| p.instance)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((order(&window), order(&b_only)), (vec![1, 2], vec![2]));
+        for id in [1, 2] {
+            let again = window.play(target(&window, id), |_| {}).err();
+            assert_eq!(again, Some(Refusal::SamePlay));
+        }
+        end(1, Err(Stop::Failed("exit 1".into())));
+        assert!(matches!(reports.iter().last(), Some(Progress::Failed(_))));
+        assert_eq!(b_only.last_play().unwrap().progress, Progress::Running);
+        assert!(coordinator.activity().game);
+        let (_, reports) = start(&window, target(&window, 1));
+        assert!(matches!(reports.recv(), Ok(Progress::Running)));
+        assert_eq!(order(&window), [2, 1]);
+        end(2, Ok(()));
+        assert!(matches!(second.iter().last(), Some(Progress::Finished)));
+        assert!(coordinator.activity().game);
+        end(1, Ok(()));
+        assert!(matches!(reports.iter().last(), Some(Progress::Finished)));
+        assert_eq!(coordinator.activity(), Activity::default());
+    }
+
+    type End = Box<dyn Fn(i64, Result<(), Stop>)>;
+
+    /// Games that stay open until told how to end.
+    fn open_games() -> (Spy, Coordinator, Client, End) {
+        let ends: Arc<Mutex<HashMap<i64, Result<(), Stop>>>> = Arc::default();
+        let told = ends.clone();
+        let (spy, coordinator, window) = scripted(Spy::default(), move |item, session| {
+            assert!(session.launch());
+            session.report(Progress::Running);
+            loop {
+                if let Some(end) = told.lock().unwrap().remove(&item.id) {
+                    return end;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        let end = move |id, result| drop(ends.lock().unwrap().insert(id, result));
+        (spy, coordinator, window, Box::new(end))
+    }
+
+    #[test]
+    fn preparations_are_canceled_paused_and_closed_apart() {
+        let (_, coordinator, window) = scripted(Spy::default(), |_, session| {
+            session.report(Progress::Preparing("Files", 0, 1));
+            while session.enter().is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(Stop::Canceled)
+        });
+        let begin = |id| {
+            let (task, reports) = start(&window, target(&window, id));
+            reports.recv().unwrap();
+            (task, reports)
+        };
+        let state = |id: TaskId| {
+            let tasks = plays(&window);
+            tasks.into_iter().find(|t| t.id == id).unwrap().state
+        };
+        let ((a, first), (b, second)) = (begin(1), begin(2));
+        assert!(window.pause(a));
+        eventually(|| state(a) == State::Paused);
+        assert_eq!(state(b), State::Running);
+        assert!(window.cancel(b));
+        assert_eq!(second.iter().last(), Some(Progress::Canceled));
+        assert_eq!((state(a), state(b)), (State::Paused, State::Canceled));
+
+        let (b, second) = begin(2);
+        coordinator.close();
+        eventually(|| coordinator.stopped());
+        for reports in [first, second] {
+            assert_eq!(reports.iter().last(), Some(Progress::Canceled));
+        }
+        assert_eq!((state(a), state(b)), (State::Canceled, State::Canceled));
+        eventually(|| window.inner.queue.usage() == (0, 0));
+    }
+
+    /// The PC has this much memory.
+    struct Small(Scripted, u32);
+
+    impl Games for Small {
+        fn play(&self, item: &Instance, jvm: &JvmSettings, session: &Session) -> Result<(), Stop> {
+            self.0.play(item, jvm, session)
+        }
+        fn memory_mib(&self) -> Option<u32> {
+            Some(self.1)
+        }
+    }
+
+    #[test]
+    fn short_memory_asks_until_it_is_accepted() {
+        let game = |pc| {
+            let script = |_: &Instance, session: &Session| {
+                session.report(Progress::Preparing("Files", 0, 1));
+                while session.enter().is_some() {}
+                Err(Stop::Canceled)
+            };
+            let spy = Spy::default();
+            library(&spy);
+            let coordinator = Coordinator::new(
+                spy.clone(),
+                spy.clone(),
+                spy.clone(),
+                spy.clone(),
+                Small(Scripted(Box::new(script)), pc),
+                LIMITS,
+                Box::new(|job| drop(std::thread::spawn(job))),
+            );
+            let owner = coordinator.owner("window");
+            owner.load_library().unwrap().reply.wait().unwrap();
+            (coordinator, owner)
+        };
+        let max = JvmSettings::default().memory.max_mib;
+        let enough = 4096 + 2 * max;
+        let (_, owner) = game(enough);
+        let (_a, _b) = (
+            start(&owner, target(&owner, 1)),
+            start(&owner, target(&owner, 2)),
+        );
+
+        let (coordinator, owner) = game(enough - 1);
+        let client = coordinator.client("test", only(&[2]));
+        // One alone never asks.
+        let (a, first) = start(&owner, target(&owner, 1));
+        let asked = Refusal::Memory(Crowd {
+            active: 1,
+            new_mib: max,
+            all_mib: 2 * max,
+            pc_mib: enough - 1,
+        });
+        let before = owner.tasks().len();
+        for by in [&owner, &client] {
+            let play = by.play(target(&owner, 2), |_| {}).err();
+            assert_eq!(play, Some(asked));
+        }
+        assert_eq!((owner.tasks().len(), owner.plays().len()), (before, 1));
+
+        // Each one answers for itself, and the answer stays.
+        client.accept_memory().unwrap();
+        let (b, second) = start(&client, target(&owner, 2));
+        owner.cancel(a);
+        assert_eq!(first.iter().last(), Some(Progress::Canceled));
+        let again = owner.play(target(&owner, 1), |_| {}).err();
+        assert_eq!(again, Some(asked));
+        owner.cancel(b);
+        assert_eq!(second.iter().last(), Some(Progress::Canceled));
+        let window = coordinator.owner("another window");
+        window.accept_memory().unwrap();
+        let (_, _first) = start(&owner, target(&owner, 1));
+        let (_, _second) = start(&owner, target(&owner, 2));
+        let none = coordinator.client("none", Grants::default());
+        assert_eq!(none.accept_memory(), Err(Refusal::Denied));
+        coordinator.close();
+        eventually(|| coordinator.stopped());
     }
 
     #[test]
@@ -2436,8 +2632,8 @@ mod tests {
         step.send(()).unwrap();
         eventually(|| state() == State::Paused);
         assert_eq!(window.inner.queue.usage(), (0, 0));
-        let again = window.play(target(&window, 2), |_| {}).err();
-        assert_eq!(again, Some(Refusal::OtherPlay));
+        let again = window.play(target(&window, 1), |_| {}).err();
+        assert_eq!(again, Some(Refusal::SamePlay));
         assert!(coordinator.activity().other);
         assert!(!other.resume(task) && window.resume(task));
         assert_eq!(state(), State::Running);
@@ -2627,6 +2823,36 @@ mod tests {
         assert_eq!((peak(&usage.all), peak(&usage.play)), (4, 3));
         let jobs = window.inner.queue.usage();
         assert_eq!(jobs, (0, 0));
+    }
+
+    #[test]
+    fn several_plays_stay_within_the_shared_limit() {
+        let usage = Usage::default();
+        let game = usage.clone();
+        let (_, _, window) = scripted(usage.clone(), move |_, session| {
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        for _ in 0..50 {
+                            let _slot = session.enter().unwrap();
+                            game.work(true);
+                        }
+                    });
+                }
+            });
+            Ok(())
+        });
+        let plays = [1, 2, 3].map(|id| start(&window, target(&window, id)));
+        let checks: Vec<_> = (0..50)
+            .map(|n| window.check_version(&n.to_string(), Automatic).unwrap())
+            .collect();
+        checks.into_iter().for_each(|c| c.reply.wait().unwrap());
+        for (_, reports) in plays {
+            assert_eq!(reports.iter().last(), Some(Progress::Finished));
+        }
+        let peak = |c: &[AtomicUsize; 2]| c[1].load(Ordering::SeqCst);
+        assert_eq!((peak(&usage.all), peak(&usage.play)), (4, 3));
+        assert_eq!(window.inner.queue.usage(), (0, 0));
     }
 
     #[test]

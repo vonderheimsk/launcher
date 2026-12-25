@@ -111,7 +111,7 @@ impl Task {
     }
 }
 
-/// The latest Play, kept after it ends.
+/// The latest Play of an instance, kept after it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Play {
     pub attempt: AttemptId,
@@ -154,7 +154,8 @@ struct Entries {
     last: u64,
     list: Vec<Entry>,
     ended: VecDeque<TaskId>,
-    session: Option<Session>,
+    /// One per instance, in the order they started.
+    sessions: Vec<Session>,
     changes: u64,
     waiting: Vec<Waker>,
 }
@@ -218,7 +219,7 @@ impl Board {
     ) -> Poll<()> {
         let mut entries = self.0.lock().unwrap();
         let tasks = entries.list.iter().filter(|e| visible(&e.task.work));
-        let session = entries.session.iter().filter(|s| visible(&s.work));
+        let session = entries.sessions.iter().filter(|s| visible(&s.work));
         let last = tasks
             .map(|e| e.changed)
             .chain(session.map(|s| s.changed))
@@ -245,24 +246,26 @@ impl Board {
     pub(crate) fn play(&self, client: ClientId, play: Play, work: Work, gate: Arc<Gate>) {
         let mut entries = self.0.lock().unwrap();
         entries.changes += 1;
-        entries.session = Some(Session {
+        let changed = entries.changes;
+        let instance = play.instance;
+        entries.sessions.retain(|s| s.play.instance != instance);
+        entries.sessions.push(Session {
             client,
             play,
             work,
             gate,
-            changed: entries.changes,
+            changed,
         });
         wake(entries);
     }
 
-    /// Ignored once another Play has started.
+    /// Ignored once another Play of the instance has started.
     pub(crate) fn play_progress(&self, attempt: AttemptId, progress: Progress) {
         let mut guard = self.0.lock().unwrap();
         let entries = &mut *guard;
-        let Some(session) = &mut entries.session else {
-            return;
-        };
-        if session.play.attempt == attempt && session.play.active() {
+        let mut sessions = entries.sessions.iter_mut();
+        let session = sessions.find(|s| s.play.attempt == attempt && s.play.active());
+        if let Some(session) = session {
             entries.changes += 1;
             session.changed = entries.changes;
             session.play.progress = progress;
@@ -270,28 +273,31 @@ impl Board {
         }
     }
 
-    pub(crate) fn last_play(&self, visible: impl Fn(&Work) -> bool) -> Option<Play> {
+    pub(crate) fn plays(&self, visible: impl Fn(&Work) -> bool) -> Vec<Play> {
         let entries = self.0.lock().unwrap();
-        let session = entries.session.as_ref()?;
-        visible(&session.work).then(|| session.play.clone())
+        let sessions = entries.sessions.iter().filter(|s| visible(&s.work));
+        sessions.map(|s| s.play.clone()).collect()
     }
 
-    /// Requests of the current Play that only wait for a server.
+    /// Requests of every Play that only wait for a server.
     pub(crate) fn play_waits(&self) -> usize {
         let entries = self.0.lock().unwrap();
-        entries.session.as_ref().map_or(0, |s| s.gate.waits())
+        entries.sessions.iter().map(|s| s.gate.waits()).sum()
     }
 
     pub(crate) fn activity(&self) -> Activity {
         let entries = self.0.lock().unwrap();
-        let session = entries.session.as_ref().filter(|s| s.play.active());
-        let game = session.filter(|s| s.gate.launched());
+        let sessions = entries.sessions.iter();
+        let games: Vec<_> = sessions
+            .filter(|s| s.play.active() && s.gate.launched())
+            .map(|s| s.play.task)
+            .collect();
         let mut activity = Activity {
-            game: game.is_some(),
+            game: !games.is_empty(),
             ..Activity::default()
         };
         for task in entries.list.iter().map(|e| &e.task) {
-            if !task.state.active() || game.is_some_and(|s| s.play.task == task.id) {
+            if !task.state.active() || games.contains(&task.id) {
                 continue;
             }
             if task.work.library() {
@@ -318,12 +324,10 @@ impl Board {
     /// still in a queue. A preparation ends when its thread returns.
     pub(crate) fn revoke(&self, client: ClientId, covers: impl Fn(&Work) -> bool) -> Vec<TaskId> {
         let entries = self.0.lock().unwrap();
-        if let Some(session) = &entries.session
-            && session.client == client
-            && session.play.active()
-            && !covers(&session.work)
-        {
-            session.gate.revoke();
+        for session in &entries.sessions {
+            if session.client == client && session.play.active() && !covers(&session.work) {
+                session.gate.revoke();
+            }
         }
         let queued = |e: &&Entry| {
             e.task.client == client

@@ -10,8 +10,8 @@ pub(super) struct Host {
     signal: Option<Signal>,
     window: Option<(AnyWindowHandle, WeakEntity<Launcher>)>,
     opening: bool,
-    /// The last Play a window showed.
-    seen: Option<Play>,
+    /// The Plays that a window showed.
+    seen: Vec<Play>,
 }
 
 impl Global for Host {}
@@ -46,7 +46,7 @@ pub(super) fn run(coordinator: Coordinator, signal: Option<Signal>, cx: &mut App
         signal,
         window: None,
         opening: false,
-        seen: None,
+        seen: vec![],
     });
     listen(cx);
     cx.on_window_closed(|cx, _| {
@@ -121,9 +121,12 @@ fn next(client: &Client, cx: &mut App) -> Next {
     if host.window.is_some() || host.opening {
         return Next::Stop;
     }
-    let play = client.last_play();
     let speaks = |play: &Play| matches!(play.progress, Progress::Failed(_) | Progress::AskJava(_));
-    if play != host.seen && play.as_ref().is_some_and(speaks) {
+    let plays = client.plays();
+    if plays
+        .iter()
+        .any(|play| speaks(play) && !host.seen.contains(play))
+    {
         open(cx);
         return Next::Stop;
     }
@@ -248,11 +251,11 @@ impl Launcher {
         if self.wanted {
             self.stay(window, cx);
         } else if self.closing.is_some() {
-            // Nobody could resume it without a window.
-            if let Some(play) = &self.play {
+            // Nobody could resume them without a window.
+            for play in self.active() {
                 self.client.resume(play.task);
             }
-            cx.global_mut::<Host>().seen = self.play.clone();
+            cx.global_mut::<Host>().seen = self.plays.clone();
             window.remove_window();
         }
         true
@@ -276,14 +279,15 @@ impl Launcher {
                 Some(i18n::CANCEL_OTHER_AND_CLOSE),
             ),
             _ => (
-                if self.held.is_some() {
-                    i18n::CLOSE_PAUSED
-                } else {
-                    i18n::CLOSE_WORK
-                },
+                i18n::CLOSE_WORK,
                 i18n::KEEP_WORKING,
                 Some(i18n::CANCEL_AND_CLOSE),
             ),
+        };
+        let paused = self.active().any(|play| self.hold(play.task).is_some());
+        let text = match paused {
+            true => format!("{text} {}", i18n::PAUSED_RESUMES),
+            false => text.into(),
         };
         let panel = v_flex();
         let panel = match closing {

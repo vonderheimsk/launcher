@@ -280,11 +280,11 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         app.sync();
         let (client, item) = (app.client.clone(), app.items[0].clone());
         app.start(&client, &item, cx).unwrap();
-        assert!(app.job.is_some() && app.playing == Some(1));
+        assert!(app.job.is_some() && app.in_use(1));
     });
     until(window, view, cx, |app| app.job.is_none()).await;
     view.read_with(cx, |app, _| {
-        assert!(app.job.is_none() && app.playing.is_none() && app.error);
+        assert!(app.job.is_none() && app.active().next().is_none() && app.error);
         assert_eq!(app.message, i18n::UNSUPPORTED_CONFIG);
     });
 
@@ -377,7 +377,7 @@ fn keyboard_and_retry_guards() {
         };
         let window = cx.open_window(options, move |window, cx| {
             let shared = coordinator(Gate::default(), Err("no library".into()));
-            let view = cx.new(|cx| Launcher::new(shared, None, window, cx));
+            let view = cx.new(|cx| Launcher::new(shared, vec![], window, cx));
             assert!(matches!(view.read(cx).library, LibraryState::Loading));
             *created.borrow_mut() = Some(view.clone());
             cx.new(|cx| Root::new(view, window, cx))

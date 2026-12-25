@@ -18,13 +18,6 @@ pub(super) fn art(item: &Instance) -> Div {
 
 impl Launcher {
     pub(super) fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = if self.running {
-            i18n::IN_GAME
-        } else if self.job.is_some() {
-            self.held.unwrap_or(i18n::PREPARING)
-        } else {
-            i18n::IDLE
-        };
         h_flex()
             .h(px(58.))
             .flex_shrink_0()
@@ -72,7 +65,7 @@ impl Launcher {
                             .rounded_full()
                             .bg(rgb(if self.job.is_some() { MINT } else { MUTED })),
                     )
-                    .child(muted(status)),
+                    .child(muted(self.status())),
             )
             .when(self.ready(), |row| {
                 let default = self.accounts.list.as_ref().and_then(|list| list.default());
@@ -165,28 +158,27 @@ impl Launcher {
         id: &'static str,
         cx: &mut Context<Self>,
     ) -> Button {
-        let busy = self.job.is_some();
-        let active = self.playing == Some(item.id);
+        let play = self.active_play(item.id);
         let launch = item.clone();
         let label = if !item.config.playable() {
             i18n::UNSUPPORTED
-        } else if active {
-            if self.running {
-                i18n::IN_GAME
-            } else {
-                self.held.unwrap_or(i18n::PREPARING_ACTION)
+        } else if let Some(play) = play {
+            match play.progress {
+                Progress::Running => i18n::IN_GAME,
+                _ => self.hold(play.task).unwrap_or(i18n::PREPARING_ACTION),
             }
         } else {
             i18n::PLAY
         };
         Button::new((id, item.id as usize))
             .primary()
-            .disabled(busy || !item.config.playable() || self.unsaved(item.id, cx))
+            .disabled(play.is_some() || !item.config.playable() || self.unsaved(item.id, cx))
             .child(icon("\u{e768}").text_size(px(13.)))
             .child(label)
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .on_click(cx.listener(move |app, _, window, cx| {
                 let client = app.client.clone();
                 let _ = app.start(&client, &launch, cx);
+                app.focus_question(window, cx);
             }))
     }
 
@@ -270,7 +262,6 @@ impl Launcher {
                 i.name.to_lowercase().contains(&query) || i.player.to_lowercase().contains(&query)
             })
             .collect();
-        let busy = self.job.is_some();
         h_flex()
             .flex_1()
             .min_h_0()
@@ -296,7 +287,6 @@ impl Launcher {
                             .child(
                                 Button::new("add")
                                     .primary()
-                                    .disabled(busy)
                                     .child(icon("\u{e710}"))
                                     .child(i18n::NEW_INSTANCE)
                                     .on_click(cx.listener(|app, _, w, cx| {

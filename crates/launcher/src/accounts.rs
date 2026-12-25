@@ -174,8 +174,8 @@ impl Launcher {
     }
 
     fn reaches_game(&self, accounts: &Accounts, change: &AccountChange) -> bool {
-        let playing = self.playing;
-        playing.is_some_and(|id| accounts.affected(change).contains(&id))
+        let affected = accounts.affected(change);
+        affected.into_iter().any(|id| self.in_use(id))
     }
 
     pub(super) fn ask_account(

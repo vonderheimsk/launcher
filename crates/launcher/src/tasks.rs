@@ -285,7 +285,7 @@ impl Launcher {
             | Work::ChangeAccount(_)
             | Work::EditSettings => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
-                self.job.is_none()
+                !self.in_use(*instance)
                     && self.form.as_ref().is_none_or(|form| form.item.is_some())
                     && !self.unsaved(*instance, cx)
                     && self
@@ -320,7 +320,9 @@ impl Launcher {
             }
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
                 let item = self.items.iter().find(|i| i.id == instance).cloned();
-                self.start(by, &item.ok_or(Refusal::MissingProject)?, cx)
+                self.start(by, &item.ok_or(Refusal::MissingProject)?, cx)?;
+                self.focus_question(window, cx);
+                Ok(())
             }
             Work::CreateInstance
             | Work::EditInstance(_)

@@ -87,15 +87,6 @@ pub(super) enum List {
     Ready(Vec<String>),
 }
 
-/// A Play that waits for the user to accept its Java.
-pub(super) struct Question {
-    by: Client,
-    instance: i64,
-    mismatch: Mismatch,
-    /// The dialog already took the focus.
-    focused: bool,
-}
-
 impl Launcher {
     pub(super) fn fill_java(
         &mut self,
@@ -342,82 +333,5 @@ impl Launcher {
             })
         };
         row.child(button.dropdown_menu(menu))
-    }
-
-    pub(super) fn asks_java(&self) -> bool {
-        self.java_question.is_some()
-    }
-
-    /// Only whoever started the Play here is asked. For the others it is a message.
-    pub(super) fn ask_java(&mut self, play: &Play, mismatch: Mismatch) {
-        let started = self.started.take().filter(|(task, _)| *task == play.task);
-        match started {
-            Some((_, by)) => {
-                self.message.clear();
-                self.java_question = Some(Question {
-                    by,
-                    instance: play.instance,
-                    mismatch,
-                    focused: false,
-                });
-            }
-            None => self.message = mismatch.message(),
-        }
-    }
-
-    pub(super) fn focus_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let question = self.java_question.as_mut();
-        if let Some(question) = question.filter(|question| !question.focused) {
-            question.focused = true;
-            self.close_focus.focus(window, cx);
-        }
-    }
-
-    pub(super) fn answer_java(
-        &mut self,
-        by: &Client,
-        yes: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Done {
-        let question = self.java_question.as_ref().ok_or(Refusal::Unavailable)?;
-        if !by.owner() && by.id() != question.by.id() {
-            return Err(Refusal::FormInUse);
-        }
-        let (instance, mismatch) = (question.instance, question.mismatch);
-        if yes && !by.has(Permission::Instance(instance)) {
-            return Err(Refusal::Denied);
-        }
-        self.java_question = None;
-        self.focus.focus(window, cx);
-        if yes {
-            let item = self.item(instance).ok_or(Refusal::MissingProject)?;
-            self.start_with(by, &item, Some(mismatch), cx)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn java_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let question = self.java_question.as_ref()?;
-        let item = self.item(question.instance);
-        let name = item.map_or(String::new(), |item| item.name);
-        let Mismatch { needed, found } = question.mismatch;
-        let answer = |id: &'static str, label, yes, cx: &mut Context<Self>| {
-            let action = WindowAction::AnswerJava(yes);
-            Button::new(id)
-                .label(label)
-                .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
-        };
-        let text = i18n::java_question(&name, needed, found);
-        let content = v_flex()
-            .child(heading(i18n::JAVA_TITLE))
-            .child(div().text_color(rgb(MUTED)).child(text))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(answer("java-play", i18n::PLAY_ANYWAY, true, cx).primary())
-                    .child(answer("java-cancel", i18n::CANCEL, false, cx)),
-            );
-        Some(self.dialog(content))
     }
 }

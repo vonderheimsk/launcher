@@ -67,7 +67,7 @@ impl Launcher {
         let asked = self.leaving.is_some() && !matches!(action, AnswerLeave(_));
         let asked = asked
             || self.accounts.asking() && !matches!(action, AnswerAccount(_) | SetAccountName(_))
-            || self.asks_java() && !matches!(action, AnswerJava(_));
+            || self.asks() && !matches!(action, AnswerJava(_) | AnswerMemory(_));
         if !frame && (self.closing.is_some() || asked) {
             return Err(Refusal::Unavailable);
         }
@@ -100,7 +100,8 @@ impl Launcher {
             ReloadSettings => return self.drop_settings(by, true, window, cx),
             DiscardSettings => return self.drop_settings(by, false, window, cx),
             AnswerLeave(answer) => return self.answer_leave(by, answer, window, cx),
-            AnswerJava(yes) => return self.answer_java(by, yes, window, cx),
+            AnswerJava(yes) => return self.answer_play(by, false, yes, window, cx),
+            AnswerMemory(yes) => return self.answer_play(by, true, yes, window, cx),
             Show(view) => return self.show_view(by, view, window, cx),
             SetAccountName(text) => return self.set_account_name(by, text, window, cx),
             AskAccount(about) => return self.ask_account(by, about, window, cx),
@@ -200,7 +201,7 @@ impl Launcher {
     ) -> Done {
         self.guard_form(by, cx)?;
         let saving = self.form.as_ref().is_some_and(|form| form.saving);
-        if saving || id.is_none() && self.job.is_some() || !self.ready() {
+        if saving || !self.ready() {
             return Err(Refusal::Unavailable);
         }
         let item = match id {
@@ -233,10 +234,11 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        let playing = self.playing;
+        let shown = self.form.as_ref().and_then(|form| form.item.as_ref());
+        let used = shown.is_some_and(|item| self.in_use(item.id));
         let form = self.form_for(by, cx)?;
-        if let Some(item) = &form.item {
-            if playing == Some(item.id) {
+        if form.item.is_some() {
+            if used {
                 return Err(Refusal::InUse);
             }
             form.release(cx);

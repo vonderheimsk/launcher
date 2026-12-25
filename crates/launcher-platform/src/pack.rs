@@ -1,5 +1,5 @@
 //! Every executable input is pinned to the reviewed plan.
-use crate::download::{FileSpec, Installer};
+use crate::download::{FileSpec, Installer, Writer};
 use anyhow::{Context, Result, ensure};
 use launcher_core::i18n;
 use serde::Deserialize;
@@ -91,12 +91,36 @@ fn publish(dir: &Path, files: &[(PathBuf, FileSpec)]) -> Result<()> {
     Ok(())
 }
 
-fn install_loader(root: &Path, base: &Path, java: &Path, install: &Installer) -> Result<()> {
+fn installer(root: &Path, install: &Installer) -> Result<PathBuf> {
     let jar = root.join("installers/neoforge-21.1.172-installer.jar");
     install.batch(i18n::NEOFORGE_INSTALLER,&[(jar.clone(),FileSpec{
         url:"https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.172/neoforge-21.1.172-installer.jar".into(),
         hash:"73e00b7131d35fd3e3352884a64527b156cdaad1".into(),size:6922832
     })])?;
+    Ok(jar)
+}
+
+/// Runs `setup` unless another instance finished it first. The others wait for the writer.
+fn once(
+    base: &Path,
+    ready: &Path,
+    install: &Installer,
+    setup: impl FnOnce() -> Result<()>,
+) -> Result<Writer> {
+    let writer = install.exclusive(base)?;
+    if !ready.is_file() {
+        setup()?;
+    }
+    Ok(writer)
+}
+
+fn install_loader(
+    root: &Path,
+    base: &Path,
+    java: &Path,
+    jar: &Path,
+    install: &Installer,
+) -> Result<()> {
     let version = base.join("versions/1.21.1");
     fs::create_dir_all(&version)?;
     fs::copy(
@@ -149,8 +173,12 @@ pub(super) fn prepare(
     install.batch(i18n::PACK_FILES, &files)?;
     let base = root.join("neoforge-21.1.172");
     let ready = base.join("ready");
+    let mut writer = None;
     if !ready.is_file() {
-        install_loader(root, &base, &java()?, install)?;
+        // Before the writer, because these can be paused.
+        let (java, jar) = (java()?, installer(root, install)?);
+        let setup = || install_loader(root, &base, &java, &jar, install);
+        writer = Some(once(&base, &ready, install, setup)?);
     }
     let result = configure(&base, jars, cmd);
     if result.is_err() && ready.is_file() {
@@ -158,6 +186,7 @@ pub(super) fn prepare(
     }
     let profile = result?;
     fs::write(ready, b"21.1.172")?;
+    drop(writer);
     install.step()?;
     publish(dir, &files)?;
     Ok(profile)
@@ -199,6 +228,13 @@ fn configure(base: &Path, jars: &mut Vec<PathBuf>, cmd: &mut Command) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::tests::{folder, player, state, until};
+    use launcher_core::tasks::State;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+
     #[test]
     #[ignore = "Requires a disposable M1 cache in M3_TEST_ROOT and downloads NeoForge and mods"]
     fn reference_pack() -> Result<()> {
@@ -228,6 +264,62 @@ mod tests {
             .status()?;
         assert!(status.success());
         Ok(())
+    }
+
+    /// More instances than slots. The first setup fails, and the next one replaces it.
+    #[test]
+    fn one_instance_installs_the_loader_for_the_others() {
+        let root = folder("loader");
+        let (base, ready) = (root.join("loader"), root.join("ready"));
+        let open = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (hold, count, mark) = (open.clone(), runs.clone(), ready.clone());
+        let client = player(&root, 6, move |session| {
+            let install = Installer::for_play(session, &|_| {});
+            install.enter()?;
+            let writer = once(&base, &mark, &install, || {
+                let run = count.fetch_add(1, SeqCst);
+                until(|| hold.load(SeqCst) || session.cancel().stopped());
+                install.check()?;
+                ensure!(run > 0, "broken");
+                Ok(fs::write(&mark, b"")?)
+            })?;
+            drop(writer);
+            install.batch("Files", &[])?;
+            install.launch()?;
+            Ok(())
+        });
+        let items = client.library().unwrap();
+        let play = |item: &launcher_core::Instance| client.play(item.target(), |_| {}).unwrap();
+        let tasks: Vec<_> = items.iter().map(play).collect();
+        until(|| runs.load(SeqCst) == 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Those that wait hold no slot, so they pause and cancel at once.
+        let first = {
+            let plays = client.plays();
+            let paused = |play: &launcher_core::tasks::Play| {
+                assert!(client.pause(play.task));
+                let paused = state(&client, play.task) == State::Paused;
+                assert!(client.resume(play.task));
+                paused
+            };
+            let running: Vec<_> = plays.iter().filter(|play| !paused(play)).collect();
+            assert_eq!(running.len(), 1);
+            running[0].task
+        };
+        let canceled = *tasks.iter().find(|task| **task != first).unwrap();
+        assert!(client.cancel(canceled));
+        until(|| state(&client, canceled) == State::Canceled);
+        assert_eq!(runs.load(SeqCst), 1);
+
+        open.store(true, SeqCst);
+        until(|| client.plays().iter().all(|play| !play.active()));
+        assert_eq!(runs.load(SeqCst), 2);
+        assert_eq!(state(&client, first), State::Failed("broken".into()));
+        let done = |task: &&_| state(&client, **task) == State::Succeeded;
+        assert_eq!(tasks.iter().filter(done).count(), 4);
+        drop(client);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
