@@ -121,7 +121,10 @@ fn next(client: &Client, cx: &mut App) -> Next {
     if host.window.is_some() || host.opening {
         return Next::Stop;
     }
-    let speaks = |play: &Play| matches!(play.progress, Progress::Failed(_) | Progress::AskJava(_));
+    let speaks = |play: &Play| {
+        let stopped = matches!(play.progress, Progress::Failed(_) | Progress::AskJava(_));
+        stopped || play.unrecorded.is_some() && !play.active()
+    };
     let plays = client.plays();
     if plays
         .iter()

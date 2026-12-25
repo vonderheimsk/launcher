@@ -279,6 +279,10 @@ impl Games for MinecraftGames {
     fn memory_mib(&self) -> Option<u32> {
         crate::memory::total_mib()
     }
+
+    fn awake(&self) -> std::time::Duration {
+        crate::clock::awake()
+    }
 }
 
 fn launch(root: &Path, item: &Instance, jvm: &JvmSettings, install: &Installer) -> Result<()> {
@@ -288,6 +292,7 @@ fn launch(root: &Path, item: &Instance, jvm: &JvmSettings, install: &Installer) 
     install.leave();
     install.running();
     let status = child.wait()?;
+    install.exited(status);
     ensure!(status.success(), i18n::game_exit(status, item.id));
     Ok(())
 }

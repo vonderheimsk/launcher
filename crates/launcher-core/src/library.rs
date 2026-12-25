@@ -4,6 +4,7 @@ use crate::{
     config::Configuration,
     jvm::JvmSettings,
     queue::Stop,
+    runs::Run,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -65,7 +66,8 @@ impl Instance {
     }
 }
 
-/// Protected data. The coordinator authorizes every call and makes one at a time.
+/// Protected data. The coordinator authorizes every call and makes one at a time, except for
+/// `save_run`, which comes from the games.
 pub trait Store: Send + Sync {
     /// `None` reads everything, selected instance first. IDs read only those rows.
     fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String>;
@@ -83,4 +85,8 @@ pub trait Store: Send + Sync {
     fn change_accounts(&self, change: &AccountChange) -> Result<(Vec<Instance>, Roster), String>;
     fn defaults(&self) -> Result<JvmSettings, String>;
     fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String>;
+    /// Of every instance, in the order they were recorded.
+    fn runs(&self) -> Result<Vec<Run>, String>;
+    /// Adds a run without a number, or updates it. Returns its number.
+    fn save_run(&self, run: &Run) -> Result<i64, String>;
 }

@@ -10,6 +10,7 @@ use launcher_core::{
     jvm::JvmSettings,
     library::{Contents, Revision, Store, Target},
     play::{Games, Session},
+    runs::Run,
     tasks::Task,
 };
 use std::{
@@ -175,6 +176,12 @@ impl Store for Counted {
     }
     fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
         self.count().edit_defaults(values)
+    }
+    fn runs(&self) -> Result<Vec<Run>, String> {
+        self.count().runs()
+    }
+    fn save_run(&self, run: &Run) -> Result<i64, String> {
+        self.0.save_run(run)
     }
 }
 

@@ -129,6 +129,8 @@ pub struct Play {
     pub instance: i64,
     pub task: TaskId,
     pub progress: Progress,
+    /// Why the end of the game could not be recorded.
+    pub unrecorded: Option<String>,
 }
 
 impl Play {
@@ -268,6 +270,15 @@ impl Board {
             changed,
         });
         wake(entries);
+    }
+
+    /// Shown with the last progress, which comes right after.
+    pub(crate) fn play_unrecorded(&self, attempt: AttemptId, reason: String) {
+        let mut entries = self.0.lock().unwrap();
+        let mut sessions = entries.sessions.iter_mut();
+        if let Some(session) = sessions.find(|s| s.play.attempt == attempt) {
+            session.play.unrecorded = Some(reason);
+        }
     }
 
     /// Ignored once another Play of the instance has started.

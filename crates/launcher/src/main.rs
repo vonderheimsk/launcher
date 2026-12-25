@@ -255,6 +255,23 @@ impl Launcher {
             }
         })
         .detach();
+        // The time since the last play is part of the instance screen.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = Duration::from_secs(60);
+                cx.background_executor().timer(wait).await;
+                let shown = this.update(cx, |app, cx| {
+                    let form = app.form.as_ref();
+                    if form.is_some_and(|form| form.item.is_some()) {
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         if app.client.library().is_some() {
             app.library_loaded(window, cx);
         } else {

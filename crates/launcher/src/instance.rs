@@ -318,7 +318,8 @@ impl Launcher {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(item.name.clone()),
                     )
-                    .child(muted(i18n::instance_heading(item.config.label()))),
+                    .child(muted(i18n::instance_heading(item.config.label())))
+                    .child(muted(self.played(item.id))),
             )
             .child(
                 self.play_button(item, "start", cx)

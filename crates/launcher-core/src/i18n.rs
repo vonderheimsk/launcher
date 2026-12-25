@@ -25,6 +25,29 @@ mod tests {
     }
 
     #[test]
+    fn english_play_times() {
+        let hour = 3600;
+        for (ago, total, expected) in [
+            (-hour, 0, "Played just now  ·  less than 1 min in total"),
+            (59, 60, "Played just now  ·  1 min in total"),
+            (60, 59 * 60 + 59, "Played 1 minute ago  ·  59 min in total"),
+            (2 * hour, hour, "Played 2 hours ago  ·  1 h in total"),
+            (
+                24 * hour,
+                9 * hour + 65,
+                "Played 1 day ago  ·  9 h 1 min in total",
+            ),
+            (
+                90 * hour,
+                38 * hour + 600,
+                "Played 3 days ago  ·  38 h in total",
+            ),
+        ] {
+            assert_eq!(played(ago, total), expected);
+        }
+    }
+
+    #[test]
     fn english_messages_preserve_values() {
         assert_eq!(progress(ASSETS, 3, 12), "Assets   ·   3 of 12");
         assert_eq!(

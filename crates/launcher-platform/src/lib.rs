@@ -1,4 +1,5 @@
 pub mod catalog;
+mod clock;
 mod download;
 mod endpoints;
 mod folders;
@@ -22,6 +23,7 @@ use launcher_core::{
     library::{Contents, Draft, Store, Target},
     nickname,
     queue::Stop,
+    runs::Run,
 };
 use rusqlite::{Connection, params};
 use shell::{Explorer, Shell};
@@ -166,6 +168,14 @@ impl Library {
 
     pub fn edit_defaults(&self, values: &JvmSettings) -> Result<()> {
         schema::edit_defaults(&self.db, values)
+    }
+
+    pub fn runs(&self) -> Result<Vec<Run>> {
+        schema::runs(&self.db)
+    }
+
+    pub fn save_run(&self, run: &Run) -> Result<i64> {
+        schema::save_run(&self.db, run)
     }
 
     /// Returns everything as it is after the change.
@@ -348,6 +358,14 @@ impl Store for LibraryStore {
 
     fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
         self.with(|library| library.edit_defaults(values).map_err(text))
+    }
+
+    fn runs(&self) -> Result<Vec<Run>, String> {
+        self.with(|library| library.runs().map_err(text))
+    }
+
+    fn save_run(&self, run: &Run) -> Result<i64, String> {
+        self.with(|library| library.save_run(run).map_err(text))
     }
 }
 

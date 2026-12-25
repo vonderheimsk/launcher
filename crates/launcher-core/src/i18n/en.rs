@@ -197,6 +197,31 @@ pub fn instance_heading(config: impl Display) -> String {
 }
 
 pub const IN_GAME: &str = "In game";
+pub const NEVER_PLAYED: &str = "No play recorded yet";
+/// `ago` is in seconds. A date in the future counts as now.
+pub fn played(ago: i64, total: i64) -> String {
+    let count = |n: i64, unit: &str| match n {
+        1 => format!("1 {unit} ago"),
+        _ => format!("{n} {unit}s ago"),
+    };
+    let ago = match ago {
+        ..60 => "just now".into(),
+        60..3600 => count(ago / 60, "minute"),
+        3600..86400 => count(ago / 3600, "hour"),
+        _ => count(ago / 86400, "day"),
+    };
+    let (hours, minutes) = (total / 3600, total / 60 % 60);
+    let total = match (hours, minutes) {
+        (0, 0) => "less than 1 min".into(),
+        (0, _) => format!("{minutes} min"),
+        (1..10, 1..) => format!("{hours} h {minutes} min"),
+        _ => format!("{hours} h"),
+    };
+    format!("Played {ago}  ·  {total} in total")
+}
+pub fn unrecorded(reason: &str) -> String {
+    format!("Could not record when this game was closed. {reason}")
+}
 pub const PREPARING: &str = "Preparing";
 pub const IDLE: &str = "No instances running";
 pub fn active(preparing: usize, games: usize) -> String {
@@ -377,6 +402,7 @@ pub const BACKUP_FINALIZE_FAILED: &str = "Could not finalize the library backup.
 pub const VALIDATION_FAILED: &str = "Library validation failed. Changes were rolled back.";
 pub const INVALID_SELECTION: &str = "Invalid instance selection.";
 pub const INVALID_ID: &str = "Invalid instance ID.";
+pub const INVALID_RUNS: &str = "Invalid record of a game in the library.";
 pub fn unsupported_schema(version: impl Display) -> String {
     format!("Unsupported library schema {version}. Use a compatible launcher.")
 }

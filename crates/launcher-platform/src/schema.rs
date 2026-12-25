@@ -6,6 +6,7 @@ use launcher_core::{
     config::{Configuration, Overrides},
     jvm::JvmSettings,
     nickname,
+    runs::{End, Run},
 };
 use rusqlite::{Connection, Row, params};
 use std::{
@@ -31,17 +32,28 @@ const CREATE: &str = "
     );
     CREATE TABLE selection(slot INTEGER PRIMARY KEY CHECK(slot=1), instance INTEGER NOT NULL REFERENCES instances(id));";
 
+/// `ended` is the date of the last save until there is a `code`. Zero is a normal end.
+const RUNS: &str = "
+    CREATE TABLE runs(
+        id INTEGER PRIMARY KEY,
+        instance INTEGER NOT NULL REFERENCES instances(id),
+        started INTEGER NOT NULL,
+        ended INTEGER NOT NULL,
+        seconds INTEGER NOT NULL CHECK(seconds>=0),
+        code INTEGER
+    );";
+
 pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        4 => return Ok(()),
+        5 => return Ok(()),
         0 => ensure!(
             !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r
                 .get::<_, bool>(0))?,
             i18n::UNKNOWN_LIBRARY
         ),
-        1..=3 => {
+        1..=4 => {
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             let backup = root.join(format!("library-v{version}-{stamp}.sqlite3"));
             let partial = backup.with_extension("partial");
@@ -77,13 +89,14 @@ pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
         }
     }
     let overrides = serde_json::to_string(&Overrides::default())?;
-    if version > 0 {
-        convert_players(&tx, &overrides)?;
-    } else {
-        tx.execute("INSERT INTO settings VALUES(1,NULL,?1)", [overrides])?;
+    match version {
+        0 => drop(tx.execute("INSERT INTO settings VALUES(1,NULL,?1)", [overrides])?),
+        1..=3 => convert_players(&tx, &overrides)?,
+        _ => {}
     }
+    tx.execute_batch(RUNS)?;
     list(&tx).context(i18n::VALIDATION_FAILED)?;
-    tx.pragma_update(None, "user_version", 4)?;
+    tx.pragma_update(None, "user_version", 5)?;
     tx.commit()?;
     Ok(())
 }
@@ -190,6 +203,47 @@ pub(super) fn get(db: &Connection, id: i64) -> Result<Option<Instance>> {
     let mut query = db.prepare(&format!("{INSTANCE} WHERE i.id=?"))?;
     let mut rows = query.query([id])?;
     rows.next()?.map(instance).transpose()
+}
+
+pub(super) fn runs(db: &Connection) -> Result<Vec<Run>> {
+    let mut query =
+        db.prepare("SELECT id,instance,started,ended,seconds,code FROM runs ORDER BY id")?;
+    let rows = query.query_map([], |row| {
+        Ok(Run {
+            id: row.get(0)?,
+            instance: row.get(1)?,
+            started: row.get(2)?,
+            ended: row.get(3)?,
+            seconds: row.get(4)?,
+            end: Some(match row.get(5)? {
+                None => End::Unknown,
+                Some(0) => End::Closed,
+                Some(code) => End::Error(code),
+            }),
+        })
+    })?;
+    rows.collect::<Result<_, _>>().context(i18n::INVALID_RUNS)
+}
+
+pub(super) fn save_run(db: &Connection, run: &Run) -> Result<i64> {
+    let code = match run.end {
+        Some(End::Closed) => Some(0),
+        Some(End::Error(code)) => Some(code),
+        Some(End::Unknown) | None => None,
+    };
+    if run.id == 0 {
+        db.execute(
+            "INSERT INTO runs(instance,started,ended,seconds,code) VALUES (?,?,?,?,?)",
+            params![run.instance, run.started, run.ended, run.seconds, code],
+        )?;
+        return Ok(db.last_insert_rowid());
+    }
+    let changed = db.execute(
+        "UPDATE runs SET ended=?,seconds=?,code=? WHERE id=?",
+        params![run.ended, run.seconds, code, run.id],
+    )?;
+    ensure!(changed == 1, i18n::INVALID_RUNS);
+    Ok(run.id)
 }
 
 fn instance(row: &Row) -> Result<Instance> {

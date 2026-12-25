@@ -1,7 +1,7 @@
 //! What the window shows about each Play, and what it asks before one.
 use super::*;
 use gpui::Div;
-use launcher_core::jvm::Crowd;
+use launcher_core::{jvm::Crowd, runs::now};
 
 enum About {
     Java(Mismatch),
@@ -72,6 +72,10 @@ impl Launcher {
     fn tell(&mut self, changed: Vec<Play>) {
         let (mut failed, mut reasons, mut ended) = (false, vec![], "");
         for play in changed {
+            if let Some(reason) = play.unrecorded.as_ref().filter(|_| !play.active()) {
+                failed = true;
+                reasons.push((play.instance, i18n::unrecorded(reason)));
+            }
             match play.progress {
                 Progress::Finished => ended = i18n::GAME_CLOSED,
                 Progress::Canceled => ended = i18n::SETUP_CANCELED_RESUME,
@@ -138,6 +142,19 @@ impl Launcher {
         match self.active().count() {
             1 => text,
             _ => i18n::about(&self.name(play.instance), &text),
+        }
+    }
+
+    /// When it was played last, and for how long in total.
+    pub(super) fn played(&self, instance: i64) -> String {
+        let play = self.active_play(instance);
+        if play.is_some_and(|play| play.progress == Progress::Running) {
+            return i18n::IN_GAME.into();
+        }
+        let runs = self.client.runs(instance).unwrap_or_default();
+        match runs.last_played() {
+            Some(last) => i18n::played(now() - last, runs.total_seconds()),
+            None => i18n::NEVER_PLAYED.into(),
         }
     }
 

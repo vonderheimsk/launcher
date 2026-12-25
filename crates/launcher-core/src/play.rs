@@ -2,8 +2,8 @@ use crate::jvm::JvmSettings;
 use crate::queue::{Cancel, Stop};
 use crate::tasks::State;
 use crate::{Instance, Progress};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub trait Games: Send + Sync {
     /// `jvm` has the values from when Play was accepted. Returns when the game closes.
@@ -12,6 +12,18 @@ pub trait Games: Send + Sync {
     /// The memory of this PC. `None` if it is not known.
     fn memory_mib(&self) -> Option<u32> {
         None
+    }
+
+    /// The date of this PC, in seconds since 1970.
+    fn date(&self) -> i64 {
+        crate::runs::now()
+    }
+
+    /// Only the difference between two calls means something. It should not follow the date, nor
+    /// count the time that the PC sleeps.
+    fn awake(&self) -> Duration {
+        static FIRST: OnceLock<Instant> = OnceLock::new();
+        FIRST.get_or_init(Instant::now).elapsed()
     }
 }
 
@@ -161,6 +173,7 @@ pub struct Session {
     /// Called when a pause takes effect.
     settled: Settled,
     report: Box<dyn Fn(Progress) + Send + Sync>,
+    code: OnceLock<i32>,
 }
 
 impl Session {
@@ -177,6 +190,7 @@ impl Session {
             enter,
             settled,
             report,
+            code: OnceLock::new(),
         }
     }
 
@@ -219,5 +233,14 @@ impl Session {
 
     pub fn report(&self, progress: Progress) {
         (self.report)(progress);
+    }
+
+    /// The code that the game process ended with.
+    pub fn exited(&self, code: i32) {
+        let _ = self.code.set(code);
+    }
+
+    pub(crate) fn code(&self) -> Option<i32> {
+        self.code.get().copied()
     }
 }

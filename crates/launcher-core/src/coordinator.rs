@@ -1,4 +1,5 @@
 mod access;
+mod recording;
 mod window;
 
 use crate::accounts::{AccountChange, Accounts, Roster};
@@ -12,6 +13,7 @@ use crate::play::{Games, Gate, Session};
 use crate::queue::{
     Cancel, Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply,
 };
+use crate::runs::{End, Run as GameRun, Runs};
 use crate::tasks::{Activity, Board, Control, Play, State, Task, TaskId, Work};
 use crate::versions::Catalog;
 use crate::{Instance, Progress};
@@ -22,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
+use recording::Recording;
 pub use window::{
     AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaField, JvmField, Layout,
     LeaveAnswer, Order, Side, Turn, VersionFilter, View, WindowAction, WindowArea,
@@ -295,6 +298,8 @@ struct Loaded {
     items: Vec<Instance>,
     roster: Roster,
     defaults: JvmSettings,
+    /// Of every instance, in the order they were recorded.
+    runs: Vec<GameRun>,
 }
 
 struct Inner {
@@ -845,10 +850,16 @@ impl Client {
                         let items = inner.store.load(None)?;
                         let roster = inner.store.accounts()?;
                         let defaults = inner.store.defaults()?;
-                        *inner.loaded.lock().unwrap() = Some(Loaded {
+                        // Later ones would miss what a game saves meanwhile.
+                        let first = inner.loaded.lock().unwrap().is_none();
+                        let runs = first.then(|| inner.store.runs()).transpose()?;
+                        let mut loaded = inner.loaded.lock().unwrap();
+                        let kept = loaded.take().map(|loaded| loaded.runs);
+                        *loaded = Some(Loaded {
                             items: items.clone(),
                             roster,
                             defaults,
+                            runs: kept.or(runs).unwrap_or_default(),
                         });
                         items
                     }
@@ -874,6 +885,13 @@ impl Client {
         }
         let loaded = self.inner.loaded.lock().unwrap();
         loaded.as_ref().map(|loaded| loaded.items.clone())
+    }
+
+    /// When an instance was played. `None` if this client may not read it.
+    pub fn runs(&self, instance: i64) -> Option<Runs> {
+        let rights = self.access.rights();
+        let allowed = rights.grants.read && rights.grants.instance(instance);
+        allowed.then(|| self.inner.runs(instance))?
     }
 
     /// Without access to every instance, only the accounts that its instances use.
@@ -1116,6 +1134,9 @@ impl Client {
                 }
                 inner.store.delete(target)?;
                 inner.change(|items| items.retain(|item| item.id != instance))?;
+                if let Some(loaded) = &mut *inner.loaded.lock().unwrap() {
+                    loaded.runs.retain(|run| run.instance != instance);
+                }
                 inner.announce_instances(&[instance]);
                 Ok(Value::Done)
             },
@@ -1297,6 +1318,7 @@ impl Client {
             instance,
             task,
             progress: Progress::Preparing(i18n::PREPARING_FILES, 0, 0),
+            unrecorded: None,
         };
         let work = Work::Game {
             instance,
@@ -1320,6 +1342,8 @@ impl Client {
             let shown = board.clone();
             let (paused, held) = (board.clone(), gate.clone());
             let (told, ended) = (gate.clone(), gate.clone());
+            let recording = Arc::new(Mutex::new(None));
+            let (opens, inner) = (recording.clone(), client.inner.clone());
             let session = Session::new(
                 gate,
                 queue.play_limit(),
@@ -1334,6 +1358,8 @@ impl Client {
                             }
                         }
                         Progress::Running => {
+                            let mut open = opens.lock().unwrap();
+                            open.get_or_insert_with(|| Recording::start(&inner, instance));
                             if let Some(task) = setup.take() {
                                 task.finish(State::Succeeded);
                             }
@@ -1348,6 +1374,18 @@ impl Client {
                 }),
             );
             let mut result = client.run_game(target, accepted, &defaults, &session);
+            // Before anyone may delete the instance, or the process may exit.
+            if let Some(open) = recording.lock().unwrap().take() {
+                let end = match (&result, session.code()) {
+                    (Ok(()), _) => End::Closed,
+                    (Err(_), Some(code)) => End::Error(code),
+                    (Err(_), None) => End::Unknown,
+                };
+                if let Err(reason) = open.finish(end) {
+                    board.play_unrecorded(attempt, reason);
+                }
+                client.inner.announce_instances(&[instance]);
+            }
             let rights = client.access.rights();
             let opened = ended.launched();
             if ended.revoked() && !opened {
@@ -1557,6 +1595,7 @@ mod tests {
     mod accounts;
     mod deletion;
     mod java;
+    mod runs;
     mod settings;
     mod window;
 
@@ -1578,6 +1617,9 @@ mod tests {
         items: Arc<Mutex<Vec<Instance>>>,
         roster: Arc<Mutex<Roster>>,
         defaults: Arc<Mutex<JvmSettings>>,
+        runs: Arc<Mutex<Vec<GameRun>>>,
+        /// No run can be saved.
+        full: Arc<AtomicBool>,
     }
 
     impl Store for Spy {
@@ -1653,6 +1695,23 @@ mod tests {
             self.ran.lock().unwrap().push("settings".into());
             *self.defaults.lock().unwrap() = values.clone();
             Ok(())
+        }
+        fn runs(&self) -> Result<Vec<GameRun>, String> {
+            Ok(self.runs.lock().unwrap().clone())
+        }
+        fn save_run(&self, run: &GameRun) -> Result<i64, String> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err("full".into());
+            }
+            let mut runs = self.runs.lock().unwrap();
+            let id = if run.id == 0 {
+                runs.len() as i64 + 1
+            } else {
+                run.id
+            };
+            runs.retain(|known| known.id != id);
+            runs.push(GameRun { id, ..run.clone() });
+            Ok(id)
         }
         fn change_accounts(
             &self,

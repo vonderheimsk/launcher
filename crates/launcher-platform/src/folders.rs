@@ -172,6 +172,7 @@ pub(crate) fn delete(
 fn forget(db: &mut Connection, id: i64) -> Result<()> {
     let tx = db.transaction()?;
     let selected = tx.execute("DELETE FROM selection WHERE instance=?", [id])? == 1;
+    tx.execute("DELETE FROM runs WHERE instance=?", [id])?;
     tx.execute("DELETE FROM instances WHERE id=?", [id])?;
     if selected {
         tx.execute(

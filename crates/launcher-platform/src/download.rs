@@ -167,6 +167,12 @@ impl<'a> Installer<'a> {
         (self.report)(Progress::Running);
     }
 
+    pub(crate) fn exited(&self, status: std::process::ExitStatus) {
+        if let (Some(session), Some(code)) = (self.session, status.code()) {
+            session.exited(code);
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.cancel.stopped() {
             bail!(Canceled);

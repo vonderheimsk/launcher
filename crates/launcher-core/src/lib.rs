@@ -10,6 +10,7 @@ pub mod coordinator;
 pub mod metadata;
 pub mod play;
 pub mod queue;
+pub mod runs;
 pub mod tasks;
 pub mod versions;
 

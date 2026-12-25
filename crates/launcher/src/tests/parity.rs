@@ -15,6 +15,7 @@ use launcher_core::{
     jvm::{JvmSettings, Memory},
     library::{Contents, Store, Target},
     play::{Games, Session},
+    runs::{End, Run},
 };
 use launcher_platform::shell::Shell;
 use std::sync::{Mutex, atomic::AtomicU32, mpsc::channel};
@@ -33,6 +34,8 @@ pub(super) struct Fake {
     java_reads: Arc<AtomicUsize>,
     /// The second instance disappears from the library.
     pub(super) hide: Arc<AtomicBool>,
+    /// No run can be saved.
+    lost: Arc<AtomicBool>,
     /// The Recycle Bin takes nothing.
     pub(super) full: Arc<AtomicBool>,
     hold_bin: Arc<AtomicBool>,
@@ -160,7 +163,7 @@ impl Shell for Fake {
     }
 }
 
-struct Hiding(LibraryStore, Arc<AtomicBool>);
+struct Hiding(LibraryStore, Arc<AtomicBool>, Arc<AtomicBool>);
 
 impl Hiding {
     fn hides(&self, id: i64) -> bool {
@@ -211,6 +214,15 @@ impl Store for Hiding {
     }
     fn edit_defaults(&self, values: &JvmSettings) -> Result<(), String> {
         self.0.edit_defaults(values)
+    }
+    fn runs(&self) -> Result<Vec<Run>, String> {
+        self.0.runs()
+    }
+    fn save_run(&self, run: &Run) -> Result<i64, String> {
+        match self.2.load(Ordering::Relaxed) {
+            true => Err("full".into()),
+            false => self.0.save_run(run),
+        }
     }
 }
 
@@ -1815,6 +1827,7 @@ pub(super) fn host(name: &str, test: impl AsyncFnOnce(Coordinator, Fake, &mut As
             Hiding(
                 LibraryStore::with_shell(Ok(data), fake.clone()),
                 fake.hide.clone(),
+                fake.lost.clone(),
             ),
             fake.clone(),
             LIMITS,
@@ -1886,6 +1899,90 @@ fn both_clients_use_the_same_window_actions() {
         permissions(&first, &shared, cx).await;
         closing(first, &fake, &client, cx).await;
     });
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop session"]
+fn both_clients_see_when_an_instance_was_played() {
+    let kept: Arc<Mutex<Option<Client>>> = Arc::default();
+    let keep = kept.clone();
+    host("runs", async move |shared, fake, cx| {
+        let first = shown(cx).await;
+        let client = shared.client("test", Grants::owner());
+        until(first.0, &first.1, cx, |app| app.form.is_some()).await;
+        let account = client.create_account("First").unwrap();
+        account.reply.await.unwrap();
+        for name in ["A", "B"] {
+            let draft = Draft {
+                name: name.into(),
+                account: None,
+                config: Configuration::reference(false),
+            };
+            let created = client.create_instance(name, draft).unwrap();
+            created.reply.await.unwrap();
+        }
+        pause(cx).await;
+        let open = WindowAction::OpenDraft(Some(1));
+        assert_eq!(run(&first, None, open, cx).await, Ok(()));
+        let line = |shown: &Shown, cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.played(1));
+        assert_eq!(line(&first, cx), i18n::NEVER_PLAYED);
+        // It ends before the game opens.
+        play_as(&first, None, 1, cx).await;
+        assert_eq!(line(&first, cx), i18n::NEVER_PLAYED);
+        assert_eq!(client.runs(1), Some(Default::default()));
+
+        // Whoever plays, the line and the other client tell the same. A name typed meanwhile
+        // can still be saved.
+        let target = named(&client, 1).target();
+        for (n, by) in [(1, None), (2, Some(&client))] {
+            fake.hold_game.store(true, Ordering::Relaxed);
+            act(&first, cx, |app, _, cx| {
+                let by = by.unwrap_or(&app.client).clone();
+                let item = app.item(1).unwrap();
+                app.start(&by, &item, cx).unwrap();
+            });
+            pause(cx).await;
+            assert_eq!(line(&first, cx), i18n::IN_GAME);
+            assert_eq!(client.runs(1).unwrap().0.len(), n);
+            fake.hold_game.store(false, Ordering::Relaxed);
+            ended(&first, cx).await;
+            assert_eq!(line(&first, cx), i18n::played(0, 0));
+            let runs = client.runs(1).unwrap().0;
+            assert!(runs.len() == n && runs.iter().all(|run| run.end == Some(End::Closed)));
+        }
+        assert_eq!(named(&client, 1).target(), target);
+        assert_eq!(client.runs(2), Some(Default::default()));
+
+        // The game ends well, and the bar says that its time was lost.
+        fake.lost.store(true, Ordering::Relaxed);
+        fake.hold_game.store(true, Ordering::Relaxed);
+        client.play(target, |_| {}).unwrap();
+        pause(cx).await;
+        fake.hold_game.store(false, Ordering::Relaxed);
+        ended(&first, cx).await;
+        first.1.read_with(cx, |app, _| {
+            assert!(app.error && app.message == i18n::unrecorded("full"));
+        });
+        fake.lost.store(false, Ordering::Relaxed);
+
+        // Without a window, the end is saved before the process ends.
+        fake.hold_game.store(true, Ordering::Relaxed);
+        client.play(target, |_| {}).unwrap();
+        pause(cx).await;
+        act(&first, cx, |app, window, cx| {
+            app.act(WindowAction::CloseWindow, window, cx);
+            let keep = WindowAction::AnswerClose(CloseAnswer::Keep);
+            app.act(keep, window, cx);
+        });
+        drop(first);
+        gone(cx).await;
+        assert_eq!(client.runs(1).unwrap().0[2].end, None);
+        *keep.lock().unwrap() = Some(client);
+        // The process ends with it.
+        fake.hold_game.store(false, Ordering::Relaxed);
+    });
+    let client = kept.lock().unwrap().take().unwrap();
+    assert_eq!(client.runs(1).unwrap().0[2].end, Some(End::Closed));
 }
 
 #[test]
