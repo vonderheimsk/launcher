@@ -21,28 +21,30 @@ use std::sync::{Mutex, atomic::AtomicU32, mpsc::channel};
 
 /// Every server and game of the test. The flags hold a request until they change.
 #[derive(Clone, Default)]
-struct Fake {
+pub(super) struct Fake {
     hold_search: Arc<AtomicBool>,
     hold_check: Arc<AtomicBool>,
     hold_game: Arc<AtomicBool>,
     /// These stay open, and fail once they leave the list.
-    keep: Arc<Mutex<Vec<i64>>>,
+    pub(super) keep: Arc<Mutex<Vec<i64>>>,
     /// Zero hides the memory of the PC.
     pc_mib: Arc<AtomicU32>,
     /// Every other read of the Java list fails.
     java_reads: Arc<AtomicUsize>,
     /// The second instance disappears from the library.
-    hide: Arc<AtomicBool>,
+    pub(super) hide: Arc<AtomicBool>,
     /// The Recycle Bin takes nothing.
-    full: Arc<AtomicBool>,
+    pub(super) full: Arc<AtomicBool>,
     hold_bin: Arc<AtomicBool>,
+    /// What each game received.
+    pub(super) played: Arc<Mutex<Vec<(i64, JvmSettings)>>>,
     /// The folders shown in File Explorer.
     opened: Arc<AtomicUsize>,
 }
 
 /// Not the Java that the fake Minecraft asks for.
-const NEWER: &str = "25.0.1+8";
-const ASKED: Mismatch = Mismatch {
+pub(super) const NEWER: &str = "25.0.1+8";
+pub(super) const ASKED: Mismatch = Mismatch {
     needed: 21,
     found: 25,
 };
@@ -114,11 +116,12 @@ impl Versions for Fake {
 }
 
 impl Games for Fake {
-    fn play(&self, item: &Instance, _: &JvmSettings, session: &Session) -> Result<(), Stop> {
+    fn play(&self, item: &Instance, jvm: &JvmSettings, session: &Session) -> Result<(), Stop> {
         let own = &item.config.overrides;
         if own.java.is_some() && own.java_accepted != Some(ASKED) {
             return Err(Stop::Java(ASKED));
         }
+        self.played.lock().unwrap().push((item.id, jvm.clone()));
         let kept = || self.keep.lock().unwrap().contains(&item.id);
         if kept() {
             assert!(session.launch());
@@ -258,11 +261,11 @@ fn java(field: JavaField) -> WindowAction {
     WindowAction::SetDraft(Field::Java(field))
 }
 
-fn temurin(version: &str) -> WindowAction {
+pub(super) fn temurin(version: &str) -> WindowAction {
     java(JavaField::Temurin(Some(version.into())))
 }
 
-fn maximum(text: &str) -> WindowAction {
+pub(super) fn maximum(text: &str) -> WindowAction {
     WindowAction::SetSettings(JvmField::Maximum(text.into()))
 }
 
@@ -545,7 +548,7 @@ fn session() -> Vec<Step> {
     ]
 }
 
-async fn pause(cx: &mut AsyncApp) {
+pub(super) async fn pause(cx: &mut AsyncApp) {
     // The window shows changes up to 100 ms late.
     cx.background_executor()
         .timer(Duration::from_millis(130))
@@ -553,7 +556,7 @@ async fn pause(cx: &mut AsyncApp) {
 }
 
 /// `None` uses the controls of the window.
-async fn run(
+pub(super) async fn run(
     shown: &Shown,
     client: Option<&Client>,
     action: WindowAction,
@@ -689,7 +692,7 @@ async fn play_session(
     log
 }
 
-async fn play_as(shown: &Shown, client: Option<&Client>, id: i64, cx: &mut AsyncApp) {
+pub(super) async fn play_as(shown: &Shown, client: Option<&Client>, id: i64, cx: &mut AsyncApp) {
     let by = client.cloned();
     act(shown, cx, move |app, _, cx| {
         let by = by.unwrap_or_else(|| app.client.clone());
@@ -699,14 +702,14 @@ async fn play_as(shown: &Shown, client: Option<&Client>, id: i64, cx: &mut Async
     ended(shown, cx).await;
 }
 
-async fn ended(shown: &Shown, cx: &mut AsyncApp) {
+pub(super) async fn ended(shown: &Shown, cx: &mut AsyncApp) {
     pause(cx).await;
     while shown.1.read_with(cx, |app, _| app.job.is_some()) {
         pause(cx).await;
     }
 }
 
-fn named(owner: &Client, id: i64) -> Instance {
+pub(super) fn named(owner: &Client, id: i64) -> Instance {
     let mut items = owner.library().unwrap().into_iter();
     items.find(|item| item.id == id).unwrap()
 }
@@ -795,7 +798,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
 }
 
-fn enter(shown: &Shown, cx: &mut AsyncApp) {
+pub(super) fn enter(shown: &Shown, cx: &mut AsyncApp) {
     let send = |_, window: &mut Window, cx: &mut gpui::App| {
         let keystroke = Keystroke::parse("enter").unwrap();
         window.dispatch_keystroke(keystroke.clone(), cx);
@@ -1795,7 +1798,7 @@ async fn closing(first: Shown, fake: &Fake, client: &Client, cx: &mut AsyncApp) 
     assert_eq!(client.act(CloseWindow).await, Ok(()));
 }
 
-fn host(name: &str, test: impl AsyncFnOnce(Coordinator, Fake, &mut AsyncApp) + 'static) {
+pub(super) fn host(name: &str, test: impl AsyncFnOnce(Coordinator, Fake, &mut AsyncApp) + 'static) {
     let root = std::env::temp_dir().join(format!("launcher-{name}-{}", std::process::id()));
     // An older run may have left one with the same process ID.
     let _ = std::fs::remove_dir_all(&root);

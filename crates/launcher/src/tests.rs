@@ -1,5 +1,6 @@
 mod demonstration;
 mod parity;
+mod projects;
 
 use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};

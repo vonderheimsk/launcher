@@ -179,23 +179,23 @@ impl Store for Counted {
 }
 
 /// The last state and every state seen.
-type Seen = (Task, Vec<String>);
+pub(super) type Seen = (Task, Vec<String>);
 
 #[derive(Clone, Default)]
-struct Trace {
+pub(super) struct Trace {
     actions: Arc<Mutex<Vec<String>>>,
-    tasks: Arc<Mutex<BTreeMap<u64, Seen>>>,
+    pub(super) tasks: Arc<Mutex<BTreeMap<u64, Seen>>>,
 }
 
 impl Trace {
-    fn note(&self, step: usize, actor: &str, action: &str, target: &str, effect: &str) {
+    pub(super) fn note(&self, step: usize, actor: &str, action: &str, target: &str, effect: &str) {
         let mut rows = self.actions.lock().unwrap();
         let n = rows.len() + 1;
         rows.push(format!(
             "| {n} | {step} | {actor} | `{action}` | {target} | {effect} |"
         ));
     }
-    fn watch(&self, owner: &Client) {
+    pub(super) fn watch(&self, owner: &Client) {
         let mut tasks = self.tasks.lock().unwrap();
         for task in owner.tasks() {
             let state = format!("{:?}", task.state);
@@ -208,14 +208,13 @@ impl Trace {
             *last = task;
         }
     }
-    fn write(&self, peak: usize) {
-        let Ok(path) = std::env::var("LAUNCHER_TRACE") else {
+    pub(super) fn write(&self, variable: &str, note: &str) {
+        let Ok(path) = std::env::var(variable) else {
             return;
         };
         let mut text = format!(
-            "Build {} · peak {peak} of {} slots\n\n| Order | Step | Actor | Action | Target | Observed |\n| --- | --- | --- | --- | --- | --- |\n",
-            metadata::VERSION,
-            LIMITS.running
+            "Build {}{note}\n\n| Order | Step | Actor | Action | Target | Observed |\n| --- | --- | --- | --- | --- | --- |\n",
+            metadata::VERSION
         );
         text += &self.actions.lock().unwrap().join("\n");
         text += "\n\n| Task | Attempt | Actor | Work | States seen |\n| --- | --- | --- | --- | --- |\n";
@@ -237,7 +236,7 @@ fn digits(value: &impl std::fmt::Debug) -> String {
     text.chars().filter(char::is_ascii_digit).collect()
 }
 
-fn place(target: Target) -> String {
+pub(super) fn place(target: Target) -> String {
     let revision = digits(&target.revision);
     format!("{} @ {}", target.instance, &revision[..6])
 }
@@ -595,6 +594,7 @@ fn the_integrated_demonstration() {
     // No identifier was skipped, so every admitted task is listed.
     assert!(tasks.keys().copied().eq(1..=tasks.len() as u64));
     drop(tasks);
-    trace.write(peak);
+    let note = format!(" · peak {peak} of {} slots", LIMITS.running);
+    trace.write("LAUNCHER_TRACE", &note);
     let _ = std::fs::remove_dir_all(root);
 }
