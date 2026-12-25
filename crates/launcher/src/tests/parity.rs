@@ -13,9 +13,10 @@ use launcher_core::{
     },
     java::{Mismatch, TEMURIN},
     jvm::{JvmSettings, Memory},
-    library::{Store, Target},
+    library::{Contents, Store, Target},
     play::{Games, Session},
 };
+use launcher_platform::shell::Shell;
 use std::sync::{Mutex, atomic::AtomicU32, mpsc::channel};
 
 /// Every server and game of the test. The flags hold a request until they change.
@@ -32,6 +33,11 @@ struct Fake {
     java_reads: Arc<AtomicUsize>,
     /// The second instance disappears from the library.
     hide: Arc<AtomicBool>,
+    /// The Recycle Bin takes nothing.
+    full: Arc<AtomicBool>,
+    hold_bin: Arc<AtomicBool>,
+    /// The folders shown in File Explorer.
+    opened: Arc<AtomicUsize>,
 }
 
 /// Not the Java that the fake Minecraft asks for.
@@ -136,6 +142,21 @@ impl Games for Fake {
     }
 }
 
+impl Shell for Fake {
+    fn open(&self, folder: &std::path::Path) -> anyhow::Result<()> {
+        assert!(folder.is_dir());
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn recycle(&self, folder: &std::path::Path) -> anyhow::Result<()> {
+        hold(&self.hold_bin);
+        if self.full.load(Ordering::Relaxed) {
+            anyhow::bail!("full");
+        }
+        Ok(std::fs::remove_dir_all(folder)?)
+    }
+}
+
 struct Hiding(LibraryStore, Arc<AtomicBool>);
 
 impl Hiding {
@@ -161,6 +182,15 @@ impl Store for Hiding {
     }
     fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop> {
         self.0.resolve(target, select)
+    }
+    fn delete(&self, target: Target) -> Result<(), Stop> {
+        self.0.delete(target)
+    }
+    fn contents(&self, instance: i64) -> Result<Contents, Stop> {
+        self.0.contents(instance)
+    }
+    fn open_folder(&self, instance: i64) -> Result<(), Stop> {
+        self.0.open_folder(instance)
     }
     fn select(&self, instance: i64) -> Result<(), String> {
         self.0.select(instance)
@@ -201,9 +231,9 @@ fn describe(app: &Launcher, cx: &gpui::App) -> String {
     let (accounts, settings) = (app.accounts.describe(cx), app.settings.describe(cx));
     let (list, tasks, top) = (app.list_view, app.tasks_open, app.tasks_top);
     let (asking, message) = (app.closing.is_some(), &app.message);
-    let java = app.asks();
+    let (java, deletion) = (app.asks(), app.describe_deletion());
     format!(
-        "{library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {top} {asking} {java} {message}"
+        "{deletion} {library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {top} {asking} {java} {message}"
     )
 }
 
@@ -272,7 +302,18 @@ fn session() -> Vec<Step> {
         no(OpenVersions),
         no(AnswerLeave(LeaveAnswer::Back)),
         Do(OpenDraft(Some(9)), Err(MissingProject)),
+        no(OpenFolder(1)),
+        no(AskDelete(1)),
+        no(AnswerDelete(false)),
         ok(OpenDraft(Some(1))),
+        no(OpenFolder(2)),
+        ok(OpenFolder(1)),
+        no(AskDelete(2)),
+        ok(AskDelete(1)),
+        no(AskDelete(1)),
+        no(Show(View::Home)),
+        ok(AnswerDelete(false)),
+        no(AnswerDelete(true)),
         no(OpenVersions),
         no(pack(true)),
         no(DiscardDraft),
@@ -541,7 +582,10 @@ async fn run(
 }
 
 fn saving(app: &Launcher, _: &gpui::App) -> bool {
-    app.accounts.saving || app.settings.saving || app.form.as_ref().is_some_and(|form| form.saving)
+    app.accounts.saving
+        || app.settings.saving
+        || app.deleting.as_ref().is_some_and(|asked| asked.saving)
+        || app.form.as_ref().is_some_and(|form| form.saving)
 }
 
 async fn play_session(
@@ -1352,6 +1396,123 @@ async fn several(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
     pause(cx).await;
 }
 
+async fn deletion(
+    shown: &Shown,
+    shared: &Coordinator,
+    fake: &Fake,
+    clients: [&Client; 2],
+    cx: &mut AsyncApp,
+) {
+    use WindowAction::*;
+    let [client, other] = clients;
+    let owner = shown.1.read_with(cx, |app, _| app.client.clone());
+    let mut made = 0;
+    let mut make = async |name: &str| {
+        // A repeated request would return the one that was deleted.
+        made += 1;
+        let draft = Draft {
+            name: name.into(),
+            account: Some(1),
+            config: Configuration::reference(false),
+        };
+        let created = owner.create_instance(&made.to_string(), draft).unwrap();
+        created.reply.await.unwrap()
+    };
+    let listed = |id| owner.library().unwrap().iter().any(|item| item.id == id);
+    let asks = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.deleting.is_some());
+    let keeper = make("Keeper").await;
+    let mut last = keeper;
+    for by in [None, Some(client)] {
+        let id = make("Doomed").await;
+        assert!(id > last);
+        last = id;
+        for action in [OpenDraft(Some(id)), OpenFolder(id), AskDelete(id)] {
+            assert_eq!(run(shown, by, action, cx).await, Ok(()));
+        }
+        // Escape and `Cancel`, which has the focus.
+        settle(shown.0, cx).await;
+        press(shown.0, "escape", cx).await;
+        assert!(!asks(cx) && listed(id));
+        assert_eq!(run(shown, None, AskDelete(id), cx).await, Ok(()));
+        settle(shown.0, cx).await;
+        enter(shown, cx);
+        pause(cx).await;
+        assert!(!asks(cx) && listed(id));
+
+        // An unsaved change does not protect it, but someone else cannot touch it.
+        let name = SetDraft(Field::Name("Changed".into()));
+        assert_eq!(run(shown, by, name, cx).await, Ok(()));
+        let taken = run(shown, Some(other), AskDelete(id), cx).await;
+        assert_eq!(taken, Err(Refusal::FormInUse));
+        assert_eq!(run(shown, by, AskDelete(id), cx).await, Ok(()));
+        let taken = run(shown, Some(other), AnswerDelete(true), cx).await;
+        assert_eq!(taken, Err(Refusal::FormInUse));
+
+        // Changed elsewhere after the question: it shows the current one first.
+        edit(&owner, id, "Renamed").await;
+        let changed = run(shown, by, AnswerDelete(true), cx).await;
+        assert_eq!(changed, Err(Refusal::Unavailable));
+        fake.full.store(true, Ordering::Relaxed);
+        assert_eq!(run(shown, by, AnswerDelete(true), cx).await, Ok(()));
+        assert!(asks(cx) && listed(id) && seen(shown, cx).contains("full"));
+        fake.full.store(false, Ordering::Relaxed);
+        assert_eq!(run(shown, by, AnswerDelete(true), cx).await, Ok(()));
+        assert!(!asks(cx) && !listed(id));
+        let home = |app: &Launcher, _: &gpui::App| {
+            (app.form.is_none() && !app.error).then(|| app.notice())
+        };
+        let told = shown.1.read_with(cx, home);
+        assert_eq!(told, Some(i18n::deleted("Renamed")));
+    }
+
+    // In use it cannot go, and the others can.
+    let (a, b) = (make("Used").await, make("Free").await);
+    *fake.keep.lock().unwrap() = vec![a];
+    pause(cx).await;
+    owner.play(named(&owner, a).target(), |_| {}).unwrap();
+    pause(cx).await;
+    assert_eq!(run(shown, None, OpenDraft(Some(a)), cx).await, Ok(()));
+    for by in [None, Some(client)] {
+        let used = run(shown, by, AskDelete(a), cx).await;
+        assert_eq!(used, Err(Refusal::InUse));
+    }
+    assert_eq!(run(shown, None, OpenDraft(Some(b)), cx).await, Ok(()));
+    assert_eq!(run(shown, None, AskDelete(b), cx).await, Ok(()));
+    // The question ends when someone else deletes it.
+    let gone = client.delete_instance(named(&owner, b).target()).unwrap();
+    gone.reply.await.unwrap();
+    pause(cx).await;
+    assert!(!asks(cx) && !listed(b));
+    fake.keep.lock().unwrap().clear();
+    ended(shown, cx).await;
+
+    let mut grants = Grants::owner();
+    grants.delete = false;
+    let limited = shared.client("limited", grants);
+    assert_eq!(run(shown, None, OpenDraft(Some(a)), cx).await, Ok(()));
+    let denied = run(shown, Some(&limited), AskDelete(a), cx).await;
+    assert_eq!(denied, Err(Refusal::Denied));
+    let gone = owner.delete_instance(named(&owner, a).target()).unwrap();
+    gone.reply.await.unwrap();
+    pause(cx).await;
+    assert_eq!(fake.opened.load(Ordering::Relaxed), 2);
+
+    // Without instances, the first form returns.
+    for action in [
+        OpenDraft(Some(keeper)),
+        AskDelete(keeper),
+        AnswerDelete(true),
+    ] {
+        assert_eq!(run(shown, None, action, cx).await, Ok(()));
+    }
+    let first = |app: &Launcher, _: &gpui::App| {
+        let form = app.form.as_ref().is_some_and(|form| form.item.is_none());
+        (app.items.is_empty() && form).then(|| app.notice())
+    };
+    let told = shown.1.read_with(cx, first);
+    assert_eq!(told, Some(i18n::deleted("Keeper")));
+}
+
 async fn first_form(shown: &Shown, client: &Client, cx: &mut AsyncApp) {
     let name = |text: &str| WindowAction::SetDraft(Field::Name(text.into()));
     assert_eq!(run(shown, Some(client), name("Free"), cx).await, Ok(()));
@@ -1648,7 +1809,10 @@ fn host(name: &str, test: impl AsyncFnOnce(Coordinator, Fake, &mut AsyncApp) + '
             fake.clone(),
             fake.clone(),
             NoProjectReader,
-            Hiding(LibraryStore::new(Ok(data)), fake.hide.clone()),
+            Hiding(
+                LibraryStore::with_shell(Ok(data), fake.clone()),
+                fake.hide.clone(),
+            ),
             fake.clone(),
             LIMITS,
             Box::new(|job| drop(std::thread::spawn(job))),
@@ -1718,6 +1882,50 @@ fn both_clients_use_the_same_window_actions() {
         forms(&first, &fake, [&client, &other], cx).await;
         permissions(&first, &shared, cx).await;
         closing(first, &fake, &client, cx).await;
+    });
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop session"]
+fn both_clients_delete_instances() {
+    host("deletion", async |shared, fake, cx| {
+        let shown = shown(cx).await;
+        let client = shared.client("test", Grants::owner());
+        let other = shared.client("other", Grants::owner());
+        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
+        let account = client.create_account("First").unwrap();
+        account.reply.await.unwrap();
+        deletion(&shown, &shared, &fake, [&client, &other], cx).await;
+
+        // Closing waits for the deletion.
+        let draft = Draft {
+            name: "Last".into(),
+            account: Some(1),
+            config: Configuration::reference(false),
+        };
+        let created = client.create_instance("last", draft).unwrap();
+        let id = created.reply.await.unwrap();
+        pause(cx).await;
+        for action in [
+            WindowAction::OpenDraft(Some(id)),
+            WindowAction::OpenFolder(id),
+            WindowAction::AskDelete(id),
+        ] {
+            assert_eq!(run(&shown, Some(&client), action, cx).await, Ok(()));
+        }
+        fake.hold_bin.store(true, Ordering::Relaxed);
+        for action in [WindowAction::AnswerDelete(true), WindowAction::CloseWindow] {
+            assert_eq!(client.act(action).await, Ok(()));
+        }
+        pause(cx).await;
+        assert!(
+            shown
+                .1
+                .read_with(cx, |app, _| app.closing.is_some() && app.deleting.is_some())
+        );
+        assert_eq!(client.library().unwrap().len(), 1);
+        // The process ends with it.
+        fake.hold_bin.store(false, Ordering::Relaxed);
     });
 }
 

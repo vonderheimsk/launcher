@@ -33,6 +33,9 @@ pub(super) fn title(work: &Work, items: &[Instance]) -> String {
         Work::EditInstance(id) => i18n::task_edit(name(id)),
         Work::SelectInstance(id) => i18n::task_select(name(id)),
         Work::ResolveInstance(id) => i18n::task_resolve(name(id)),
+        Work::DeleteInstance { name, .. } => i18n::task_delete(name),
+        Work::CheckContents(id) => i18n::task_contents(name(id)),
+        Work::OpenFolder(id) => i18n::task_folder(name(id)),
         Work::ChangeAccount(change) => match change {
             AccountChange::Create(name) => i18n::task_account_add(name),
             AccountChange::Rename(_, name) => i18n::task_account_rename(name),
@@ -282,6 +285,9 @@ impl Launcher {
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
             | Work::ResolveInstance(_)
+            | Work::DeleteInstance { .. }
+            | Work::CheckContents(_)
+            | Work::OpenFolder(_)
             | Work::ChangeAccount(_)
             | Work::EditSettings => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
@@ -328,6 +334,9 @@ impl Launcher {
             | Work::EditInstance(_)
             | Work::SelectInstance(_)
             | Work::ResolveInstance(_)
+            | Work::DeleteInstance { .. }
+            | Work::CheckContents(_)
+            | Work::OpenFolder(_)
             | Work::ChangeAccount(_)
             | Work::EditSettings => Err(Refusal::Unavailable),
         }

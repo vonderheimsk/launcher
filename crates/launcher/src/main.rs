@@ -3,6 +3,7 @@ mod accounts;
 mod actions;
 mod closing;
 mod cover;
+mod deleting;
 mod discover;
 mod games;
 mod home;
@@ -138,6 +139,7 @@ struct Launcher {
     items: Vec<Instance>,
     form: Option<Form>,
     leaving: Option<instance::Leaving>,
+    deleting: Option<deleting::Question>,
     message: String,
     /// The latest Play of each instance, as last shown here.
     plays: Vec<Play>,
@@ -195,6 +197,7 @@ impl Launcher {
             items: vec![],
             form: None,
             leaving: None,
+            deleting: None,
             message: String::new(),
             plays: seen,
             job: None,
@@ -210,7 +213,10 @@ impl Launcher {
         app.focus.focus(window, cx);
         // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
-            let asking = app.asks_to_leave() || app.accounts.asking() || app.asks();
+            let asking = app.asks_to_leave()
+                || app.accounts.asking()
+                || app.asks()
+                || app.deleting.is_some();
             let focus = if app.closing.is_some() || asking {
                 &app.close_focus
             } else if app.tasks_open {
@@ -236,6 +242,7 @@ impl Launcher {
                     }
                     app.refresh_screen(window, cx);
                     app.update_question(window, cx);
+                    app.update_deletion(window, cx);
                     app.focus_question(window, cx);
                     cx.notify()
                 });
@@ -626,11 +633,11 @@ fn muted(text: impl Into<String>) -> impl IntoElement {
         .text_color(rgb(MUTED))
         .child(text.into())
 }
-fn heading(text: &'static str) -> impl IntoElement {
+fn heading(text: impl Into<gpui::SharedString>) -> impl IntoElement {
     div()
         .text_size(px(23.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(text.into())
 }
 
 impl Render for Launcher {
@@ -692,6 +699,8 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerLeave(LeaveAnswer::Back), window, cx);
                 } else if app.accounts.asking() {
                     app.act(WindowAction::AnswerAccount(false), window, cx);
+                } else if app.deleting.is_some() {
+                    app.act(WindowAction::AnswerDelete(false), window, cx);
                 } else if app.asks_memory() {
                     app.act(WindowAction::AnswerMemory(false), window, cx);
                 } else if app.asks() {
@@ -740,6 +749,7 @@ impl Render for Launcher {
             })
             .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
             .children(self.account_dialog(cx))
+            .children(self.delete_dialog(cx))
             .children(self.play_dialog(cx))
             .children(self.closing.and_then(|c| self.close_dialog(c, cx)))
             .children(self.leave_dialog(cx))

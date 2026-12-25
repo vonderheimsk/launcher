@@ -14,6 +14,11 @@ pub enum WindowAction {
     SetDraft(Field),
     ReloadDraft,
     DiscardDraft,
+    /// The folder of the instance on its screen, in File Explorer.
+    OpenFolder(i64),
+    /// Asks before deleting the instance on its screen.
+    AskDelete(i64),
+    AnswerDelete(bool),
     /// Types a nickname: for a new account, or for the one being renamed.
     SetAccountName(String),
     /// Asks before changing an account. A default that nobody follows changes at once.
@@ -175,6 +180,9 @@ impl WindowAction {
             Self::SetDraft(_) => "draft.set",
             Self::ReloadDraft => "draft.reload",
             Self::DiscardDraft => "draft.discard",
+            Self::OpenFolder(_) => "instance.folder",
+            Self::AskDelete(_) => "instance.delete.ask",
+            Self::AnswerDelete(_) => "instance.delete.answer",
             Self::AnswerLeave(_) => "draft.leave.answer",
             Self::AnswerJava(_) => "game.java.answer",
             Self::AnswerMemory(_) => "game.memory.answer",
@@ -212,7 +220,9 @@ impl WindowAction {
     fn allowed(&self, grants: &Grants) -> bool {
         grants.window
             && match self {
-                Self::OpenDraft(Some(id)) => grants.instance(*id),
+                Self::OpenDraft(Some(id)) | Self::OpenFolder(id) => grants.instance(*id),
+                Self::AskDelete(id) => grants.delete && grants.instance(*id),
+                Self::AnswerDelete(true) => grants.delete,
                 // The question is about an instance or about the defaults.
                 Self::AnswerLeave(LeaveAnswer::Save) => grants.edit || grants.edits_settings(),
                 Self::AnswerJava(true) | Self::AnswerMemory(true) => grants.play,

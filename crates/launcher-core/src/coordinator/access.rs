@@ -17,6 +17,8 @@ pub enum Permission {
     Read,
     Edit,
     Create,
+    /// Editing does not include it.
+    Delete,
     Select,
     Accounts,
     /// Java, memory and JVM options, which can run other code on the PC.
@@ -68,6 +70,7 @@ impl Grants {
             Permission::Read => &mut self.read,
             Permission::Edit => &mut self.edit,
             Permission::Create => &mut self.create,
+            Permission::Delete => &mut self.delete,
             Permission::Select => &mut self.select,
             Permission::Accounts => &mut self.accounts,
             Permission::Java => &mut self.java,
@@ -84,6 +87,7 @@ impl Grants {
             Permission::Read => self.read,
             Permission::Edit => self.edit,
             Permission::Create => self.create,
+            Permission::Delete => self.delete,
             Permission::Select => self.select,
             Permission::Accounts => self.accounts,
             Permission::Java => self.java,

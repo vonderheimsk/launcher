@@ -8,7 +8,7 @@ use launcher_core::{
     catalog::{Listing, Page, Query, Source, SourceError},
     coordinator::{Permission, Providers, Scope, Search, Sources},
     jvm::JvmSettings,
-    library::{Revision, Store, Target},
+    library::{Contents, Revision, Store, Target},
     play::{Games, Session},
     tasks::Task,
 };
@@ -151,6 +151,15 @@ impl Store for Counted {
     }
     fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop> {
         self.count().resolve(target, select)
+    }
+    fn delete(&self, target: Target) -> Result<(), Stop> {
+        self.count().delete(target)
+    }
+    fn contents(&self, instance: i64) -> Result<Contents, Stop> {
+        self.count().contents(instance)
+    }
+    fn open_folder(&self, instance: i64) -> Result<(), Stop> {
+        self.count().open_folder(instance)
     }
     fn select(&self, instance: i64) -> Result<(), String> {
         self.count().select(instance)

@@ -34,6 +34,14 @@ pub enum Work {
     EditInstance(i64),
     SelectInstance(i64),
     ResolveInstance(i64),
+    /// The name stays readable after it is gone.
+    DeleteInstance {
+        instance: i64,
+        name: String,
+    },
+    /// Counts what a deletion takes.
+    CheckContents(i64),
+    OpenFolder(i64),
     ChangeAccount(AccountChange),
     EditSettings,
     Prepare {
@@ -55,6 +63,9 @@ impl Work {
                 | Self::EditInstance(_)
                 | Self::SelectInstance(_)
                 | Self::ResolveInstance(_)
+                | Self::DeleteInstance { .. }
+                | Self::CheckContents(_)
+                | Self::OpenFolder(_)
                 | Self::ChangeAccount(_)
                 | Self::EditSettings
         )

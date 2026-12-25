@@ -320,7 +320,34 @@ pub const LIBRARY_BUSY: &str =
     "Another launcher process is using the library. Wait for it to finish, then retry.";
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_IN_USE: &str =
-    "This instance is being prepared or played. Edit it when that ends.";
+    "This instance is being prepared or played. Edit or delete it when that ends.";
+pub const OPEN_FOLDER: &str = "Open folder";
+pub const FOLDER_HINT: &str = "Worlds, screenshots, mods and logs of this instance.";
+pub const DELETE_INSTANCE: &str = "Delete instance";
+pub const DELETE_HINT: &str = "Its folder goes to the Recycle Bin, with its worlds.";
+pub fn delete_title(name: impl Display) -> String {
+    format!("Delete {name}?")
+}
+pub const DELETE_CHECKING: &str = "Checking its worlds…";
+pub fn delete_text(contents: crate::library::Contents) -> String {
+    let what = match (contents.folder, contents.worlds) {
+        (false, _) => return "It has no files yet. Only the instance is removed.".into(),
+        (_, 0) => "Its folder goes to the Recycle Bin. It has no worlds.".to_string(),
+        (_, 1) => "Its folder goes to the Recycle Bin, with 1 world.".to_string(),
+        (_, n) => format!("Its folder goes to the Recycle Bin, with {n} worlds."),
+    };
+    format!("{what} Accounts and the files shared with other instances stay.")
+}
+pub const DELETE_UNSAVED: &str = "The changes that are not saved are lost.";
+pub const DELETING: &str = "Deleting…";
+pub fn deleted(name: impl Display) -> String {
+    format!("{name} was deleted.")
+}
+pub const FOLDER_IN_USE: &str = "Nothing was deleted, because the folder of this instance is in use. Close the game and the programs that use its files, then try again";
+pub const NOT_RECYCLED: &str =
+    "Nothing was deleted, because the Recycle Bin did not take the folder. It may be too large";
+pub const DELETE_UNFINISHED: &str = "The folder is in the Recycle Bin, but the library could not be updated. Restart the launcher to finish";
+pub const FOLDER_NOT_OPENED: &str = "Windows could not open the folder.";
 pub const NO_ACCOUNT: &str = "Add an account first.";
 pub const ACCOUNT_MISSING: &str = "Account not found.";
 pub const ACCOUNT_EXISTS: &str = "An account with this nickname already exists.";
@@ -445,6 +472,15 @@ pub fn task_select(name: impl Display) -> String {
 }
 pub fn task_resolve(name: impl Display) -> String {
     format!("Open {name}")
+}
+pub fn task_delete(name: impl Display) -> String {
+    format!("Delete {name}")
+}
+pub fn task_contents(name: impl Display) -> String {
+    format!("Check the worlds of {name}")
+}
+pub fn task_folder(name: impl Display) -> String {
+    format!("Open the folder of {name}")
 }
 pub fn task_account_add(name: impl Display) -> String {
     format!("Add account {name}")

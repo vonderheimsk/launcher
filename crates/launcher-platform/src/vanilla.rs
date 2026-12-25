@@ -315,7 +315,7 @@ fn command(
         channel,
         layout,
     } = prepared;
-    let dir = root.join("instances").join(item.id.to_string());
+    let dir = crate::folders::of(root, item.id);
     let natives = dir.join("natives");
     let folders = layout.natives.map(|name| natives.join(name));
     for folder in &folders {

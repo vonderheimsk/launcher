@@ -67,7 +67,8 @@ impl Launcher {
         let asked = self.leaving.is_some() && !matches!(action, AnswerLeave(_));
         let asked = asked
             || self.accounts.asking() && !matches!(action, AnswerAccount(_) | SetAccountName(_))
-            || self.asks() && !matches!(action, AnswerJava(_) | AnswerMemory(_));
+            || self.asks() && !matches!(action, AnswerJava(_) | AnswerMemory(_))
+            || self.deleting.is_some() && !matches!(action, AnswerDelete(_));
         if !frame && (self.closing.is_some() || asked) {
             return Err(Refusal::Unavailable);
         }
@@ -96,6 +97,9 @@ impl Launcher {
                 self.form = None;
                 self.clear_message();
             }
+            OpenFolder(id) => return self.open_folder(by, id, window, cx),
+            AskDelete(id) => return self.ask_delete(by, id, window, cx),
+            AnswerDelete(yes) => return self.answer_delete(by, yes, window, cx),
             SetSettings(field) => return self.set_settings(by, field, window, cx),
             ReloadSettings => return self.drop_settings(by, true, window, cx),
             DiscardSettings => return self.drop_settings(by, false, window, cx),
@@ -134,11 +138,17 @@ impl Launcher {
             CloseWindow => {
                 if !by.owner() {
                     self.guard_accounts(by)?;
+                    self.guard_deletion(by)?;
                     self.guard_form(by, cx)?;
                     self.guard_settings(by, cx)?;
                 }
                 let form = self.form.as_ref();
                 let saving = self.settings.saving || form.is_some_and(|form| form.saving);
+                let deleting = self.deleting.as_ref().is_some_and(|asked| asked.saving);
+                if !deleting {
+                    self.end_deletion(window, cx);
+                }
+                let saving = saving || deleting;
                 if saving || !self.ask_to_leave(by, CloseWindow, window, cx)? {
                     self.request_close(window, cx);
                 }

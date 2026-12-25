@@ -7,7 +7,7 @@ use crate::config::{Configuration, Java, Overrides};
 use crate::i18n;
 use crate::java::Mismatch;
 use crate::jvm::{Crowd, JvmSettings, Settings};
-use crate::library::{Draft, Revision, Store, Target};
+use crate::library::{Contents, Draft, Revision, Store, Target};
 use crate::play::{Games, Gate, Session};
 use crate::queue::{
     Cancel, Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply,
@@ -72,6 +72,7 @@ pub struct Grants {
     pub edit: bool,
     /// Does not extend access to the created instance.
     pub create: bool,
+    pub delete: bool,
     /// Lets Play and creation move the window's selection too.
     pub select: bool,
     /// Manages the accounts, together with access to every instance.
@@ -106,6 +107,7 @@ impl Grants {
             read: true,
             edit: true,
             create: true,
+            delete: true,
             select: true,
             accounts: true,
             java: true,
@@ -154,6 +156,10 @@ impl Grants {
             Work::EditInstance(id) => self.edit && self.instance(*id),
             Work::SelectInstance(id) => self.select && self.instance(*id),
             Work::ResolveInstance(id) => self.play && self.instance(*id),
+            Work::DeleteInstance { instance, .. } | Work::CheckContents(instance) => {
+                self.delete && self.instance(*instance)
+            }
+            Work::OpenFolder(id) => self.window && self.instance(*id),
             Work::ChangeAccount(_) => self.manages_accounts(),
             Work::EditSettings => self.edits_settings(),
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
@@ -271,6 +277,7 @@ enum Value {
     Instances(Vec<Instance>),
     Instance(Box<Instance>),
     Created(i64),
+    Contents(Contents),
     Done,
 }
 
@@ -1071,6 +1078,63 @@ impl Client {
         )
     }
 
+    /// What deleting it would take.
+    pub fn instance_contents(&self, id: i64) -> Result<Pending<Contents>, Refusal> {
+        self.library_work(
+            Work::CheckContents(id),
+            move |inner| Ok(Value::Contents(inner.store.contents(id)?)),
+            |value| match value {
+                Value::Contents(contents) => Some(contents),
+                _ => None,
+            },
+        )
+    }
+
+    /// Sends its folder to the Recycle Bin. Refused while the instance is prepared or played.
+    /// The newest one left takes its selection.
+    pub fn delete_instance(&self, target: Target) -> Result<Pending<()>, Refusal> {
+        let instance = target.instance;
+        let work = |name| Work::DeleteInstance { instance, name };
+        if !self.access.rights().grants.covers(&work(String::new())) {
+            return Err(Refusal::Denied);
+        }
+        if self.inner.in_use(instance) {
+            return Err(Refusal::InUse);
+        }
+        let name = {
+            let loaded = self.inner.loaded.lock().unwrap();
+            let mut items = loaded.iter().flat_map(|loaded| &loaded.items);
+            let item = items.find(|item| item.id == instance);
+            item.ok_or(Refusal::MissingProject)?.name.clone()
+        };
+        self.library_work(
+            work(name),
+            move |inner| {
+                // A Play that starts from here on waits for this, and finds it gone.
+                if inner.in_use(instance) {
+                    return Err(Stop::Failed(i18n::INSTANCE_IN_USE.into()));
+                }
+                inner.store.delete(target)?;
+                inner.change(|items| items.retain(|item| item.id != instance))?;
+                inner.announce_instances(&[instance]);
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
+    }
+
+    /// Shows the folder to the user, and tells nothing about it to this client.
+    pub fn open_folder(&self, id: i64) -> Result<Pending<()>, Refusal> {
+        self.library_work(
+            Work::OpenFolder(id),
+            move |inner| {
+                inner.store.open_folder(id)?;
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
+    }
+
     pub fn select_instance(&self, id: i64) -> Result<Pending<()>, Refusal> {
         self.library_work(
             Work::SelectInstance(id),
@@ -1491,6 +1555,7 @@ impl Shared {
 mod tests {
     mod access;
     mod accounts;
+    mod deletion;
     mod java;
     mod settings;
     mod window;
@@ -1545,11 +1610,34 @@ mod tests {
             let entry = format!("resolve {} {select}", target.instance);
             self.ran.lock().unwrap().push(entry);
             let items = self.items.lock().unwrap();
-            let item = items.iter().find(|i| i.id == target.instance).unwrap();
+            let item = items.iter().find(|i| i.id == target.instance);
+            let item = item.ok_or(i18n::INSTANCE_MISSING.to_string())?;
             if item.revision() != target.revision {
                 return Err(Stop::Stale);
             }
             Ok(item.clone())
+        }
+        fn delete(&self, target: Target) -> Result<(), Stop> {
+            self.resolve(target, false)?;
+            let entry = format!("delete {}", target.instance);
+            self.ran.lock().unwrap().push(entry);
+            let mut items = self.items.lock().unwrap();
+            items.retain(|item| item.id != target.instance);
+            Ok(())
+        }
+        fn contents(&self, instance: i64) -> Result<Contents, Stop> {
+            self.ran
+                .lock()
+                .unwrap()
+                .push(format!("contents {instance}"));
+            Ok(Contents {
+                folder: true,
+                worlds: 2,
+            })
+        }
+        fn open_folder(&self, instance: i64) -> Result<(), Stop> {
+            self.ran.lock().unwrap().push(format!("folder {instance}"));
+            Ok(())
         }
         fn select(&self, instance: i64) -> Result<(), String> {
             self.ran.lock().unwrap().push(format!("select {instance}"));

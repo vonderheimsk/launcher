@@ -243,6 +243,7 @@ impl Launcher {
         };
         let saving = self.accounts.saving
             || self.settings.saving
+            || self.deleting.as_ref().is_some_and(|asked| asked.saving)
             || self.form.as_ref().is_some_and(|f| f.saving);
         if saving || self.coordinator.activity().library || cancel && !self.coordinator.stopped() {
             return false;

@@ -13,3 +13,6 @@ gpui-component = "1"
 gpui_platform = { version = "0.3", default-features = false }
 launcher-platform = { path = "../launcher-platform" }
 raw-window-handle = "0.6"
+
+[dev-dependencies]
+anyhow = "1"

@@ -150,6 +150,10 @@ impl Launcher {
     /// Follows changes made elsewhere while nothing is typed here.
     pub(super) fn refresh_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_settings(window, cx);
+        // Its end leaves the screen.
+        if self.deleting.as_ref().is_some_and(|asked| asked.saving) {
+            return;
+        }
         let form = self.form.as_ref().filter(|form| form.untouched(cx));
         let Some(item) = form.and_then(|form| form.item.as_ref()) else {
             return;
@@ -371,7 +375,9 @@ impl Launcher {
                             .child(section().child(name_field(form, off)))
                             .child(section().child(self.account_field(form, off, cx)))
                             .child(self.java_section(form, item, off, cx))
-                            .children(self.jvm_sections(form, item, off, cx)),
+                            .children(self.jvm_sections(form, item, off, cx))
+                            .child(section().child(self.folder_section(item, form.saving, cx)))
+                            .child(section().child(self.delete_section(item, off, cx))),
                     ),
             )
             .child(

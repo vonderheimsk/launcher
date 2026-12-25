@@ -1,10 +1,12 @@
 pub mod catalog;
 mod download;
 mod endpoints;
+mod folders;
 mod java;
 pub mod memory;
 mod pack;
 mod schema;
+pub mod shell;
 pub mod signal;
 mod vanilla;
 pub mod versions;
@@ -17,11 +19,12 @@ use launcher_core::{
     accounts::{AccountChange, Roster},
     i18n,
     jvm::JvmSettings,
-    library::{Draft, Store, Target},
+    library::{Contents, Draft, Store, Target},
     nickname,
     queue::Stop,
 };
 use rusqlite::{Connection, params};
+use shell::{Explorer, Shell};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -30,6 +33,7 @@ use std::{
 };
 
 pub struct Library {
+    root: PathBuf,
     db: Connection,
     _lock: File,
 }
@@ -56,7 +60,12 @@ impl Library {
         }
         let mut db = Connection::open(root.join("library.sqlite3"))?;
         schema::initialize(&mut db, root)?;
-        Ok(Self { db, _lock: lock })
+        folders::settle_all(root, &mut db);
+        Ok(Self {
+            root: root.into(),
+            db,
+            _lock: lock,
+        })
     }
 
     pub fn list(&self) -> Result<Vec<Instance>> {
@@ -68,15 +77,16 @@ impl Library {
         let player = schema::player(&tx, draft.account)?;
         let mut item = draft.validated(0, &player).map_err(anyhow::Error::msg)?;
         unique(&tx, &item)?;
+        item.id = folders::next_id(&tx)?;
         tx.execute(
-            "INSERT INTO instances(name,account,config) VALUES (?,?,?)",
+            "INSERT INTO instances(id,name,account,config) VALUES (?,?,?,?)",
             params![
+                item.id,
                 item.name,
                 item.account,
                 serde_json::to_string(&item.config)?
             ],
         )?;
-        item.id = tx.last_insert_rowid();
         if selected {
             select(&tx, item.id)?;
         }
@@ -106,6 +116,7 @@ impl Library {
     }
 
     pub fn resolve(&mut self, target: Target, selected: bool) -> Result<Instance, Stop> {
+        self.settle(target.instance)?;
         let tx = self.db.transaction().map_err(stop)?;
         let item = current(&tx, target)?;
         if selected {
@@ -113,6 +124,32 @@ impl Library {
         }
         tx.commit().map_err(stop)?;
         Ok(item)
+    }
+
+    fn settle(&mut self, id: i64) -> Result<(), Stop> {
+        folders::settle(&self.root, &mut self.db, id).map_err(stop)
+    }
+
+    /// Sends its folder to the Recycle Bin. The newest instance left takes its selection.
+    pub fn delete(&mut self, target: Target, shell: &dyn Shell) -> Result<(), Stop> {
+        self.settle(target.instance)?;
+        let item = current(&self.db, target)?;
+        folders::delete(&self.root, &mut self.db, &item, shell).map_err(stop)
+    }
+
+    pub fn contents(&mut self, id: i64) -> Result<Contents, Stop> {
+        self.settle(id)?;
+        folders::contents(&self.root, id).map_err(stop)
+    }
+
+    /// Creates the folder when the instance was never played.
+    pub fn open_folder(&mut self, id: i64, shell: &dyn Shell) -> Result<(), Stop> {
+        self.settle(id)?;
+        let item = schema::get(&self.db, id).map_err(stop)?;
+        let item = item.ok_or_else(|| Stop::Failed(i18n::INSTANCE_MISSING.into()))?;
+        let dir = folders::of(&self.root, item.id);
+        fs::create_dir_all(&dir).map_err(stop)?;
+        shell.open(&dir).map_err(stop)
     }
 
     pub fn select(&self, id: i64) -> Result<()> {
@@ -222,13 +259,19 @@ fn stop(error: impl Into<anyhow::Error>) -> Stop {
 /// Opens the library on the first load and keeps it locked.
 pub struct LibraryStore {
     root: Result<PathBuf, String>,
+    shell: Box<dyn Shell>,
     library: Mutex<Option<Library>>,
 }
 
 impl LibraryStore {
     pub fn new(root: Result<PathBuf, String>) -> Self {
+        Self::with_shell(root, Explorer)
+    }
+
+    pub fn with_shell(root: Result<PathBuf, String>, shell: impl Shell + 'static) -> Self {
         Self {
             root,
+            shell: Box::new(shell),
             library: Mutex::default(),
         }
     }
@@ -273,6 +316,18 @@ impl Store for LibraryStore {
 
     fn resolve(&self, target: Target, select: bool) -> Result<Instance, Stop> {
         self.with(|library| library.resolve(target, select))
+    }
+
+    fn delete(&self, target: Target) -> Result<(), Stop> {
+        self.with(|library| library.delete(target, &*self.shell))
+    }
+
+    fn contents(&self, instance: i64) -> Result<Contents, Stop> {
+        self.with(|library| library.contents(instance))
+    }
+
+    fn open_folder(&self, instance: i64) -> Result<(), Stop> {
+        self.with(|library| library.open_folder(instance, &*self.shell))
     }
 
     fn select(&self, instance: i64) -> Result<(), String> {
