@@ -16,3 +16,6 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 anyhow = "1"
+
+[build-dependencies]
+embed-resource = "3"

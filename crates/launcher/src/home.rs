@@ -1,5 +1,5 @@
 use super::*;
-use gpui::Div;
+use gpui::{Bounds, Div, PathBuilder, Pixels, canvas, point};
 use gpui_component::menu::PopupMenuItem;
 use launcher_core::coordinator::AccountQuestion;
 
@@ -10,25 +10,49 @@ pub(super) fn icon(code: &'static str) -> Div {
         .child(code)
 }
 
-/// The torch of the launcher, two points for each texel.
-fn torch() -> impl IntoElement {
-    let parts = [
-        (3, 5, 2, 7, 0x8a6440),
-        (4, 5, 1, 7, 0x6b4b2e),
-        (2, 2, 4, 3, TORCH),
-        (3, 1, 2, 1, TORCH),
-        (3, 3, 2, 2, 0xfff6dc),
+/// The logo: a step of blocks, and the last one about to land.
+fn logo() -> impl IntoElement {
+    const FACES: [(u32, &[(f32, f32)]); 8] = [
+        (0xfbfbfd, &[(9., 2.), (15., 5.), (9., 8.), (3., 5.)]),
+        (0x7d8190, &[(15., 5.), (9., 8.), (9., 14.), (15., 11.)]),
+        (0xfbfbfd, &[(15., 11.), (21., 14.), (15., 17.), (9., 14.)]),
+        (0x7d8190, &[(21., 14.), (15., 17.), (15., 23.), (21., 20.)]),
+        (
+            0xc9ccd6,
+            &[
+                (3., 5.),
+                (9., 8.),
+                (9., 14.),
+                (15., 17.),
+                (15., 23.),
+                (3., 17.),
+            ],
+        ),
+        (
+            0xffe3a1,
+            &[(15., 4.5), (19.5, 6.75), (15., 9.), (10.5, 6.75)],
+        ),
+        (
+            0xc98516,
+            &[(19.5, 6.75), (15., 9.), (15., 13.5), (19.5, 11.25)],
+        ),
+        (
+            TORCH,
+            &[(10.5, 6.75), (15., 9.), (15., 13.5), (10.5, 11.25)],
+        ),
     ];
-    let parts = parts.map(|(x, y, w, h, color)| {
-        let [x, y, w, h] = [x, y, w, h].map(|n: i32| px(n as f32 * 2.));
-        div().absolute().left(x).top(y).w(w).h(h).bg(rgb(color))
-    });
-    div()
-        .relative()
-        .flex_shrink_0()
-        .w(px(16.))
-        .h(px(24.))
-        .children(parts)
+    let paint = |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut gpui::App| {
+        for (color, points) in FACES {
+            let points = points.iter();
+            let points = points.map(|&(x, y)| bounds.origin + point(px(x), px(y)));
+            let mut path = PathBuilder::fill();
+            path.add_polygon(&points.collect::<Vec<_>>(), true);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
+            }
+        }
+    };
+    canvas(|_, _, _| (), paint).flex_shrink_0().size(px(24.))
 }
 
 impl Launcher {
@@ -181,7 +205,7 @@ impl Launcher {
             .bg(rgb(BG))
             .border_b_1()
             .border_color(white(0.09))
-            .child(torch())
+            .child(logo())
             .child(self.pages(window, cx))
             .child(tip("new-tip", i18n::NEW_INSTANCE.into(), new))
             .child(div().flex_1())
