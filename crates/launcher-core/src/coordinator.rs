@@ -26,8 +26,8 @@ use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
 use recording::Recording;
 pub use window::{
-    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaField, JvmField, LeaveAnswer,
-    Order, Turn, VersionFilter, View, WindowAction, WindowArea,
+    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaAnswer, JavaField, JvmField,
+    LeaveAnswer, Order, Turn, VersionFilter, View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {

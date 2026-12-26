@@ -1,6 +1,7 @@
 use super::{Client, Coordinator, Grants, Instances, Refusal};
 use crate::catalog::{Category, Loader, Source};
 use crate::library::Layout;
+use crate::places::Place;
 use crate::queue::{Answer, Reply, reply};
 use crate::tasks::TaskId;
 use crate::versions::Kind;
@@ -34,7 +35,7 @@ pub enum WindowAction {
     /// For the question about an unsaved change.
     AnswerLeave(LeaveAnswer),
     /// Whether to play with a Java that Minecraft does not ask for.
-    AnswerJava(bool),
+    AnswerJava(JavaAnswer),
     /// Whether to play although memory may run short.
     AnswerMemory(bool),
     Show(View),
@@ -76,6 +77,8 @@ pub enum Field {
     Name(String),
     /// `None` follows the default account.
     Account(Option<i64>),
+    /// The island of an instance that already exists.
+    Place(Place),
     /// The reference pack, or Vanilla.
     Pack(bool),
     /// Own memory, starting from the values in use, or the default.
@@ -85,6 +88,14 @@ pub enum Field {
     /// Only for a group with own values.
     Jvm(JvmField),
     Java(JavaField),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JavaAnswer {
+    Back,
+    /// Saves `Automatic` in the instance, and then plays.
+    Automatic,
+    Anyway,
 }
 
 /// As typed. It is read when it is saved.
@@ -224,7 +235,10 @@ impl WindowAction {
                 Self::AnswerDelete(true) => grants.delete,
                 // The question is about an instance or about the defaults.
                 Self::AnswerLeave(LeaveAnswer::Save) => grants.edit || grants.edits_settings(),
-                Self::AnswerJava(true) | Self::AnswerMemory(true) => grants.play,
+                Self::AnswerJava(JavaAnswer::Automatic) => {
+                    grants.play && grants.edit && grants.java
+                }
+                Self::AnswerJava(JavaAnswer::Anyway) | Self::AnswerMemory(true) => grants.play,
                 Self::AskAccount(_) | Self::AnswerAccount(true) => grants.manages_accounts(),
                 Self::SearchCatalog(_) | Self::RetrySource(_) | Self::PageCatalog(_) => {
                     grants.search

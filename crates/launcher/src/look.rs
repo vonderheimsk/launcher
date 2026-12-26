@@ -2,8 +2,8 @@
 use crate::actions;
 use gpui::{
     Animation, AnimationExt, App, Bounds, BoxShadow, DismissEvent, Div, ElementId, Entity,
-    Focusable, FontWeight, Hsla, Pixels, SharedString, Size, Stateful, StyleRefinement, Window,
-    canvas, div, prelude::*, px, relative, rgb,
+    EventEmitter, Focusable, FontWeight, Hsla, Pixels, SharedString, Size, Stateful,
+    StyleRefinement, Window, canvas, div, prelude::*, px, relative, rgb,
 };
 use gpui_component::{
     Disableable, Theme, ThemeMode,
@@ -488,17 +488,27 @@ pub(super) fn dropdown(
     trigger: Button,
     items: impl Fn(PopupMenu) -> PopupMenu + 'static,
 ) -> Popover {
+    popup(id, trigger, move |window, cx| {
+        PopupMenu::build(window, cx, |menu, _, _| items(menu))
+    })
+}
+
+/// Opens what `build` makes, with the focus in it, until it dismisses itself.
+pub(super) fn popup<V: Focusable + Render + EventEmitter<DismissEvent>>(
+    id: &'static str,
+    trigger: Button,
+    build: impl Fn(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Popover {
     let popover = SharedString::from(format!("menu-{id}"));
     Popover::new(popover.clone())
         .appearance(false)
         .overlay_closable(false)
         .trigger(trigger)
         .content(move |_, window, cx| {
-            let slot =
-                window.use_keyed_state(popover.clone(), cx, |_, _| None::<Entity<PopupMenu>>);
+            let slot = window.use_keyed_state(popover.clone(), cx, |_, _| None::<Entity<V>>);
             let open = slot.read(cx).clone();
             let menu = open.unwrap_or_else(|| {
-                let menu = PopupMenu::build(window, cx, |menu, _, _| items(menu));
+                let menu = build(window, cx);
                 menu.focus_handle(cx).focus(window, cx);
                 let owner = cx.entity().downgrade();
                 let gone = slot.downgrade();
@@ -565,6 +575,14 @@ pub(super) fn lit_card(
 
 /// Rows with a line between them.
 pub(super) fn panel(rows: impl IntoIterator<Item = Div>) -> Div {
+    noted_panel(None, rows)
+}
+
+/// The same, with what matters to every row above them.
+pub(super) fn noted_panel(
+    notes: impl IntoIterator<Item = Div>,
+    rows: impl IntoIterator<Item = Div>,
+) -> Div {
     let rows = rows.into_iter().enumerate();
     v_flex()
         .rounded(px(14.))
@@ -572,6 +590,7 @@ pub(super) fn panel(rows: impl IntoIterator<Item = Div>) -> Div {
         .border_color(white(0.1))
         .bg(rgb(PANEL))
         .py_1()
+        .children(notes)
         .children(rows.map(|(i, row)| {
             row.mx_5()
                 .py(px(18.))
@@ -597,6 +616,25 @@ pub(super) fn row(about: impl IntoElement, hint: impl Into<SharedString>, contro
             )
             .child(controls),
     )
+}
+
+/// Shows the chosen one and opens the others.
+pub(super) fn select(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    ink: u32,
+    off: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Button {
+    let label = div().flex_1().min_w_0().truncate().child(label.into());
+    let label = label.text_color(rgb(ink));
+    let arrow = crate::home::icon("\u{e70d}").text_size(px(10.));
+    button(id, Kind::Quiet, off, window, cx)
+        .w_full()
+        .h(px(36.))
+        .font_weight(FontWeight::NORMAL)
+        .child(h_flex().w_full().gap_2().child(label).child(arrow))
 }
 
 /// The frame of a screen: its title and what comes below, in a column of at most `width`.

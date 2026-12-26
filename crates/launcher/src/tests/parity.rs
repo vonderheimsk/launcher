@@ -260,8 +260,9 @@ fn describe(app: &Launcher, cx: &gpui::App) -> String {
         let (refused, asks) = (&form.refused, app.asks_to_leave());
         let (memory, options, jvm) = (form.own_memory, form.own_options, form.jvm.describe(cx));
         let java = form.java.describe(cx);
+        let place = form.place;
         format!(
-            "{name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks} {memory} {options} {jvm} {java}"
+            "{place:?} {name} {account:?} {label} {target:?} {saving} {stale} {refused:?} {asks} {memory} {options} {jvm} {java}"
         )
     });
     let library = app.search.read(cx).value();
@@ -420,9 +421,10 @@ fn session() -> Vec<Step> {
         ok(AnswerLeave(LeaveAnswer::Save)),
         ok(own_options(false)),
         ok(own_memory(false)),
+        ok(SetDraft(Field::Place(Place::Igloo))),
         ok(Show(View::Home)),
         ok(AnswerLeave(LeaveAnswer::Save)),
-        no(AnswerJava(false)),
+        no(AnswerJava(JavaAnswer::Back)),
         no(java(JavaField::Automatic)),
         ok(OpenDraft(Some(1))),
         no(temurin("8")),
@@ -448,17 +450,25 @@ fn session() -> Vec<Step> {
         PlayHere,
         no(Show(View::Settings)),
         no(OpenDraft(Some(1))),
-        ok(AnswerJava(false)),
-        no(AnswerJava(true)),
+        ok(AnswerJava(JavaAnswer::Back)),
+        no(AnswerJava(JavaAnswer::Anyway)),
         PlayHere,
-        ok(AnswerJava(true)),
+        ok(AnswerJava(JavaAnswer::Anyway)),
         // The answer was kept.
         PlayHere,
-        no(AnswerJava(true)),
+        no(AnswerJava(JavaAnswer::Anyway)),
+        no(AnswerJava(JavaAnswer::Automatic)),
         ok(OpenDraft(Some(1))),
-        ok(java(JavaField::Automatic)),
+        ok(java(JavaField::Local("C:\\new\\java.exe".into()))),
+        // As both sessions find it.
+        ok(SetDraft(Field::Place(Place::Desert))),
         ok(Show(View::Home)),
         ok(AnswerLeave(LeaveAnswer::Save)),
+        PlayHere,
+        ok(AnswerJava(JavaAnswer::Automatic)),
+        // It plays without a question from now on.
+        PlayHere,
+        no(AnswerJava(JavaAnswer::Back)),
         no(maximum("4096")),
         no(DiscardSettings),
         no(ReloadSettings),
@@ -537,6 +547,7 @@ fn session() -> Vec<Step> {
         ok(OpenDraft(None)),
         no(own_memory(true)),
         no(memory("4096")),
+        no(SetDraft(Field::Place(Place::Lake))),
         Do(SetDraft(Field::Account(Some(9))), Err(MissingAccount)),
         ok(SetDraft(Field::Account(Some(2)))),
         ok(SetDraft(Field::Account(None))),
@@ -616,7 +627,7 @@ pub(super) async fn run(
     action: WindowAction,
     cx: &mut AsyncApp,
 ) -> Done {
-    let plays = action == WindowAction::AnswerJava(true);
+    let plays = action == WindowAction::AnswerJava(JavaAnswer::Anyway);
     let done = match client {
         Some(client) => client.act(action).await,
         None => {
@@ -1114,7 +1125,7 @@ async fn accounts(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut As
         act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
         settle(shown.0, cx).await;
         let mut found = 0;
-        for _ in 0..14 {
+        for _ in 0..24 {
             press(shown.0, "tab", cx).await;
             found += usize::from(focus_in(shown.0, "Popover", cx));
             if found > skip {
@@ -1321,8 +1332,8 @@ async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], c
     // The question of the user belongs to the user. Escape cancels it.
     play_as(shown, None, 2, cx).await;
     assert!(asks(cx));
-    for yes in [false, true] {
-        let done = run(shown, Some(client), AnswerJava(yes), cx).await;
+    for answer in [JavaAnswer::Back, JavaAnswer::Automatic, JavaAnswer::Anyway] {
+        let done = run(shown, Some(client), AnswerJava(answer), cx).await;
         assert_eq!(done, Err(Refusal::FormInUse));
     }
     settle(shown.0, cx).await;
@@ -1331,9 +1342,12 @@ async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], c
 
     // The user may answer for a client. Another client may not.
     play_as(shown, Some(client), 2, cx).await;
-    let done = run(shown, Some(other), AnswerJava(false), cx).await;
+    let done = run(shown, Some(other), AnswerJava(JavaAnswer::Back), cx).await;
     assert_eq!(done, Err(Refusal::FormInUse));
-    assert_eq!(run(shown, None, AnswerJava(false), cx).await, Ok(()));
+    assert_eq!(
+        run(shown, None, AnswerJava(JavaAnswer::Back), cx).await,
+        Ok(())
+    );
 
     // A Play from outside the window only leaves the reason here.
     client.play(named(&owner, 2).target(), |_| {}).unwrap();
@@ -1354,15 +1368,55 @@ async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], c
     for _ in 0..2 {
         play_as(shown, Some(&player), 2, cx).await;
         assert_eq!(
-            run(shown, Some(&player), AnswerJava(true), cx).await,
+            run(shown, Some(&player), AnswerJava(JavaAnswer::Anyway), cx).await,
             Ok(())
         );
         pause(cx).await;
         failed(cx);
         assert_eq!(accepted(), None);
     }
+
+    // Going back to the automatic Java changes the instance, so it needs more than Play.
+    let automatic = AnswerJava(JavaAnswer::Automatic);
+    let reader = Grants {
+        edit: false,
+        ..Grants::owner()
+    };
+    let reader = shared.client("reader", reader);
+    for by in [&player, &reader] {
+        play_as(shown, Some(by), 2, cx).await;
+        let done = run(shown, Some(by), automatic.clone(), cx).await;
+        assert_eq!(done, Err(Refusal::Denied));
+        // The other answers are still there.
+        assert!(asks(cx));
+        let back = AnswerJava(JavaAnswer::Back);
+        assert_eq!(run(shown, Some(by), back, cx).await, Ok(()));
+    }
+    let own = || named(&owner, 2).config.overrides.java;
+    // The Java changed while the question was open, so nothing plays.
+    play_as(shown, Some(client), 2, cx).await;
+    let local = Java::Local("C:\\other\\java.exe".into());
+    choose(Some(local.clone())).await;
+    let plays = owner.plays().len();
+    let done = run(shown, Some(client), automatic.clone(), cx).await;
+    pause(cx).await;
+    let message = shown.1.read_with(cx, |app, _| app.reason());
+    assert_eq!((done, message), (Ok(()), i18n::STALE_INSTANCE.into()));
+    assert_eq!((own(), owner.plays().len()), (Some(local), plays));
+    // It keeps the automatic Java, also when the preparation fails.
+    play_as(shown, Some(client), 2, cx).await;
+    assert_eq!(run(shown, Some(client), automatic, cx).await, Ok(()));
+    pause(cx).await;
+    failed(cx);
+    assert_eq!(own(), None);
+    choose(newer()).await;
+    pause(cx).await;
+
     play_as(shown, None, 2, cx).await;
-    assert_eq!(run(shown, None, AnswerJava(true), cx).await, Ok(()));
+    assert_eq!(
+        run(shown, None, AnswerJava(JavaAnswer::Anyway), cx).await,
+        Ok(())
+    );
     assert_eq!(accepted(), Some(ASKED));
     play_as(shown, Some(&player), 2, cx).await;
     failed(cx);
@@ -1456,7 +1510,7 @@ async fn several(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
         assert!(asks(cx));
         for (by, action, refusal) in [
             (Some(other), AnswerMemory(true), Refusal::FormInUse),
-            (who, AnswerJava(true), Refusal::Unavailable),
+            (who, AnswerJava(JavaAnswer::Anyway), Refusal::Unavailable),
             (who, Show(View::Discover), Refusal::Unavailable),
         ] {
             assert_eq!(run(shown, by, action, cx).await, Err(refusal));

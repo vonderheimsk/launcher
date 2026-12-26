@@ -22,7 +22,7 @@ impl Launcher {
     }
 
     /// The instance that has its screen open.
-    fn open_instance(&self) -> Option<i64> {
+    pub(super) fn open_instance(&self) -> Option<i64> {
         let form = self.form.as_ref();
         let form = form.filter(|_| self.at_home() && !self.versions.open)?;
         form.item.as_ref().map(|item| item.id)
@@ -129,6 +129,8 @@ impl Launcher {
             .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
             .on_click(cx.listener(move |app, _, window, cx| {
                 if app.open_instance() != Some(id) {
+                    // The island flies only from its own card.
+                    app.page = instance::Page::Other;
                     app.act(WindowAction::OpenDraft(Some(id)), window, cx);
                 }
             }))

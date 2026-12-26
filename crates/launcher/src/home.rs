@@ -196,34 +196,4 @@ impl Launcher {
                     .children(settings.map(|b| tip("settings-tip", i18n::SETTINGS.into(), b))),
             )
     }
-
-    pub(super) fn play_button(
-        &self,
-        item: &Instance,
-        id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let play = self.active_play(item.id);
-        let launch = item.clone();
-        let label = if !item.config.playable() {
-            i18n::UNSUPPORTED
-        } else if let Some(play) = play {
-            match play.progress {
-                Progress::Running => i18n::IN_GAME,
-                _ => self.hold(play.task).unwrap_or(i18n::PREPARING_ACTION),
-            }
-        } else {
-            i18n::PLAY
-        };
-        Button::new((id, item.id as usize))
-            .primary()
-            .disabled(play.is_some() || !item.config.playable() || self.unsaved(item.id, cx))
-            .child(icon("\u{e768}").text_size(px(13.)))
-            .child(label)
-            .on_click(cx.listener(move |app, _, window, cx| {
-                let client = app.client.clone();
-                let _ = app.start(&client, &launch, cx);
-                app.focus_question(window, cx);
-            }))
-    }
 }

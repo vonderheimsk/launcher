@@ -1,6 +1,6 @@
 //! The folder of the instance on screen, and the question before deleting it.
 use super::*;
-use crate::closing::Dialog;
+use crate::{closing::Dialog, instance::Row};
 use gpui::Div;
 use launcher_core::library::Contents;
 
@@ -38,10 +38,18 @@ impl Launcher {
     ) -> Done {
         self.shown(by, id, cx)?;
         let pending = by.open_folder(id)?;
+        if let Some(form) = &mut self.form {
+            form.folder = None;
+        }
         cx.spawn_in(window, async move |this, cx| {
             if let Err(stop) = pending.reply.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.refuse(stop.message());
+                    let shown = app.form.as_mut();
+                    let shown = shown.filter(|form| form.item.as_ref().is_some_and(|i| i.id == id));
+                    match shown {
+                        Some(form) => form.folder = Some(stop.message()),
+                        None => app.fail(stop.message()),
+                    }
                     cx.notify();
                 });
             }
@@ -179,37 +187,39 @@ impl Launcher {
         }
     }
 
-    pub(super) fn folder_section(
+    pub(super) fn folder_row(
         &self,
+        form: &Form,
         item: &Instance,
-        saving: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Row {
         let id = item.id;
-        row(i18n::FOLDER_HINT).child(
-            Button::new("open-folder")
-                .label(i18n::OPEN_FOLDER)
-                .disabled(saving)
-                .on_click(
-                    cx.listener(move |app, _, w, cx| app.act(WindowAction::OpenFolder(id), w, cx)),
-                ),
-        )
+        let open = button("open-folder", Kind::Quiet, form.saving, window, cx)
+            .h(px(36.))
+            .label(i18n::OPEN_FOLDER)
+            .on_click(
+                cx.listener(move |app, _, w, cx| app.act(WindowAction::OpenFolder(id), w, cx)),
+            );
+        Row::slim(i18n::FOLDER, i18n::FOLDER_HINT, open).error(form.folder.as_deref())
     }
 
-    pub(super) fn delete_section(&self, item: &Instance, off: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn delete_row(
+        &self,
+        item: &Instance,
+        off: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Row {
         let id = item.id;
-        let hint = match self.in_use(id) {
-            true => i18n::INSTANCE_IN_USE,
-            false => i18n::DELETE_HINT,
-        };
-        row(hint).child(
-            Button::new("delete-instance")
-                .label(i18n::DELETE_INSTANCE)
-                .disabled(off)
-                .on_click(
-                    cx.listener(move |app, _, w, cx| app.act(WindowAction::AskDelete(id), w, cx)),
-                ),
-        )
+        let delete = button("delete-instance", Kind::Danger, off, window, cx)
+            .h(px(36.))
+            .label(i18n::DELETE)
+            .accessibility_label(i18n::DELETE_INSTANCE)
+            .on_click(
+                cx.listener(move |app, _, w, cx| app.act(WindowAction::AskDelete(id), w, cx)),
+            );
+        Row::slim(i18n::DELETE_INSTANCE, i18n::DELETE_HINT, delete)
     }
 
     pub(super) fn delete_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
@@ -257,11 +267,4 @@ impl Launcher {
         let question = question.map(|q| (q.item.id, q.contents, q.saving, &q.refused));
         format!("{question:?}")
     }
-}
-
-fn row(hint: &'static str) -> Div {
-    h_flex()
-        .gap_4()
-        .justify_between()
-        .child(div().flex_1().min_w_0().child(muted(hint)))
 }

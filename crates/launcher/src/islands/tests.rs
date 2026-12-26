@@ -41,3 +41,16 @@ impl Islands {
         cx.notify();
     }
 }
+
+impl Islands {
+    /// Where the island on its way lands, and whether it left yet.
+    pub fn flight(&self) -> Option<(Spot, bool)> {
+        self.flight
+            .as_ref()
+            .map(|flight| (flight.to, flight.started()))
+    }
+
+    pub fn shows(&self, spot: Spot) -> bool {
+        self.shown.contains_key(&spot)
+    }
+}

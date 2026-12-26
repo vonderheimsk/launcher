@@ -1,11 +1,7 @@
 use super::*;
-use crate::home::icon;
-use crate::settings::{notes, section};
-use gpui::Div;
-use gpui_component::{
-    Selectable, Sizable,
-    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
-};
+use crate::{home::icon, instance::Row, settings::mono, tasks::CloseTasks};
+use gpui::{DismissEvent, EventEmitter, Focusable, WeakEntity};
+use gpui_component::input::{MoveDown, MoveUp};
 use launcher_core::{
     config::Java,
     coordinator::JavaField,
@@ -218,120 +214,292 @@ impl Launcher {
         mismatch.map(note).into_iter().collect()
     }
 
-    pub(super) fn java_section(
+    pub(super) fn java_row(
         &self,
         form: &Form,
         item: &Instance,
         off: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Row {
         let java = &form.java;
-        let button = |id: &'static str, label, chosen: bool, field, cx: &mut Context<Self>| {
-            let action = WindowAction::SetDraft(Field::Java(field));
-            Button::new(id)
-                .small()
-                .label(label)
-                .selected(chosen)
-                .disabled(off)
-                .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
-        };
-        let temurin = matches!(java.choice, Choice::Temurin(_));
         let typed = java.path.read(cx).value().to_string();
-        let choices = h_flex()
-            .gap_2()
-            .child(button(
-                "java-automatic",
-                i18n::JAVA_AUTOMATIC,
-                java.choice == Choice::Automatic,
-                JavaField::Automatic,
-                cx,
-            ))
-            .child(button(
-                "java-temurin",
-                i18n::JAVA_TEMURIN,
-                temurin,
-                JavaField::Temurin(None),
-                cx,
-            ))
-            .child(button(
+        let kinds = [
+            ("java-automatic", i18n::JAVA_AUTOMATIC, JavaField::Automatic),
+            ("java-temurin", i18n::JAVA_TEMURIN, JavaField::Temurin(None)),
+            (
                 "java-local",
                 i18n::JAVA_LOCAL,
-                java.choice == Choice::Local,
-                JavaField::Local(typed),
-                cx,
-            ));
-        let needed = java.needed.map(i18n::java_needed).unwrap_or_default();
-        section(i18n::JAVA, needed, None)
-            .child(choices)
-            .map(|el| match &java.choice {
-                Choice::Automatic => el.child(muted(i18n::JAVA_AUTOMATIC_HINT)),
-                Choice::Temurin(version) => el
-                    .child(self.java_versions(version.as_deref(), java.needed, off, cx))
-                    .child(muted(i18n::JAVA_TEMURIN_HINT)),
-                Choice::Local => {
-                    let input = Input::new(&java.path).aria_label(i18n::JAVA_PATH_LABEL);
-                    let browse = Button::new("java-browse")
-                        .label(i18n::JAVA_BROWSE)
-                        .disabled(off)
-                        .on_click(cx.listener(|app, _, w, cx| app.browse_java(cx, w)));
-                    let field = div().flex_1().min_w_0().child(input.disabled(off));
-                    el.child(h_flex().gap_2().child(field).child(browse))
-                        .child(muted(i18n::JAVA_LOCAL_HINT))
+                JavaField::Local(typed.clone()),
+            ),
+        ];
+        let chosen = match java.choice {
+            Choice::Automatic => 0,
+            Choice::Temurin(_) => 1,
+            Choice::Local => 2,
+        };
+        let kinds = kinds.into_iter().enumerate();
+        let kinds = kinds.map(|(n, (id, label, field))| {
+            let action = WindowAction::SetDraft(Field::Java(field));
+            segment(id, label, n == chosen, window, cx)
+                .disabled(off)
+                .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
+        });
+        let kinds: Vec<_> = kinds.collect();
+        let kinds = segments("java-kind", kinds, chosen, window, cx).w_full();
+        let controls = v_flex().child(kinds).map(|el| match &java.choice {
+            Choice::Automatic => el.child(muted(i18n::JAVA_AUTOMATIC_HINT)),
+            Choice::Temurin(version) => {
+                let minecraft = &item.config.minecraft;
+                let version = version.as_deref();
+                let field = self.java_versions(version, minecraft, java.needed, off, window, cx);
+                let el = el.child(field);
+                match &self.java_list {
+                    List::Failed(reason) => {
+                        let action = WindowAction::SetDraft(Field::Java(JavaField::Temurin(None)));
+                        let retry = button("java-retry", Kind::Quiet, off, window, cx)
+                            .h(px(30.))
+                            .label(i18n::RETRY)
+                            .on_click(
+                                cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)),
+                            );
+                        let reason = small(reason.clone(), ERROR).flex_1().min_w_0();
+                        el.child(h_flex().gap_3().child(reason).child(retry))
+                    }
+                    _ => el.child(muted(i18n::JAVA_TEMURIN_HINT)),
                 }
-            })
-            .children(notes(Self::java_notes(form, item, cx)))
+            }
+            Choice::Local => {
+                let input = Input::new(&java.path).aria_label(i18n::JAVA_PATH_LABEL);
+                let input = mono(input.disabled(off), cx);
+                let input = field("java-path", input, window, cx).flex_1().min_w_0();
+                let browse = button("java-browse", Kind::Quiet, off, window, cx)
+                    .h(px(36.))
+                    .label(i18n::JAVA_BROWSE)
+                    .on_click(cx.listener(|app, _, w, cx| app.browse_java(cx, w)));
+                el.child(h_flex().gap_2().child(input).child(browse))
+                    .child(muted(i18n::JAVA_LOCAL_HINT))
+            }
+        });
+        let old = item.config.overrides.own_java();
+        let theirs = self.theirs(form).map(|item| item.config.overrides);
+        let now = theirs.as_ref().map(|now| now.own_java());
+        let now =
+            now.filter(|now| *now != old && java.read(cx).as_ref().map(Option::as_ref) != Ok(*now));
+        let now = now.map(|now| match now {
+            Some(Java::Distribution { version, .. }) => i18n::java_version(version),
+            Some(Java::Local(path)) => path.clone(),
+            _ => i18n::JAVA_AUTOMATIC.into(),
+        });
+        // Without a version or a path, only the bar says it.
+        let wrong = java
+            .read(cx)
+            .err()
+            .filter(|_| !typed.is_empty() && chosen == 2);
+        let needed = java.needed;
+        let needed = needed.map(|major| i18n::java_needed(&item.config.minecraft, major));
+        Row::new(i18n::JAVA, needed.unwrap_or_default(), controls)
+            .warn(now.map(i18n::changed_to))
+            .error(wrong)
+            .warn(Self::java_notes(form, item, cx))
     }
 
+    /// The version chosen. A click opens the list, or reads it first.
     fn java_versions(
         &self,
         chosen: Option<&str>,
+        minecraft: &str,
         needed: Option<u8>,
         off: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let label = chosen.unwrap_or(i18n::JAVA_CHOOSE).to_string();
-        let again = |label, cx: &mut Context<Self>| {
-            let action = WindowAction::SetDraft(Field::Java(JavaField::Temurin(None)));
-            Button::new("java-list")
-                .label(label)
-                .disabled(off)
-                .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
+    ) -> gpui::AnyElement {
+        let loading = matches!(self.java_list, List::Loading);
+        let (label, ink) = match chosen {
+            _ if loading => (i18n::JAVA_LOADING.to_string(), MUTED),
+            Some(version) => (i18n::java_version(version), TEXT),
+            None => (i18n::JAVA_CHOOSE.into(), MUTED),
         };
-        let row = h_flex().gap_2();
+        let about = i18n::control(i18n::JAVA_VERSION, &label);
+        let trigger = select("java-version", label, ink, off || loading, window, cx);
+        let trigger = trigger.accessibility_label(about);
         let list = match &self.java_list {
-            List::Ready(list) => list,
-            List::Loading => return row.child(label).child(muted(i18n::JAVA_LOADING)),
-            List::Unread => return row.child(label).child(again(i18n::JAVA_CHANGE, cx)),
-            List::Failed(reason) => {
-                let reason = div().text_color(rgb(ERROR)).child(reason.clone());
-                let row = row.child(label).child(again(i18n::RETRY, cx));
-                return v_flex().gap_2().child(row).child(reason);
+            List::Ready(list) if !off => list.clone(),
+            _ => {
+                let action = WindowAction::SetDraft(Field::Java(JavaField::Temurin(None)));
+                let read = cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx));
+                return trigger.on_click(read).into_any_element();
             }
         };
-        // The ones that Minecraft asks for come first.
-        let mut list = list.clone();
-        list.sort_by_key(|version| temurin_major(version) != needed);
-        let button = Button::new("java-version")
-            .label(label)
-            .child(icon("\u{e70d}").text_size(px(10.)));
-        if off {
-            return row.child(button.disabled(true));
-        }
         let (app, chosen) = (cx.weak_entity(), chosen.map(str::to_owned));
-        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            let menu = menu.scrollable(true).max_h(px(240.));
-            list.iter().fold(menu, |menu, version| {
-                let (app, version) = (app.clone(), version.clone());
-                let checked = chosen.as_ref() == Some(&version);
-                let item = PopupMenuItem::new(version.clone()).checked(checked);
-                menu.item(item.on_click(move |_, window, cx| {
-                    let _ = app.update(cx, |app, cx| {
-                        let field = JavaField::Temurin(Some(version.clone()));
-                        app.act(WindowAction::SetDraft(Field::Java(field)), window, cx);
-                    });
-                }))
-            })
-        };
-        row.child(button.dropdown_menu(menu))
+        let title = i18n::java_for(minecraft);
+        let menu = popup("java-versions", trigger, move |window, cx| {
+            let (app, list) = (app.clone(), list.clone());
+            let (chosen, title) = (chosen.clone(), title.clone());
+            cx.new(|cx| Picker::new(app, list, chosen, title, needed, window, cx))
+        });
+        menu.overlay_closable(true).into_any_element()
+    }
+}
+
+/// The Temurin versions with a search. The ones that Minecraft asks for come first.
+struct Picker {
+    app: WeakEntity<Launcher>,
+    search: Entity<InputState>,
+    /// Those that Minecraft asks for, and the others.
+    groups: [(String, Vec<String>); 2],
+    chosen: Option<String>,
+    at: usize,
+    scroll: ScrollHandle,
+}
+
+impl EventEmitter<DismissEvent> for Picker {}
+
+impl Focusable for Picker {
+    fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        self.search.focus_handle(cx)
+    }
+}
+
+impl Picker {
+    fn new(
+        app: WeakEntity<Launcher>,
+        list: Vec<String>,
+        chosen: Option<String>,
+        title: String,
+        needed: Option<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::JAVA_FIND));
+        cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => {
+                this.at = 0;
+                this.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                if let Some(version) = this.found(cx).get(this.at).cloned() {
+                    this.take(version, window, cx);
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        let fits = |version: &String| temurin_major(version) == needed;
+        let (fit, others) = list.into_iter().partition(fits);
+        Self {
+            app,
+            search,
+            groups: [(title, fit), (i18n::JAVA_OTHERS.into(), others)],
+            chosen,
+            at: 0,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn matching<'a>(&self, list: &'a [String], cx: &gpui::App) -> Vec<&'a String> {
+        let text = self.search.read(cx).value();
+        let found = list.iter().filter(|version| version.contains(text.trim()));
+        found.collect()
+    }
+
+    fn found(&self, cx: &gpui::App) -> Vec<String> {
+        let groups = self.groups.iter();
+        let found = groups.flat_map(|(_, list)| self.matching(list, cx));
+        found.cloned().collect()
+    }
+
+    fn take(&mut self, version: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+        let field = Field::Java(JavaField::Temurin(Some(version)));
+        let app = self.app.clone();
+        window.defer(cx, move |window, cx| {
+            let act = |app: &mut Launcher, cx: &mut Context<Launcher>| {
+                app.act(WindowAction::SetDraft(field), window, cx)
+            };
+            let _ = app.update(cx, act);
+        });
+    }
+
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let count = self.found(cx).len() as isize;
+        if count > 0 {
+            self.at = (self.at as isize + by).rem_euclid(count) as usize;
+            // The titles are children of the list too.
+            let first = self.matching(&self.groups[0].1, cx).len();
+            let titles = usize::from(first > 0) + usize::from(self.at >= first);
+            self.scroll.scroll_to_item(self.at + titles);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for Picker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let input = Input::new(&self.search).aria_label(i18n::JAVA_FIND);
+        let input = field("java-find", input, window, cx);
+        let mut n = 0;
+        let mut rows: Vec<gpui::AnyElement> = vec![];
+        for (name, list) in &self.groups {
+            let list = self.matching(list, cx);
+            if list.is_empty() {
+                continue;
+            }
+            let title = div().px_2().pt_2().pb_1().text_size(px(12.));
+            let title = title.text_color(rgb(FAINT)).child(name.clone());
+            rows.push(title.into_any_element());
+            for version in list {
+                let (at, take) = (n, version.clone());
+                n += 1;
+                let chosen = self.chosen.as_ref() == Some(version);
+                let row = h_flex()
+                    .id(("java", at))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_selected(at == self.at)
+                    .flex_shrink_0()
+                    .h(px(32.))
+                    .px_2()
+                    .justify_between()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(at == self.at, |el| el.bg(white(0.08)))
+                    .child(version.clone())
+                    .when(chosen, |el| el.child(icon("\u{e73e}").text_size(px(12.))))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.at != at {
+                            this.at = at;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.take(take.clone(), window, cx)),
+                    );
+                rows.push(row.into_any_element());
+            }
+        }
+        let empty = rows.is_empty();
+        let list = v_flex()
+            .id("java-list")
+            .role(gpui::Role::ListBox)
+            .aria_label(i18n::JAVA_VERSION)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(rows)
+            .when(empty, |el| el.child(muted(i18n::JAVA_NONE).p_2()));
+        floating(v_flex())
+            .w(px(360.))
+            .max_h(px(360.))
+            .p_2()
+            .gap_1()
+            .on_action(cx.listener(|_, _: &CloseTasks, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
+            .child(input)
+            .child(list)
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
-use gpui::Div;
-use gpui_component::{ActiveTheme, Sizable};
+use crate::instance::Row;
+use gpui::{Div, Stateful};
+use gpui_component::ActiveTheme;
 use launcher_core::{
     coordinator::{JvmField, Permission},
     jvm::{self, Conflict, JvmSettings, Memory, Settings},
@@ -81,27 +82,22 @@ impl Fields {
         })
     }
 
-    fn memory_inputs(&self, off: bool) -> Div {
-        let input = |label, state| {
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(muted(label))
-                .child(Input::new(state).aria_label(label).disabled(off))
+    fn memory_inputs(&self, off: bool, window: &mut Window, cx: &mut gpui::App) -> Div {
+        let mut input = |id: &'static str, label, state| {
+            let input = Input::new(state).aria_label(label).disabled(off);
+            let input = field(id, input, window, cx);
+            let column = v_flex().flex_1().min_w_0().gap(px(6.));
+            column.child(muted(label)).child(input)
         };
         h_flex()
             .gap_3()
-            .child(input(i18n::MIN_MEMORY, &self.min))
-            .child(input(i18n::MAX_MEMORY, &self.max))
+            .child(input("own-minimum", i18n::MIN_MEMORY, &self.min))
+            .child(input("own-maximum", i18n::MAX_MEMORY, &self.max))
     }
 
-    fn options_input(&self, off: bool) -> Div {
+    fn options_input(&self, off: bool, window: &mut Window, cx: &mut gpui::App) -> Stateful<Div> {
         let input = Input::new(&self.options).aria_label(i18n::JVM_OPTIONS);
-        v_flex()
-            .gap_1()
-            .child(input.disabled(off))
-            .child(muted(i18n::JVM_OPTIONS_HINT))
+        field("own-jvm", mono(input.disabled(off), cx), window, cx)
     }
 
     #[cfg(test)]
@@ -172,26 +168,9 @@ impl Screen {
     }
 }
 
-pub(super) fn section(title: &'static str, state: String, button: Option<Button>) -> Div {
-    v_flex()
-        .p_4()
-        .gap_3()
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_xl()
-        .child(
-            h_flex()
-                .gap_3()
-                .child(title)
-                .child(div().flex_1().min_w_0().child(muted(state)))
-                .children(button),
-        )
-}
-
-pub(super) fn notes(notes: Vec<String>) -> impl Iterator<Item = Div> {
-    let note = |text| div().text_size(px(13.)).text_color(rgb(WARN)).child(text);
-    notes.into_iter().map(note)
+pub(super) fn mono(input: Input, cx: &gpui::App) -> Input {
+    let font = cx.theme().mono_font_family.clone();
+    input.font_family(font).text_size(px(13.))
 }
 
 impl Launcher {
@@ -355,60 +334,102 @@ impl Launcher {
         found.iter().map(jvm::Warning::message).collect()
     }
 
-    /// The two sections of an instance: each follows the default or has its own values.
-    pub(super) fn jvm_sections(
+    /// Memory and JVM options of an instance: each follows the default or has its own values.
+    pub(super) fn jvm_rows(
         &self,
         form: &Form,
         item: &Instance,
         off: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Div; 2] {
+    ) -> [Row; 2] {
         let defaults = self.settings.values();
-        let switch =
-            |id, own: bool, field: fn(bool) -> Field, cx: &mut Context<Self>| {
-                let label = if own {
-                    i18n::USE_DEFAULT
-                } else {
-                    i18n::SET_OWN
-                };
-                let button = Button::new(id).small().label(label).disabled(off);
-                button.on_click(cx.listener(move |app, _, w, cx| {
-                    app.act(WindowAction::SetDraft(field(!own)), w, cx)
-                }))
-            };
-        let state = |own| match own {
-            true => i18n::OWN_VALUES.to_string(),
-            false => i18n::FOLLOWS_DEFAULT.to_string(),
+        let mut switch = |id, parts: [&'static str; 2], own: bool, field: fn(bool) -> Field| {
+            let options = [(i18n::DEFAULT, false), (i18n::OWN_VALUES, true)];
+            let options = options.into_iter().zip(parts).map(|((label, to), part)| {
+                segment(part, label, own == to, window, cx)
+                    .disabled(off)
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.act(WindowAction::SetDraft(field(to)), w, cx)
+                    }))
+            });
+            let options: Vec<_> = options.collect();
+            v_flex().child(segments(id, options, own.into(), window, cx).w_full())
         };
+        let parts = ["memory-default", "memory-own"];
+        let memory = switch("memory-kind", parts, form.own_memory, Field::OwnMemory);
+        let parts = ["options-default", "options-own"];
+        let list = switch("options-kind", parts, form.own_options, Field::OwnOptions);
+
         let fields = &form.jvm;
+        let (typed_memory, typed_options) = (fields.memory(cx), fields.options(cx));
         let options = match form.own_options {
-            true => fields.options(cx).unwrap_or_default(),
-            false => defaults.options,
+            true => typed_options.clone().unwrap_or_default(),
+            false => defaults.options.clone(),
         };
         let max = match form.own_memory {
-            true => fields.memory(cx).ok().map(|memory| memory.max_mib),
+            true => typed_memory.as_ref().ok().map(|memory| memory.max_mib),
             false => Some(defaults.memory.max_mib),
         };
-        let button = switch("own-memory", form.own_memory, Field::OwnMemory, cx);
-        let memory = section(i18n::MEMORY, state(form.own_memory), Some(button))
-            .map(|el| match form.own_memory {
-                true => el.child(fields.memory_inputs(off)),
-                false => {
-                    let Memory { min_mib, max_mib } = defaults.memory;
-                    el.child(i18n::memory(min_mib, max_mib))
-                }
-            })
-            .children(notes(self.memory_notes(max, &options)));
-        let button = switch("own-options", form.own_options, Field::OwnOptions, cx);
-        let pack = item.config.preset.is_some();
-        let options = section(i18n::JVM_OPTIONS, state(form.own_options), Some(button))
-            .map(|el| match form.own_options {
-                true => el.child(fields.options_input(off)),
-                false if options.is_empty() => el.child(i18n::NO_JVM_OPTIONS),
-                false => el.child(jvm::render(&options)),
-            })
-            .children(notes(Self::option_notes(&options, pack)));
-        [memory, options]
+        let theirs = self.theirs(form).map(|item| item.config.overrides);
+        let old = &item.config.overrides;
+
+        let now = theirs.as_ref().map(|now| now.memory());
+        let now = now.filter(|now| *now != old.memory());
+        let mine = form.own_memory.then(|| typed_memory.ok()).flatten();
+        let now = now.filter(|now| *now != mine || form.own_memory != now.is_some());
+        let size = |memory: Memory| i18n::megabytes(memory.min_mib, memory.max_mib);
+        let now = now.map(|now| match now {
+            Some(own) => i18n::changed_to(i18n::only_here(size(own))),
+            None => i18n::changed_to(i18n::from_settings(size(defaults.memory))),
+        });
+        let hint = match form.own_memory {
+            true => i18n::ONLY_HERE.into(),
+            false => i18n::from_settings(size(defaults.memory)),
+        };
+        let memory = match form.own_memory {
+            true => memory.child(fields.memory_inputs(off, window, cx)),
+            false => memory,
+        };
+        let wrong = typed_memory.err().filter(|_| form.own_memory);
+        let memory = Row::new(i18n::MEMORY, hint, memory)
+            .warn(now)
+            .error(wrong)
+            .warn(self.memory_notes(max, &options));
+
+        let now = theirs.map(|now| now.jvm_args);
+        let now = now.filter(|now| *now != old.jvm_args);
+        let mine = form.own_options.then(|| typed_options.clone().ok());
+        let now = now.filter(|now| mine != now.clone().map(Some));
+        let text = |options: &[String]| match options.is_empty() {
+            true => i18n::NO_JVM_OPTIONS.to_string(),
+            false => jvm::render(options),
+        };
+        let now = now.map(|now| match now {
+            Some(own) => i18n::changed_to(i18n::only_here(text(&own))),
+            None => i18n::changed_to(i18n::from_settings(text(&defaults.options))),
+        });
+        let hint = match form.own_options {
+            true => i18n::ONLY_HERE.into(),
+            false if options.is_empty() => i18n::from_settings(i18n::NO_JVM_OPTIONS),
+            false => i18n::FROM_SETTINGS.into(),
+        };
+        let list = match form.own_options {
+            true => list
+                .child(fields.options_input(off, window, cx))
+                .child(muted(i18n::JVM_OPTIONS_HINT)),
+            false if options.is_empty() => list,
+            false => {
+                let font = cx.theme().mono_font_family.clone();
+                list.child(small(jvm::render(&options), SOFT).font_family(font))
+            }
+        };
+        let wrong = typed_options.err().filter(|_| form.own_options);
+        let list = Row::new(i18n::JVM_OPTIONS, hint, list)
+            .warn(now)
+            .error(wrong)
+            .warn(Self::option_notes(&options, item.config.preset.is_some()));
+        [memory, list]
     }
 
     pub(super) fn settings_screen(
@@ -433,12 +454,9 @@ impl Launcher {
         let error = |reason: Option<&'static str>| reason.map(|text| small(text, ERROR).mt_2());
         let warn = |notes: Vec<String>| notes.into_iter().map(|text| small(text, WARN).mt_2());
 
-        let mut input = |id: &'static str, label, state, mono: bool| {
+        let mut input = |id: &'static str, label, state, wide: bool| {
             let input = Input::new(state).aria_label(label).disabled(off);
-            let input = input.when(mono, |input| {
-                let font = cx.theme().mono_font_family.clone();
-                input.font_family(font).text_size(px(13.))
-            });
+            let input = if wide { mono(input, cx) } else { input };
             field(id, input, window, cx)
         };
         let min = input("min-memory", i18n::MIN_MEMORY, &fields.min, false);

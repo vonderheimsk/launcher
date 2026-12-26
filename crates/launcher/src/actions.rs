@@ -102,8 +102,8 @@ impl Launcher {
             ReloadSettings => return self.drop_settings(by, true, window, cx),
             DiscardSettings => return self.drop_settings(by, false, window, cx),
             AnswerLeave(answer) => return self.answer_leave(by, answer, window, cx),
-            AnswerJava(yes) => return self.answer_play(by, false, yes, window, cx),
-            AnswerMemory(yes) => return self.answer_play(by, true, yes, window, cx),
+            AnswerJava(answer) => return self.answer_java(by, answer, window, cx),
+            AnswerMemory(yes) => return self.answer_memory(by, yes, window, cx),
             Show(view) => return self.show_view(by, view, window, cx),
             SetAccountName(text) => return self.set_account_name(by, text, window, cx),
             AskAccount(about) => return self.ask_account(by, about, window, cx),
@@ -296,9 +296,12 @@ impl Launcher {
                 // The version list is only for Vanilla.
                 self.leave_versions();
             }
+            Field::Place(place) if form.item.is_some() => form.place = Some(place),
+            Field::Place(_) => return Err(Refusal::Unavailable),
             Field::OwnMemory(_) | Field::OwnOptions(_) | Field::Jvm(_) | Field::Java(_)
-                if form.item.is_none() =>
+                if form.item.is_none() || !form.config.playable() =>
             {
+                form.release(cx);
                 return Err(Refusal::Unavailable);
             }
             Field::Java(field) => {

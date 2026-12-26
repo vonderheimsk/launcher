@@ -20,8 +20,8 @@ mod tasks;
 mod versions;
 
 use gpui::{
-    Bounds, Context, Entity, FocusHandle, FontWeight, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    Bounds, Context, Entity, FocusHandle, FontWeight, ScrollHandle, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_component::{
     Disableable, Root,
@@ -34,8 +34,8 @@ use launcher_core::{
     Instance, Progress,
     config::Configuration,
     coordinator::{
-        Client, ClientId, CloseAnswer, Coordinator, Done, Field, LeaveAnswer, Pending, Permission,
-        ProjectContext, Projects, Refusal, View, WindowAction,
+        Client, ClientId, CloseAnswer, Coordinator, Done, Field, JavaAnswer, LeaveAnswer, Pending,
+        Permission, ProjectContext, Projects, Refusal, View, WindowAction,
     },
     i18n,
     java::Mismatch,
@@ -100,6 +100,11 @@ struct Form {
     settling: Option<gpui::Task<()>>,
     /// `None` follows the default.
     account: Option<i64>,
+    /// The island of an instance. `None` when this build does not know it.
+    place: Option<Place>,
+    /// Why its folder did not open.
+    folder: Option<String>,
+    scroll: ScrollHandle,
     /// Without own values, each group follows the default.
     own_memory: bool,
     own_options: bool,
@@ -160,6 +165,7 @@ struct Launcher {
     loader: Entity<loader::Loader>,
     small_loader: Entity<loader::Loader>,
     islands: Entity<islands::Islands>,
+    page: instance::Page,
     /// Opens a page in the browser.
     browse: fn(&str, &mut gpui::App),
 }
@@ -218,6 +224,7 @@ impl Launcher {
             loader: cx.new(|cx| loader::Loader::new(window, cx)),
             small_loader: cx.new(|cx| loader::Loader::sized(16, 1., window, cx)),
             islands: cx.new(|_| islands::Islands::new(window)),
+            page: instance::Page::Other,
             browse: |url, cx| cx.open_url(url),
         };
         app.focus.focus(window, cx);
@@ -423,6 +430,9 @@ impl Launcher {
             settled: name,
             settling: None,
             account: item.and_then(|item| item.account),
+            place: item.and_then(|item| item.place),
+            folder: None,
+            scroll: ScrollHandle::new(),
             own_memory: false,
             own_options: false,
             jvm,
@@ -538,7 +548,7 @@ impl Launcher {
         let draft = Draft {
             name: form.name.read(cx).value().to_string(),
             account: form.account,
-            place: None,
+            place: form.place.filter(|_| form.item.is_some()),
             config,
         };
         let reply = match &form.item {
@@ -772,11 +782,14 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_work();
         self.follow_search(window, cx);
+        self.follow_page(cx);
         let creating = self.form.as_ref().is_some_and(|form| form.item.is_none());
         self.islands.update(cx, |islands, cx| {
+            islands.settle(cx);
             let stays = |spot| match spot {
                 islands::Spot::Form => creating,
                 islands::Spot::Card(id) => self.item(id).is_some(),
+                islands::Spot::Screen(id) => self.open_instance() == Some(id),
                 islands::Spot::Top(None) => self.items.is_empty(),
                 islands::Spot::Top(id) => self.shelf.shows(id),
             };
@@ -807,13 +820,12 @@ impl Render for Launcher {
                 self.form
                     .as_ref()
                     .filter(|_| self.at_home() && !self.versions.open),
-                |el, form| {
-                    el.child(div().flex().flex_col().flex_1().min_h_0().px_6().map(|el| {
-                        match &form.item {
-                            Some(item) => el.child(self.instance_screen(form, item, window, cx)),
-                            None => el.child(self.editor(form, window, cx)),
-                        }
-                    }))
+                |el, form| match &form.item {
+                    Some(item) => el.child(self.instance_screen(form, item, window, cx)),
+                    None => {
+                        let page = div().flex().flex_col().flex_1().min_h_0().px_6();
+                        el.child(page.child(self.editor(form, window, cx)))
+                    }
                 },
             )
             .when(
@@ -827,6 +839,9 @@ impl Render for Launcher {
                 el.child(self.library_status(window, cx))
             });
         let side = self.side_bar(window, cx);
+        let flying = self
+            .islands
+            .update(cx, |islands, cx| islands.flying(window, cx));
         let tasks = self.monitor.open.then(|| {
             let panel = self.task_panel(window, cx);
             let place = div().absolute().top(px(52.)).right(px(20.));
@@ -858,11 +873,11 @@ impl Render for Launcher {
                 } else if app.asks_memory() {
                     app.act(WindowAction::AnswerMemory(false), window, cx);
                 } else if app.asks() {
-                    app.act(WindowAction::AnswerJava(false), window, cx);
+                    app.act(WindowAction::AnswerJava(JavaAnswer::Back), window, cx);
                 } else if app.monitor.open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
                 } else if app.leave_search(window, cx) {
-                } else if !app.at_home() {
+                } else if !app.at_home() || app.open_instance().is_some() {
                     app.act(WindowAction::Show(View::Home), window, cx);
                 } else {
                     cx.propagate();
@@ -882,6 +897,7 @@ impl Render for Launcher {
                     .child(screen)
                     .children(side),
             )
+            .children(flying)
             .children(tasks)
             .children(self.notice_panel())
             .children(self.refusal_panel(window, cx))

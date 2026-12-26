@@ -50,6 +50,7 @@ pub const SWITCH_VANILLA: &str = "Switch to Vanilla";
 pub const USE_PACK: &str = "Use NeoForge + Waystones";
 pub const PACK_DEFAULT_NAME: &str = "Waystones 1.21.1";
 pub const INSTANCE_NAME: &str = "Instance name";
+pub const NAME: &str = "Name";
 pub const ACCOUNT: &str = "Account";
 pub const ACCOUNTS: &str = "Accounts";
 pub const ACCOUNTS_HINT: &str =
@@ -109,8 +110,20 @@ pub const JVM_OPTIONS_HINT: &str =
 pub const NO_JVM_OPTIONS: &str = "None";
 pub const FOLLOWS_DEFAULT: &str = "Follows the default";
 pub const OWN_VALUES: &str = "Own values";
-pub const SET_OWN: &str = "Set own values";
-pub const USE_DEFAULT: &str = "Use default";
+pub const ONLY_HERE: &str = "Only for this instance";
+pub const FROM_SETTINGS: &str = "From Settings";
+pub fn from_settings(value: impl Display) -> String {
+    format!("{value}, from Settings")
+}
+pub fn only_here(value: impl Display) -> String {
+    format!("{value}, only for this instance")
+}
+pub fn megabytes(min: Option<u32>, max: u32) -> String {
+    match min {
+        Some(min) => format!("{min} to {max} MB"),
+        None => format!("{max} MB"),
+    }
+}
 pub fn memory(min: Option<u32>, max: u32) -> String {
     match min {
         Some(min) => format!("Minimum {min} MB  ·  Maximum {max} MB"),
@@ -145,24 +158,38 @@ pub const MINECRAFT: &str = "Minecraft";
 pub const MODS: &str = "Mods";
 pub const OPEN: &str = "Open";
 pub const JAVA_AUTOMATIC: &str = "Automatic";
-pub const JAVA_TEMURIN: &str = "Temurin version";
+pub const JAVA_TEMURIN: &str = "Temurin";
 pub const JAVA_LOCAL: &str = "On this PC";
-pub const JAVA_AUTOMATIC_HINT: &str =
-    "The launcher downloads the Java that Minecraft asks for and shares it between instances.";
+pub const JAVA_AUTOMATIC_HINT: &str = "Downloaded once and shared between instances.";
 pub const JAVA_TEMURIN_HINT: &str = "Downloaded once from Eclipse Adoptium, when you play.";
 pub const JAVA_LOCAL_HINT: &str = "Saving runs this file once to read its version.";
 pub const JAVA_PATH_LABEL: &str = "Path of java.exe";
 pub const JAVA_PATH_EXAMPLE: &str = r"e.g. C:\Java\bin\java.exe";
 pub const JAVA_BROWSE: &str = "Browse";
 pub const JAVA_CHOOSE: &str = "Choose a version";
-pub const JAVA_CHANGE: &str = "Change version";
+pub const JAVA_VERSION: &str = "Temurin version";
+pub const JAVA_FIND: &str = "Find a version";
+pub const JAVA_OTHERS: &str = "Other versions";
+pub const JAVA_NONE: &str = "No version matches.";
+pub fn java_for(minecraft: &str) -> String {
+    format!("For Minecraft {minecraft}")
+}
+pub fn java_version(version: &str) -> String {
+    format!("Java {version}")
+}
 pub const JAVA_LOADING: &str = "Loading Java versions…";
 pub const JAVA_NOT_CHOSEN: &str = "Choose a Temurin version, or use Automatic.";
 pub const JAVA_PATH: &str = "Enter the full path of a java.exe on this PC.";
 pub const JAVA_TITLE: &str = "Play with another Java?";
 pub const PLAY_ANYWAY: &str = "Play anyway";
-pub fn java_needed(major: impl Display) -> String {
-    format!("Minecraft asks for Java {major}")
+pub fn java_needed(minecraft: &str, major: impl Display) -> String {
+    format!("Minecraft {minecraft} asks for Java {major}")
+}
+pub fn use_java(major: impl Display) -> String {
+    format!("Use Java {major}")
+}
+pub fn automatic_java(name: &str) -> String {
+    format!("{name} now uses the automatic Java")
 }
 pub fn java_mismatch(needed: impl Display, found: impl Display) -> String {
     format!("Minecraft asks for Java {needed}, but this instance uses Java {found}.")
@@ -208,7 +235,11 @@ pub const SETTINGS_SAVED: &str = "Changes saved";
 pub fn now(value: impl Display) -> String {
     format!("Now  ·  {value}")
 }
-pub const SAVE_TO_PLAY: &str = "Save or discard your changes to play.";
+/// Beside what was typed, after someone else changed it.
+pub fn changed_to(value: impl Display) -> String {
+    format!("Now {value}")
+}
+pub const SAVE_TO_PLAY: &str = "Save or discard your changes to play";
 pub const NICKNAME_HINT: &str = "3–16 characters (A–Z, a–z, 0–9, _)";
 pub const CONFIRM_PACK: &str = "Confirm pack";
 pub const CREATE: &str = "Create instance";
@@ -281,9 +312,12 @@ pub fn total(total: i64) -> String {
         _ => format!("{hours} h"),
     }
 }
+pub fn in_total(seconds: i64) -> String {
+    format!("{} in total", total(seconds))
+}
 /// `since` and `all` are in seconds.
 pub fn played(since: i64, all: i64) -> String {
-    format!("Played {}  ·  {} in total", ago(since), total(all))
+    format!("{}  ·  {}", played_ago(&ago(since)), in_total(all))
 }
 pub fn unrecorded(reason: &str) -> String {
     format!("Could not record when this game was closed. {reason}")
@@ -296,6 +330,18 @@ pub const PREPARING_ACTION: &str = "Preparing…";
 pub const PLAY: &str = "Play";
 pub const LIBRARY: &str = "Library";
 pub const INSTANCES: &str = "Instances";
+pub const ISLAND: &str = "Island";
+pub fn place(place: crate::places::Place) -> &'static str {
+    use crate::places::Place;
+    match place {
+        Place::Workshop => "Workshop",
+        Place::Cherry => "Cherry grove",
+        Place::Lake => "Lake",
+        Place::Nether => "Nether",
+        Place::Desert => "Desert oasis",
+        Place::Igloo => "Igloo at night",
+    }
+}
 pub const GRID: &str = "Grid view";
 pub const LIST: &str = "List view";
 pub const LICENSE_NOTICE: &str =
@@ -404,10 +450,12 @@ pub const LIBRARY_BUSY: &str =
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_IN_USE: &str =
     "This instance is being prepared or played. Edit or delete it when that ends.";
+pub const FOLDER: &str = "Folder";
 pub const OPEN_FOLDER: &str = "Open folder";
-pub const FOLDER_HINT: &str = "Worlds, screenshots, mods and logs of this instance.";
+pub const FOLDER_HINT: &str = "Worlds, screenshots, mods and logs of this instance";
 pub const DELETE_INSTANCE: &str = "Delete instance";
-pub const DELETE_HINT: &str = "Its folder goes to the Recycle Bin, with its worlds.";
+pub const DELETE: &str = "Delete";
+pub const DELETE_HINT: &str = "Its folder goes to the Recycle Bin, with its worlds";
 pub fn delete_title(name: impl Display) -> String {
     format!("Delete {name}?")
 }
@@ -443,6 +491,12 @@ pub const STALE_SETTINGS: &str =
 pub const STALE_ACCOUNTS: &str = "The accounts changed meanwhile. Check them and confirm again.";
 pub const MIGRATION_CHANGED_PLAYER: &str = "The migration would change a player.";
 pub const INSTANCE_MISSING: &str = "Instance not found.";
+pub const INSTANCE_CHANGED: &str =
+    "This instance changed since you opened it. Reload to see the current values.";
+pub const INSTANCE_GONE: &str = "This instance no longer exists.";
+pub const CANNOT_PLAY: &str = "This launcher cannot play this instance";
+pub const CANNOT_PLAY_TEXT: &str =
+    "Its configuration is not supported in this version. The files and worlds are kept.";
 pub const STALE_INSTANCE: &str =
     "This instance changed since you opened it. Review the current version and try again.";
 pub const LIBRARY_CLOSED: &str = "The library is not loaded yet.";

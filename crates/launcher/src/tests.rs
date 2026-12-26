@@ -5,6 +5,7 @@ mod list;
 mod parity;
 mod projects;
 mod rest;
+mod studio;
 
 use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};

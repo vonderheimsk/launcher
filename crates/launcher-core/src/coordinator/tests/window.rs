@@ -37,8 +37,8 @@ fn actions(task: TaskId) -> Vec<(WindowAction, Option<Permission>)> {
         (DiscardSettings, None),
         (SetAccountName("a".into()), None),
         (AnswerAccount(false), None),
-        (AnswerJava(false), None),
-        (AnswerJava(true), Some(Permission::Play)),
+        (AnswerJava(JavaAnswer::Back), None),
+        (AnswerJava(JavaAnswer::Anyway), Some(Permission::Play)),
         (OpenVersions, None),
         (CloseVersions, None),
         (LoadVersions, versions),
@@ -113,6 +113,18 @@ fn window_actions_need_their_permissions() {
         assert_eq!(client.act(action.clone()).wait(), Ok(()), "{action:?}");
         assert_eq!(ran(), [action]);
     }
+
+    // Going back to the automatic Java plays and changes the instance.
+    let automatic = AnswerJava(JavaAnswer::Automatic);
+    let client = coordinator.client("automatic", window);
+    for needs in [Permission::Play, Permission::Edit, Permission::Java] {
+        let denied = client.act(automatic.clone()).wait();
+        assert_eq!(denied, Err(Refusal::Denied), "{needs:?}");
+        let request = client.request_access(needs).unwrap();
+        owner.decide_access(request, true).unwrap();
+    }
+    assert_eq!(client.act(automatic.clone()).wait(), Ok(()));
+    assert_eq!(ran(), [automatic]);
 
     let answer = AnswerClose(CloseAnswer::Cancel);
     let copy = coordinator.client("window", Grants::owner());

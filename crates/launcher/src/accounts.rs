@@ -1,8 +1,8 @@
 use super::*;
-use crate::closing::Dialog;
 use crate::home::icon;
+use crate::{closing::Dialog, instance::Row};
 use gpui::Div;
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use launcher_core::{
     accounts::{Account, AccountChange, Accounts},
     coordinator::AccountQuestion,
@@ -395,6 +395,88 @@ impl Launcher {
             })
     }
 
+    /// The name of the current choice, and the menu with all of them.
+    fn account_options(
+        &self,
+        form: &Form,
+        accounts: &Accounts,
+        cx: &Context<Self>,
+    ) -> (String, impl Fn(PopupMenu) -> PopupMenu + use<>) {
+        let follow = accounts.default().map(|a| i18n::follows_default(&a.name));
+        let mut options = vec![(None, follow.unwrap_or_default())];
+        options.extend(accounts.list.iter().map(|a| (Some(a.id), a.name.clone())));
+        let current = form.account;
+        let label = options.iter().find(|(choice, _)| *choice == current);
+        let label = label.map_or(i18n::ACCOUNT_MISSING.into(), |(_, label)| label.clone());
+        let app = cx.weak_entity();
+        let menu = move |menu: PopupMenu| {
+            let menu = menu.scrollable(true).max_h(px(240.));
+            options.iter().fold(menu, |menu, (choice, label)| {
+                let (app, choice) = (app.clone(), *choice);
+                let item = PopupMenuItem::new(label.clone()).checked(choice == current);
+                menu.item(item.on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        let field = Field::Account(choice);
+                        app.act(WindowAction::SetDraft(field), window, cx);
+                    });
+                }))
+            })
+        };
+        (label, menu)
+    }
+
+    /// The account of an instance on its screen, or the first one.
+    pub(super) fn account_choice(
+        &self,
+        form: &Form,
+        off: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Row {
+        let accounts = self.accounts.list.as_ref();
+        let Some(accounts) = accounts.filter(|a| !a.list.is_empty()) else {
+            let new = self.new_account(window, cx);
+            return Row::new(i18n::ACCOUNT, i18n::FIRST_ACCOUNT.into(), new);
+        };
+        let (label, menu) = self.account_options(form, accounts, cx);
+        let about = i18n::control(i18n::ACCOUNT, &label);
+        let trigger = select("account", label, TEXT, off, window, cx).accessibility_label(about);
+        let chosen = match form.account {
+            Some(id) => accounts.get(id),
+            None => accounts.default(),
+        };
+        let other = form.item.as_ref().zip(chosen);
+        let other = other.filter(|(item, account)| item.player != account.name);
+        let other = other.map(|(_, account)| i18n::new_player(&account.name));
+        let theirs = self.theirs(form).zip(form.item.as_ref());
+        let theirs = theirs.map(|(now, old)| (now.account, old.account));
+        let theirs = theirs.filter(|(now, old)| now != old && *now != form.account);
+        let theirs = theirs.and_then(|(now, _)| match now {
+            Some(id) => Some(accounts.get(id)?.name.clone()),
+            None => Some(i18n::follows_default(&accounts.default()?.name)),
+        });
+        let manage = button("manage-accounts", Kind::Plain, form.saving, window, cx)
+            .h(px(30.))
+            .ml(px(-13.))
+            .text_size(px(13.))
+            .label(i18n::MANAGE_ACCOUNTS)
+            .on_click(
+                cx.listener(|app, _, w, cx| app.act(WindowAction::Show(View::Accounts), w, cx)),
+            );
+        let controls = v_flex().map(|el| match off {
+            true => el.child(trigger),
+            false => el.child(dropdown("instance-account", trigger, menu)),
+        });
+        let hint = match form.account {
+            Some(_) => i18n::ONLY_HERE,
+            None => i18n::FOLLOWS_DEFAULT,
+        };
+        let controls = controls.child(h_flex().child(manage));
+        Row::new(i18n::ACCOUNT, hint.into(), controls)
+            .warn(theirs.map(i18n::changed_to))
+            .warn(other)
+    }
+
     /// Chooses an account, or adds the first one.
     pub(super) fn account_field(
         &self,
@@ -409,30 +491,12 @@ impl Launcher {
                 .child(muted(i18n::FIRST_ACCOUNT))
                 .child(self.new_account(window, cx));
         };
-        let follow = accounts.default().map(|a| i18n::follows_default(&a.name));
-        let mut options = vec![(None, follow.unwrap_or_default())];
-        options.extend(accounts.list.iter().map(|a| (Some(a.id), a.name.clone())));
         let current = form.account;
-        let label = options.iter().find(|(choice, _)| *choice == current);
-        let label = label.map_or(i18n::ACCOUNT_MISSING.into(), |(_, label)| label.clone());
+        let (label, menu) = self.account_options(form, accounts, cx);
         let button = Button::new("account")
             .label(label)
             .child(icon("\u{e70d}").text_size(px(10.)));
-        let app = cx.weak_entity();
-        let menu =
-            move |menu: gpui_component::menu::PopupMenu, _: &mut Window, _: &mut Context<_>| {
-                let menu = menu.scrollable(true).max_h(px(240.));
-                options.iter().fold(menu, |menu, (choice, label)| {
-                    let (app, choice) = (app.clone(), *choice);
-                    let item = PopupMenuItem::new(label.clone()).checked(choice == current);
-                    menu.item(item.on_click(move |_, window, cx| {
-                        let _ = app.update(cx, |app, cx| {
-                            let field = Field::Account(choice);
-                            app.act(WindowAction::SetDraft(field), window, cx);
-                        });
-                    }))
-                })
-            };
+        let menu = move |all: PopupMenu, _: &mut Window, _: &mut Context<_>| menu(all);
         let chosen = match current {
             Some(id) => accounts.get(id),
             None => accounts.default(),

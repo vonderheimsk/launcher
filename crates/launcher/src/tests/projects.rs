@@ -165,7 +165,7 @@ async fn demonstrate(demo: &Demo<'_>, limited: &Client, cx: &mut AsyncApp) {
         ended(shown, cx).await;
         assert!(asks(cx));
         let who = (!who.owner()).then_some(who);
-        demo.go(who, AnswerJava(false), cx).await;
+        demo.go(who, AnswerJava(JavaAnswer::Back), cx).await;
         assert!(!asks(cx) && accepted().is_none());
     }
     assert_eq!(fake.played.lock().unwrap().len(), games);
@@ -173,7 +173,7 @@ async fn demonstrate(demo: &Demo<'_>, limited: &Client, cx: &mut AsyncApp) {
     demo.note(3, "client", "java.answer", "2", effect);
     demo.play(client, 2, cx).await.unwrap();
     ended(shown, cx).await;
-    demo.go(by, AnswerJava(true), cx).await;
+    demo.go(by, AnswerJava(JavaAnswer::Anyway), cx).await;
     assert_eq!(accepted(), Some(ASKED));
     assert_eq!(fake.played.lock().unwrap().len(), games + 1);
     let effect = "Play anyway opened the game and was kept";

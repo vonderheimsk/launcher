@@ -1,5 +1,6 @@
 //! The living island of each instance: which ones are ready, and when they move.
 mod art;
+mod flight;
 mod mobs;
 mod picture;
 mod places;
@@ -8,9 +9,10 @@ mod world;
 
 use crate::{actions, loader::ArtRoot};
 use art::Art;
+use flight::Flight;
 use gpui::{
-    AnyElement, App, Bounds, Context, Corners, Pixels, RenderImage, Task, Window, canvas, div,
-    point, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Corners, Pixels, Point, RenderImage, Size, Task, Window,
+    canvas, div, point, prelude::*, px, size,
 };
 use launcher_core::places::Place;
 use launcher_platform::window::covered;
@@ -42,6 +44,8 @@ const LIFT: f32 = 6.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Spot {
     Card(i64),
+    /// Beside the settings of an instance.
+    Screen(i64),
     /// The large panel, with its instance or for the first one.
     Top(Option<i64>),
     Form,
@@ -96,8 +100,9 @@ struct Shown {
     ground: Arc<Ground>,
     scene: Arc<Mutex<Scene>>,
     now: Vec<Layer>,
-    /// When it was last painted inside the window.
+    /// When it was last painted inside the window, and where.
     seen: Rc<Cell<Instant>>,
+    at: flight::Place,
     /// Blocks of the assembly to bring home, whether the others float, and whether something
     /// still moves.
     goal: usize,
@@ -111,6 +116,25 @@ struct Shown {
 impl Shown {
     fn moves(&self) -> bool {
         self.busy || self.before.is_some() || !self.key.still()
+    }
+
+    fn whole(&self) -> Vec<Layer> {
+        let still = std::iter::once(self.ground.still.clone());
+        still.chain(self.now.clone()).collect()
+    }
+
+    /// In points, as in the next one.
+    fn size(&self, scale: f32) -> Size<Pixels> {
+        let [_, _, wide, high] = self.ground.still.1;
+        let u = self.key.k as f32 / scale;
+        size(px(wide as f32 * u), px(high as f32 * u))
+    }
+
+    /// The middle of its ground, from its corner.
+    fn middle(&self, scale: f32) -> Point<Pixels> {
+        let u = self.key.k as f32 / scale;
+        let base = px(self.ground.base as f32 * u);
+        point(self.size(scale).width / 2., base)
     }
 
     fn layers(self) -> Vec<Layer> {
@@ -143,6 +167,7 @@ pub(super) struct Islands {
     /// When the last two steps were shown, the older first.
     steps: [Instant; 2],
     seeds: u64,
+    flight: Option<Flight>,
     window: Option<isize>,
 }
 
@@ -179,6 +204,7 @@ impl Islands {
             clock: None,
             steps: [Instant::now(); 2],
             seeds: 0,
+            flight: None,
             window: actions::handle(window),
         }
     }
@@ -240,6 +266,8 @@ impl Islands {
 
     /// Forgets the islands of what is gone.
     pub fn keep(&mut self, mut stays: impl FnMut(Spot) -> bool, cx: &mut Context<Self>) {
+        let flight = self.flight.as_ref();
+        let mut stays = |spot| flight.is_some_and(|flight| flight.has(spot)) || stays(spot);
         self.wanted.retain(|spot, _| stays(*spot));
         let gone: Vec<_> = self.shown.keys().filter(|s| !stays(**s)).copied().collect();
         for spot in &gone {
@@ -303,13 +331,20 @@ impl Islands {
             old.1.into_iter().for_each(|tile| cx.drop_image(tile, None));
         }
         let shown = self.shown.get(&spot);
+        let flight = self.flight.as_mut().filter(|flight| flight.to == spot);
+        let away = flight.is_some();
+        if let Some(flight) = flight.filter(|_| shown.is_some_and(|shown| shown.key == key)) {
+            flight.ready();
+        }
         // The last blocks come home before the game takes their place.
         missing &= calm || !shown.is_some_and(|shown| shown.key.dark && shown.busy);
         let blur = 14. * scale / k as f32;
         let missing = missing.then_some((spot, (key, blur, style.built)));
         let floor = shown.filter(|_| matches!(spot, Spot::Top(_)));
         let floor = floor.map(|shown| self.lay(shown, scale));
-        let island = shown.map(|shown| self.stage(shown, lift, scale, cx));
+        let wait = away.then(|| self.wait(shown, lift, scale));
+        let island = shown.filter(|_| !away);
+        let island = island.map(|shown| self.stage(shown, lift, scale, cx));
         let this = cx.weak_entity();
         let ask = move |area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
             let inside = window.content_mask().bounds.intersects(&area);
@@ -324,7 +359,12 @@ impl Islands {
         };
         let ask = canvas(|_, _, _| (), ask).absolute().inset_0();
         let all = div().absolute().inset_0().child(ask);
-        Some(all.children(floor).children(island).into_any_element())
+        Some(
+            all.children(floor)
+                .children(wait)
+                .children(island)
+                .into_any_element(),
+        )
     }
 
     /// The light of a place, over the whole parent. Without a place it is gray.
@@ -402,9 +442,7 @@ impl Islands {
                 .inset_0()
                 .child(self.paint(shown, before, lift, scale, cx))
         });
-        let still = shown.ground.still.clone();
-        let layers = std::iter::once(still).chain(shown.now.clone()).collect();
-        let island = self.paint(shown, layers, lift, scale, cx);
+        let island = self.paint(shown, shown.whole(), lift, scale, cx);
         let island = div().absolute().inset_0().child(island);
         div()
             .absolute()
@@ -421,15 +459,36 @@ impl Islands {
         scale: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let still = &shown.ground.still;
-        let [_, _, wide, high] = still.1;
+        let draw = self.draw(shown, layers, scale, cx);
+        let (whole, middle) = (shown.size(scale), shown.middle(scale));
+        let at = shown.at.clone();
+        let paint = move |area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
+            let inside = window.content_mask().bounds.intersects(&area);
+            let center = area.center();
+            let left = center.x - whole.width / 2.;
+            let top = center.y - whole.height / 2. - px(LIFT * lift);
+            let corner = point(left, top);
+            at.set(inside.then_some(corner + middle));
+            draw(corner, inside, window, cx);
+        };
+        canvas(|_, _, _| (), paint).absolute().inset_0()
+    }
+
+    /// Paints the island from its corner, on whole pixels of the screen.
+    fn draw(
+        &self,
+        shown: &Shown,
+        layers: Vec<Layer>,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> impl FnOnce(Point<Pixels>, bool, &mut Window, &mut App) + use<> {
+        let [_, _, wide, high] = shown.ground.still.1;
         let (shadow, pad) = shown.ground.shadow.clone();
         let seen = shown.seen.clone();
         let (moves, resting) = (shown.moves(), self.clock.is_none());
         let u = shown.key.k as f32 / scale;
         let this = cx.weak_entity();
-        let paint = move |area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
-            let inside = window.content_mask().bounds.intersects(&area);
+        move |corner: Point<Pixels>, inside: bool, window: &mut Window, cx: &mut App| {
             if inside {
                 seen.set(Instant::now());
             }
@@ -439,10 +498,8 @@ impl Islands {
                     let _ = this.update(cx, |this, cx| this.wake(window, cx));
                 });
             }
-            let on = |v: f32| px((v * scale).round() / scale);
-            let left = f32::from(area.center().x) - wide as f32 * u / 2.;
-            let top = f32::from(area.center().y) - high as f32 * u / 2. - LIFT * lift;
-            let corner = point(on(left), on(top));
+            let on = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+            let corner = point(on(corner.x), on(corner.y));
             let pad = pad as f32;
             let (w, h) = (wide as f32 + pad * 2., high as f32 + pad * 2.);
             let at = corner + point(px(-pad * u), px(16. - pad * u));
@@ -457,8 +514,7 @@ impl Islands {
                 let [x, y, w, h] = at.map(|v| v as f32);
                 image(layer, x, y, w, h);
             }
-        };
-        canvas(|_, _, _| (), paint).absolute().inset_0()
+        }
     }
 
     /// Makes the pictures that are missing, one at a time and outside the thread of the window.
@@ -467,7 +523,7 @@ impl Islands {
             return;
         }
         let next = self.wanted.iter().min_by_key(|(spot, _)| match spot {
-            Spot::Form | Spot::Top(_) => 0,
+            Spot::Form | Spot::Top(_) | Spot::Screen(_) => 0,
             // The newest instances come first in the library.
             Spot::Card(id) => i64::MAX - id,
         });
@@ -522,6 +578,7 @@ impl Islands {
                         scene: Arc::new(Mutex::new(scene)),
                         now,
                         seen: Rc::new(Cell::new(Instant::now())),
+                        at: Rc::default(),
                     };
                     this.shown.insert(spot, new);
                     this.leave(cx);

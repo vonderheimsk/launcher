@@ -2,10 +2,11 @@
 use super::*;
 use crate::closing::Dialog;
 use gpui::Div;
-use launcher_core::{jvm::Crowd, runs::now};
+use launcher_core::{config::Java, jvm::Crowd, runs::now};
 
 enum About {
-    Java(Mismatch),
+    /// With the Java that the instance had.
+    Java(Mismatch, Option<Java>),
     /// With the Java that was already accepted for the same Play.
     Memory(Crowd, Option<Mismatch>),
 }
@@ -66,7 +67,9 @@ impl Launcher {
                 let started = self.started.iter().find(|(task, _)| *task == play.task);
                 if let Some(by) = started.map(|(_, by)| by.clone()) {
                     self.monitor.asked.push(play.task);
-                    self.ask(by, play.instance, About::Java(mismatch));
+                    let java = self.item(play.instance);
+                    let java = java.and_then(|item| item.config.overrides.java);
+                    self.ask(by, play.instance, About::Java(mismatch, java));
                     self.need_window();
                 }
             }
@@ -163,8 +166,34 @@ impl Launcher {
         }
     }
 
+    pub(super) fn answer_java(
+        &mut self,
+        by: &Client,
+        answer: JavaAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        if answer != JavaAnswer::Automatic {
+            return self.answer_play(by, false, answer == JavaAnswer::Anyway, window, cx);
+        }
+        let question = self.take_question(by, false, true, window, cx)?;
+        let done = self.play_automatic(by, question, window, cx);
+        self.focus_question(window, cx);
+        done
+    }
+
+    pub(super) fn answer_memory(
+        &mut self,
+        by: &Client,
+        yes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        self.answer_play(by, true, yes, window, cx)
+    }
+
     /// `memory` tells which question the answer is for.
-    pub(super) fn answer_play(
+    fn answer_play(
         &mut self,
         by: &Client,
         memory: bool,
@@ -172,6 +201,23 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
+        let question = self.take_question(by, memory, yes, window, cx)?;
+        let done = match yes {
+            true => self.go_on(by, question, cx),
+            false => Ok(()),
+        };
+        self.focus_question(window, cx);
+        done
+    }
+
+    fn take_question(
+        &mut self,
+        by: &Client,
+        memory: bool,
+        yes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Question, Refusal> {
         if self.asks_memory() != memory {
             return Err(Refusal::Unavailable);
         }
@@ -184,19 +230,66 @@ impl Launcher {
         }
         let question = self.questions.pop_front().ok_or(Refusal::Unavailable)?;
         self.focus.focus(window, cx);
-        let done = match yes {
-            true => self.go_on(by, question, cx),
-            false => Ok(()),
+        Ok(question)
+    }
+
+    /// Saves the instance without its own Java, and plays only if that worked.
+    fn play_automatic(
+        &mut self,
+        by: &Client,
+        question: Question,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Done {
+        let item = self.item(question.instance);
+        let item = item.ok_or(Refusal::MissingProject)?;
+        let About::Java(_, asked) = question.about else {
+            return Err(Refusal::Unavailable);
         };
-        self.focus_question(window, cx);
-        done
+        if item.config.overrides.java != asked {
+            self.fail(i18n::STALE_INSTANCE.into());
+            return Ok(());
+        }
+        let mut draft = Draft {
+            name: item.name.clone(),
+            account: item.account,
+            place: None,
+            config: item.config.clone(),
+        };
+        draft.config.overrides.java = None;
+        let pending = match by.edit_instance(item.target(), draft) {
+            Ok(pending) => pending,
+            Err(refusal) => {
+                self.fail(refusal.message().into());
+                return Err(refusal);
+            }
+        };
+        let by = by.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = pending.reply.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.sync();
+                app.refresh_screen(window, cx);
+                match result {
+                    Ok(item) => {
+                        app.confirm(i18n::automatic_java(&item.name), cx);
+                        let _ = app.start_with(&by, &item, None, cx);
+                        app.focus_question(window, cx);
+                    }
+                    Err(stop) => app.fail(stop.message()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
     }
 
     fn go_on(&mut self, by: &Client, question: Question, cx: &mut Context<Self>) -> Done {
         let item = self.item(question.instance);
         let item = item.ok_or(Refusal::MissingProject)?;
         let java = match question.about {
-            About::Java(mismatch) => Some(mismatch),
+            About::Java(mismatch, _) => Some(mismatch),
             About::Memory(_, java) => {
                 by.accept_memory()?;
                 java
@@ -209,7 +302,7 @@ impl Launcher {
         let question = self.questions.front()?;
         let name = self.name(question.instance);
         let (title, text) = match &question.about {
-            About::Java(Mismatch { needed, found }) => {
+            About::Java(Mismatch { needed, found }, _) => {
                 (i18n::JAVA_TITLE, i18n::java_question(&name, needed, found))
             }
             About::Memory(crowd, _) => {
@@ -222,19 +315,35 @@ impl Launcher {
         let memory = self.asks_memory();
         let action = move |yes| match memory {
             true => WindowAction::AnswerMemory(yes),
-            false => WindowAction::AnswerJava(yes),
+            false if yes => WindowAction::AnswerJava(JavaAnswer::Anyway),
+            false => WindowAction::AnswerJava(JavaAnswer::Back),
         };
-        let mut answer = |id: &'static str, kind, label, yes| {
+        let automatic = match question.about {
+            About::Java(asked, _) => Some(i18n::use_java(asked.needed)),
+            About::Memory(..) => None,
+        };
+        let mut answer = |id: &'static str, kind, label: String, action: WindowAction| {
             button(id, kind, false, window, cx)
                 .label(label)
-                .on_click(cx.listener(move |app, _, w, cx| app.act(action(yes), w, cx)))
+                .on_click(cx.listener(move |app, _, w, cx| app.act(action.clone(), w, cx)))
         };
         let id = if memory { "play-memory" } else { "play-java" };
-        let content = Dialog::new(id, title)
+        let back = if memory { i18n::CANCEL } else { i18n::GO_BACK };
+        let mut content = Dialog::new(id, title)
             .text(text)
             .back(action(false))
-            .answer(answer("play-cancel", Kind::Plain, i18n::CANCEL, false))
-            .answer(answer("play-anyway", Kind::Main, i18n::PLAY_ANYWAY, true));
+            .answer(answer(
+                "play-cancel",
+                Kind::Plain,
+                back.into(),
+                action(false),
+            ));
+        if let Some(label) = automatic {
+            let action = WindowAction::AnswerJava(JavaAnswer::Automatic);
+            content = content.answer(answer("play-automatic", Kind::Quiet, label, action));
+        }
+        let anyway = i18n::PLAY_ANYWAY.into();
+        let content = content.answer(answer("play-anyway", Kind::Main, anyway, action(true)));
         Some(self.dialog(content, cx))
     }
 }

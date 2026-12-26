@@ -77,8 +77,10 @@ impl Shelf {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Span {
+pub(super) enum Span {
     Top,
+    /// The top row of an instance.
+    Studio,
     Card,
     Row,
 }
@@ -192,7 +194,7 @@ impl Launcher {
     }
 
     /// The library is what the window shows, whether it opened or not.
-    fn shelved(&self) -> bool {
+    pub(super) fn shelved(&self) -> bool {
         self.at_home() && self.form.is_none()
     }
 
@@ -229,6 +231,12 @@ impl Launcher {
             (Some(item.id) != front, order(item.id, &runs))
         });
         items
+    }
+
+    /// It has a card now, in view or not.
+    pub(super) fn carded(&self, id: i64, cx: &gpui::App) -> bool {
+        let words = self.words(cx);
+        !self.list_view && self.item(id).is_some_and(|item| matches(&item, &words))
     }
 
     #[cfg(test)]
@@ -353,7 +361,7 @@ impl Launcher {
     }
 
     /// `Play`, the blocks of a preparation, or the game that is open.
-    fn play_control(
+    pub(super) fn play_control(
         &self,
         item: &Instance,
         span: Span,
@@ -364,12 +372,13 @@ impl Launcher {
         let id = item.id;
         let play = self.active_play(id);
         let off = play.is_some() || !item.config.playable() || self.unsaved(id, cx);
-        let kind = match !off && (lit || span == Span::Top) {
+        let kind = match !off && (lit || matches!(span, Span::Top | Span::Studio)) {
             true => Kind::Main,
             false => Kind::Quiet,
         };
         let (name, width, cell) = match span {
             Span::Top => ("play-top", 152., CELL),
+            Span::Studio => ("play-studio", 88., SMALL),
             Span::Card => ("play-card", 84., SMALL),
             Span::Row => ("play-row", 84., SMALL),
         };
@@ -418,6 +427,7 @@ impl Launcher {
             }));
         let press = match span {
             Span::Top => big(press).px_0(),
+            Span::Studio => press.h(px(30.)),
             _ => press,
         };
         // A click on a disabled Play must not open the instance.
