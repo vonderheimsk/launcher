@@ -275,6 +275,7 @@ impl Launcher {
             });
         }
         self.versions.open = false;
+        self.settle_name(cx);
         Ok(())
     }
 

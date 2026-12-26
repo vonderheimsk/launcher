@@ -30,17 +30,20 @@ pub fn clients(root: &Path) -> Vec<PathBuf> {
     jars.into_iter().rev().map(|(_, path)| path).collect()
 }
 
-/// The PNG of each block texture, or `None` if one is missing or damaged.
-pub fn textures(client: &Path, names: &[&str]) -> Option<Vec<Vec<u8>>> {
+/// The PNG of each texture, or `None` if one is missing or damaged. Each has the paths where the
+/// versions of the game keep it, and the first that exists counts.
+pub fn textures(client: &Path, wanted: &[Vec<String>]) -> Option<Vec<Vec<u8>>> {
     let mut zip = ZipArchive::new(File::open(client).ok()?).ok()?;
-    let read = |name: &&str| {
-        let path = format!("assets/minecraft/textures/block/{name}.png");
-        let file = zip.by_name(&path).ok()?;
+    let read = |paths: &Vec<String>| {
+        let mut paths = paths.iter();
+        let found = paths
+            .find_map(|path| zip.index_for_name(&format!("assets/minecraft/textures/{path}.png")));
+        let file = zip.by_index(found?).ok()?;
         let mut bytes = vec![];
         file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
         (bytes.len() as u64 <= LIMIT).then_some(bytes)
     };
-    names.iter().map(read).collect()
+    wanted.iter().map(read).collect()
 }
 
 #[cfg(test)]
@@ -64,10 +67,20 @@ mod tests {
         zip.write_all(b"sand").unwrap();
         zip.finish().unwrap();
         assert_eq!(clients(&root).len(), 2);
-        assert_eq!(textures(&good, &["sand"]), Some(vec![b"sand".to_vec()]));
-        assert_eq!(textures(&good, &["sand", "magma"]), None);
-        assert_eq!(textures(&client.join("broken.jar"), &["sand"]), None);
-        assert_eq!(textures(&client.join("absent.jar"), &["sand"]), None);
+        let one = |paths: &[&str]| paths.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let sand = one(&["block/sand"]);
+        let found = Some(vec![b"sand".to_vec()]);
+        assert_eq!(textures(&good, std::slice::from_ref(&sand)), found);
+        assert_eq!(textures(&good, &[one(&["block/new", "block/sand"])]), found);
+        assert_eq!(
+            textures(&good, &[sand.clone(), one(&["block/magma"])]),
+            None
+        );
+        assert_eq!(
+            textures(&client.join("broken.jar"), std::slice::from_ref(&sand)),
+            None
+        );
+        assert_eq!(textures(&client.join("absent.jar"), &[sand]), None);
         fs::remove_dir_all(root).unwrap();
     }
 }

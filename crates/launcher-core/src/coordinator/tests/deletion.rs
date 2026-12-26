@@ -70,6 +70,7 @@ fn a_changed_or_revoked_deletion_removes_nothing() {
     let mut draft = Draft {
         name: "Renamed".into(),
         account: None,
+        place: None,
         config: owner.library().unwrap()[0].config.clone(),
     };
     let edit = owner.edit_instance(old, draft.clone()).unwrap();

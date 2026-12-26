@@ -319,6 +319,8 @@ impl Launcher {
         if let Some(form) = &mut self.form {
             form.release(cx);
         }
+        // Text set from here is not typing, so the input does not tell.
+        self.settle_name(cx);
         self.forget_refusal();
         Ok(())
     }

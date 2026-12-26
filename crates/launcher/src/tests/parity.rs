@@ -25,7 +25,10 @@ use std::sync::{Mutex, atomic::AtomicU32, mpsc::channel};
 pub(super) struct Fake {
     hold_search: Arc<AtomicBool>,
     hold_check: Arc<AtomicBool>,
-    hold_game: Arc<AtomicBool>,
+    pub(super) hold_game: Arc<AtomicBool>,
+    /// The preparation stays at this many of 100 files.
+    pub(super) hold_setup: Arc<AtomicBool>,
+    pub(super) files: Arc<AtomicUsize>,
     /// These stay open, and fail once they leave the list.
     pub(super) keep: Arc<Mutex<Vec<i64>>>,
     /// Zero hides the memory of the PC.
@@ -125,6 +128,14 @@ impl Games for Fake {
             return Err(Stop::Java(ASKED));
         }
         self.played.lock().unwrap().push((item.id, jvm.clone()));
+        while self.hold_setup.load(Ordering::Relaxed) {
+            if session.cancel().stopped() {
+                return Err(Stop::Canceled);
+            }
+            let files = self.files.load(Ordering::Relaxed);
+            session.report(Progress::Preparing(i18n::ASSETS, files, 100));
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let kept = || self.keep.lock().unwrap().contains(&item.id);
         if kept() {
             assert!(session.launch());
@@ -688,6 +699,7 @@ async fn play_session(
                 let draft = Draft {
                     name: item.name.clone(),
                     account: Some(account),
+                    place: None,
                     config: item.config.clone(),
                 };
                 let edit = owner.edit_instance(item.target(), draft).unwrap();
@@ -734,6 +746,8 @@ async fn play_session(
         let opened = cx.update(|cx| cx.global::<Opened>().0.clone());
         let state = seen(shown, cx).replace("Other", "First");
         log.push(format!("{entry}: {state} {opened}"));
+        // It leaves by the clock, which may fall in another step of the other session.
+        act(shown, cx, |app, _, _| app.notice = None);
     }
     log
 }
@@ -765,6 +779,7 @@ async fn edit(owner: &Client, id: i64, name: &str) {
     let draft = Draft {
         name: name.into(),
         account: item.account,
+        place: None,
         config: item.config.clone(),
     };
     let edit = owner.edit_instance(item.target(), draft).unwrap();
@@ -911,6 +926,7 @@ async fn screens(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
         let draft = Draft {
             name: "X".into(),
             account: two.account,
+            place: None,
             config: two.config.clone(),
         };
         let direct = by.unwrap_or(&owner).edit_instance(two.target(), draft);
@@ -1116,6 +1132,7 @@ async fn accounts(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut As
     let draft = Draft {
         name: item.name.clone(),
         account: Some(3),
+        place: None,
         config: item.config.clone(),
     };
     let edit = owner.edit_instance(item.target(), draft).unwrap();
@@ -1262,6 +1279,7 @@ async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], c
         let mut draft = Draft {
             name: item.name.clone(),
             account: item.account,
+            place: None,
             config: item.config.clone(),
         };
         draft.config.overrides.java = java;
@@ -1450,6 +1468,7 @@ async fn several(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
             let mut draft = Draft {
                 name: item.name.clone(),
                 account: item.account,
+                place: None,
                 config: item.config.clone(),
             };
             draft.config.overrides.java = java.clone();
@@ -1500,6 +1519,7 @@ async fn deletion(
         let draft = Draft {
             name: name.into(),
             account: Some(1),
+            place: None,
             config: Configuration::reference(false),
         };
         let created = owner.create_instance(&made.to_string(), draft).unwrap();
@@ -1657,6 +1677,7 @@ async fn forms(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Async
     let draft = Draft {
         name: item.name.clone(),
         account: Some(2),
+        place: None,
         config: item.config.clone(),
     };
     let edit = client.edit_instance(item.target(), draft).unwrap();
@@ -1939,6 +1960,7 @@ fn both_clients_use_the_same_window_actions() {
         let draft = Draft {
             name: "A".into(),
             account: Some(1),
+            place: None,
             config: Configuration::reference(false),
         };
         let created = client.create_instance("a", draft).unwrap();
@@ -1950,6 +1972,7 @@ fn both_clients_use_the_same_window_actions() {
         let draft = Draft {
             name: "Second".into(),
             account: None,
+            place: None,
             config: Configuration::reference(false),
         };
         let maker = shared.client("maker", maker);
@@ -1992,6 +2015,7 @@ fn both_clients_see_when_an_instance_was_played() {
             let draft = Draft {
                 name: name.into(),
                 account: None,
+                place: None,
                 config: Configuration::reference(false),
             };
             let created = client.create_instance(name, draft).unwrap();
@@ -2064,6 +2088,82 @@ fn both_clients_see_when_an_instance_was_played() {
 
 #[test]
 #[ignore = "Requires a Windows desktop session"]
+fn both_clients_choose_islands() {
+    host("islands", async |shared, fake, cx| {
+        let shown = shown(cx).await;
+        let client = shared.client("test", Grants::owner());
+        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
+        // The island of the form follows a name that nobody typed in the window.
+        let name = |text: &str| Field::Name(text.into());
+        for (field, expected) in [
+            (name("Winter"), "Winter"),
+            (name(""), ""),
+            (Field::Pack(true), i18n::PACK_DEFAULT_NAME),
+        ] {
+            assert_eq!(client.act(WindowAction::SetDraft(field)).await, Ok(()));
+            let settled = |app: &Launcher| app.form.as_ref().unwrap().settled == expected;
+            until(shown.0, &shown.1, cx, settled).await;
+        }
+        let account = client.create_account("First").unwrap();
+        account.reply.await.unwrap();
+        let draft = |name: &str, place| Draft {
+            name: name.into(),
+            account: Some(1),
+            place,
+            config: Configuration::reference(false),
+        };
+        // Without an island, the name picks one that no other instance has.
+        for (name, place) in [("A", Some(Place::Nether)), ("B", None), ("C", None)] {
+            let created = client.create_instance(name, draft(name, place)).unwrap();
+            created.reply.await.unwrap();
+        }
+        until(shown.0, &shown.1, cx, |app| app.items.len() == 3).await;
+        assert_eq!(client.act(WindowAction::DiscardDraft).await, Ok(()));
+        let place = |id| named(&client, id).place.unwrap();
+        let (b, c) = (place(2), place(3));
+        assert_eq!(place(1), Place::Nether);
+        assert!(b != c && b != Place::Nether && c != Place::Nether);
+
+        // An edit that does not name it keeps it, and the window shows what changed.
+        let edits = [("A2", None, Place::Nether), ("A2", Some(b), b)];
+        for (name, chosen, expected) in edits {
+            let target = named(&client, 1).target();
+            let edit = client.edit_instance(target, draft(name, chosen)).unwrap();
+            assert_eq!(edit.reply.await.unwrap().place, Some(expected));
+            pause(cx).await;
+            let seen = shown.1.read_with(cx, |app, _| app.style(1).place);
+            assert_eq!(seen, Some(expected));
+            // The island is part of what an edit reads.
+            let late = client.edit_instance(target, draft("Late", None)).unwrap();
+            assert_eq!(late.reply.await, Err(Stop::Stale));
+        }
+
+        let reader = Grants {
+            create: false,
+            edit: false,
+            ..Grants::owner()
+        };
+        let reader = shared.client("reader", reader);
+        let target = named(&reader, 1).target();
+        let edit = reader.edit_instance(target, draft("A2", Some(Place::Lake)));
+        assert_eq!(edit.err(), Some(Refusal::Denied));
+        let create = reader.create_instance("d", draft("D", Some(Place::Lake)));
+        assert_eq!(create.err(), Some(Refusal::Denied));
+
+        fake.hold_game.store(true, Ordering::Relaxed);
+        client.play(target, |_| {}).unwrap();
+        pause(cx).await;
+        let edit = client.edit_instance(target, draft("A2", Some(Place::Lake)));
+        assert_eq!(edit.err(), Some(Refusal::InUse));
+        fake.hold_game.store(false, Ordering::Relaxed);
+        ended(&shown, cx).await;
+        assert_eq!((place(1), client.library().unwrap().len()), (b, 3));
+        assert_eq!(client.act(WindowAction::CloseWindow).await, Ok(()));
+    });
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop session"]
 fn both_clients_delete_instances() {
     host("deletion", async |shared, fake, cx| {
         let shown = shown(cx).await;
@@ -2078,6 +2178,7 @@ fn both_clients_delete_instances() {
         let draft = Draft {
             name: "Last".into(),
             account: Some(1),
+            place: None,
             config: Configuration::reference(false),
         };
         let created = client.create_instance("last", draft).unwrap();

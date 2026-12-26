@@ -33,6 +33,7 @@ fn filled(root: &Path) -> Result<Library> {
         let draft = Draft {
             name: name.into(),
             account: None,
+            place: None,
             config: Configuration::reference(name == "B"),
         };
         library.create(&draft, true)?;
@@ -85,9 +86,11 @@ fn a_run_without_its_end_becomes_unknown_and_stays_so() -> Result<()> {
 fn dev_13_libraries_gain_the_runs_and_keep_a_copy() -> Result<()> {
     let data = data("migration");
     drop(filled(&data.0)?);
-    // The only difference to version 4.
+    // The only differences to version 4.
     let db = database(&data.0)?;
-    db.execute_batch("DROP TABLE runs; PRAGMA user_version=4;")?;
+    db.execute_batch(
+        "DROP TABLE runs; ALTER TABLE instances DROP COLUMN place; PRAGMA user_version=4;",
+    )?;
     let dump = |db: &Connection| -> Result<Vec<String>> {
         let mut rows = vec![];
         for sql in [
@@ -95,7 +98,7 @@ fn dev_13_libraries_gain_the_runs_and_keep_a_copy() -> Result<()> {
             "SELECT slot||'|'||instance FROM selection",
             "SELECT id||'|'||name FROM accounts ORDER BY id",
             "SELECT slot||'|'||account||'|'||overrides FROM settings",
-            "SELECT sql FROM sqlite_schema WHERE sql NOT LIKE '%runs%' ORDER BY name",
+            "SELECT sql FROM sqlite_schema WHERE sql NOT LIKE '%runs%' AND name<>'instances' ORDER BY name",
         ] {
             let mut query = db.prepare(sql)?;
             let found = query.query_map([], |row| row.get(0))?;
@@ -125,7 +128,7 @@ fn dev_13_libraries_gain_the_runs_and_keep_a_copy() -> Result<()> {
         assert!(library.runs()?.is_empty());
         assert_eq!(library.list()?.len(), 2);
     }
-    assert_eq!((dump(&db)?, version(&db)?), (before.clone(), 5));
+    assert_eq!((dump(&db)?, version(&db)?), (before.clone(), 6));
     let copies = copies()?;
     assert_eq!(copies.len(), 1);
     let copy = Connection::open(&copies[0])?;

@@ -307,7 +307,7 @@ impl Launcher {
         };
         let top = h_flex()
             .gap_4()
-            .child(home::art(item).size(px(72.)).flex_shrink_0())
+            .child(self.block(Some(item.id), 72., window, cx))
             .child(
                 v_flex()
                     .flex_1()

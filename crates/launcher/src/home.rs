@@ -1,5 +1,6 @@
 use super::*;
-use gpui::{Div, Role, Stateful};
+use crate::islands::Spot;
+use gpui::{Corners, Div, Role, Size, Stateful};
 use gpui_component::menu::PopupMenuItem;
 use launcher_core::coordinator::{AccountQuestion, Layout};
 
@@ -8,13 +9,6 @@ pub(super) fn icon(code: &'static str) -> Div {
         .font_family("Segoe MDL2 Assets")
         .text_size(px(15.))
         .child(code)
-}
-
-pub(super) fn art(item: &Instance) -> Div {
-    div()
-        .overflow_hidden()
-        .rounded_md()
-        .child(cover::landscape(item.id as usize - 1))
 }
 
 /// The torch of the launcher, two points for each texel.
@@ -204,7 +198,7 @@ impl Launcher {
             )
     }
 
-    fn shortcuts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn shortcuts(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .h_full()
             .w(px(68.))
@@ -239,7 +233,7 @@ impl Launcher {
                             .border_1()
                             .border_color(rgb(if selected { TORCH } else { LINE }))
                             .p(px(3.))
-                            .child(art(item).size_full())
+                            .child(self.block(Some(id), 36., window, cx))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(name.clone()).build(w, cx)
                             })
@@ -290,14 +284,25 @@ impl Launcher {
         &self,
         item: &Instance,
         featured: bool,
-        width: f32,
+        area: Size<f32>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = item.id;
         let row = featured || self.list_view;
         let side = if featured { 64. } else { 48. };
+        let (over, follow) = hovered(("card-over", id as usize).into(), window, cx);
+        let art = match row {
+            true => self.block(Some(id), side, window, cx),
+            false => {
+                let lift = f32::from(u8::from(over));
+                let lift = transition(("card-lift", id as usize), lift, 400, window, cx);
+                self.card_island(item, area, lift, window, cx)
+            }
+        };
         div()
             .id((if featured { "featured" } else { "card" }, id as usize))
+            .when(!row, |d| d.on_hover(follow))
             .tab_index(0)
             .role(Role::Button)
             .aria_label(item.name.clone())
@@ -315,12 +320,8 @@ impl Launcher {
             .bg(rgb(PANEL))
             .hover(|el| el.border_color(rgb(0x47474f)))
             .when(row, |d| d.w_full().items_center())
-            .when(!row, |d| d.flex_col().w(px(width)))
-            .child(
-                art(item)
-                    .when(row, |el| el.size(px(side)).flex_shrink_0())
-                    .when(!row, |el| el.w_full().h(px(width * 0.54))),
-            )
+            .when(!row, |d| d.flex_col().w(px(area.width)))
+            .child(art)
             .child(
                 v_flex()
                     .gap_1()
@@ -354,10 +355,45 @@ impl Launcher {
             )
     }
 
-    pub(super) fn library(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Over the padding of its card, up to the border.
+    fn card_island(
+        &self,
+        item: &Instance,
+        card: Size<f32>,
+        lift: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let area = size(card.width - 2., card.height);
+        let style = self.style(item.id);
+        let corners = Corners {
+            top_left: px(11.),
+            top_right: px(11.),
+            ..Corners::default()
+        };
+        let (light, island) = self.islands.update(cx, |islands, cx| {
+            let island = islands.show(Spot::Card(item.id), style, area, lift, window, cx);
+            let light = islands.light(style, lift, corners, cx);
+            (light, island)
+        });
+        let island = island.unwrap_or_else(|| self.block(Some(item.id), 48., window, cx));
+        h_flex()
+            .relative()
+            .justify_center()
+            .mx(px(-12.))
+            .mt(px(-12.))
+            .h(px(area.height))
+            .child(light)
+            .child(island)
+            .into_any_element()
+    }
+
+    pub(super) fn library(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let available = f32::from(window.viewport_size().width) - 68. - 48.;
-        let columns = ((available + 16.) / 222.).floor().max(1.);
+        let (wide, high) = islands::least(window);
+        let columns = ((available + 16.) / (wide + 26. + 16.)).floor().max(1.);
         let width = ((available + 16.) / columns).floor() - 16.;
+        let area = size(width, high.max(212.));
         let query = self.search.read(cx).value().trim().to_lowercase();
         let matches: Vec<_> = self
             .items
@@ -370,7 +406,7 @@ impl Launcher {
             .flex_1()
             .min_h_0()
             .items_start()
-            .child(self.shortcuts(cx))
+            .child(self.shortcuts(window, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -380,7 +416,7 @@ impl Launcher {
                     .pt_5()
                     .gap_3()
                     .child(heading(i18n::JUMP_IN))
-                    .child(self.entry(&self.items[0], true, width, cx))
+                    .child(self.entry(&self.items[0], true, area, window, cx))
                     .child(
                         h_flex()
                             .mt_2()
@@ -435,9 +471,13 @@ impl Launcher {
                             .when(matches.is_empty(), |d| {
                                 d.child(div().py_8().text_center().child(muted(i18n::NO_INSTANCES)))
                             })
-                            .child(div().flex().flex_wrap().gap_4().pb_2().children(
-                                matches.into_iter().map(|i| self.entry(i, false, width, cx)),
-                            )),
+                            .child(
+                                div().flex().flex_wrap().gap_4().pb_2().children(
+                                    matches
+                                        .into_iter()
+                                        .map(|i| self.entry(i, false, area, window, cx)),
+                                ),
+                            ),
                     )
                     .child(
                         h_flex()

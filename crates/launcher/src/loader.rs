@@ -1,9 +1,12 @@
-//! The blocks of the game: at rest for each instance, and one that turns and becomes the next
+//! The blocks of the game: at rest for each place, and one that turns and becomes the next
 //! for waits without a known progress.
+use crate::islands::{self, Style};
 use gpui::{
-    Context, EventEmitter, Hsla, Image, ImageFormat, IntoElement, Render, SvgRenderer, Task,
-    Window, bounds, canvas, div, fill, point, prelude::*, px, rgb, size,
+    App, Bounds, Context, Corners, EventEmitter, Hsla, Image, ImageFormat, IntoElement, Render,
+    RenderImage, SvgRenderer, Task, Window, bounds, canvas, div, fill, point, prelude::*, px, rgb,
+    size,
 };
+use launcher_core::places::Place;
 use launcher_platform::art;
 use std::{
     cell::RefCell,
@@ -27,8 +30,8 @@ const FRAME: Duration = Duration::from_millis(33);
 const SPARK: [f32; 3] = [255., 194., 75.];
 const GRASS: [f32; 3] = [145., 189., 89.];
 
-/// Top, left and right of each block.
-const BLOCKS: [[&str; 3]; 6] = [
+/// Top, left and right of each block. The first ones turn while something waits.
+const BLOCKS: [[&str; 3]; 9] = [
     ["grass_block_top", "grass_block_side", "grass_block_side"],
     [
         "crafting_table_top",
@@ -39,8 +42,24 @@ const BLOCKS: [[&str; 3]; 6] = [
     ["magma"; 3],
     ["amethyst_block"; 3],
     ["cherry_planks"; 3],
+    ["netherrack"; 3],
+    ["sandstone_top", "sandstone", "sandstone"],
+    ["snow", "grass_block_snow", "grass_block_snow"],
 ];
+const WAITING: usize = 6;
 const OVERLAY: &str = "grass_block_side_overlay";
+
+/// The block of a place.
+fn of(place: Place) -> usize {
+    match place {
+        Place::Lake => 0,
+        Place::Workshop => 1,
+        Place::Cherry => 5,
+        Place::Nether => 6,
+        Place::Desert => 7,
+        Place::Igloo => 8,
+    }
+}
 
 /// Width and height of the picture of a block of `side`.
 fn area(side: usize) -> (usize, usize) {
@@ -74,7 +93,11 @@ fn from_client(client: &Path, svg: &SvgRenderer) -> Option<Faces> {
     names.push(OVERLAY);
     names.sort_unstable();
     names.dedup();
-    let images = art::textures(client, &names)?;
+    let paths: Vec<_> = names
+        .iter()
+        .map(|name| vec![format!("block/{name}")])
+        .collect();
+    let images = art::textures(client, &paths)?;
     let images: Option<Vec<_>> = images.into_iter().map(|png| decode(png, svg)).collect();
     let images = images?;
     let find = |name: &str| names.binary_search(&name).ok().map(|i| &images[i]);
@@ -97,7 +120,7 @@ fn from_client(client: &Path, svg: &SvgRenderer) -> Option<Faces> {
     };
     let blocks = 0..BLOCKS.len();
     let blocks = blocks.map(|block| Some([face(block, 0)?, face(block, 1)?, face(block, 2)?]));
-    blocks.collect()
+    Some(with_dark(blocks.collect::<Option<_>>()?))
 }
 
 /// Drawn without the game, in grays.
@@ -112,8 +135,16 @@ fn plain() -> Faces {
             face
         })
     };
-    let shades = [168., 112., 146., 96., 184., 128.];
-    shades.into_iter().enumerate().map(block).collect()
+    let shades = [168., 112., 146., 96., 184., 128., 104., 176., 200.];
+    with_dark(shades.into_iter().enumerate().map(block).collect())
+}
+
+/// The same blocks again, without color.
+fn with_dark(mut faces: Faces) -> Faces {
+    let dark = |[r, g, b]: [f32; 3]| [(r * 0.2126 + g * 0.7152 + b * 0.0722) * 0.7; 3];
+    let off: Faces = faces.iter().map(|b| b.map(|face| face.map(dark))).collect();
+    faces.extend(off);
+    faces
 }
 
 pub(super) fn noise(u: usize, v: usize, face: usize) -> f32 {
@@ -134,7 +165,7 @@ fn ease(t: f32) -> f32 {
 }
 
 /// The block after `ms`, one color for each texel of the picture.
-fn draw(faces: &Faces, ms: f32, size: usize) -> Vec<Option<u32>> {
+fn draw(faces: &[[Face; 3]], ms: f32, size: usize) -> Vec<Option<u32>> {
     let (width, height) = area(size);
     let step = (ms / (TURN + REST)) as usize;
     // The block at rest is the next one before it turns.
@@ -206,7 +237,7 @@ fn draw(faces: &Faces, ms: f32, size: usize) -> Vec<Option<u32>> {
 }
 
 /// A block at rest, each texel as an average of four.
-fn rest(faces: &Faces, block: usize, size: usize) -> Vec<Option<Hsla>> {
+fn rest(faces: &Faces, block: usize, size: usize) -> Vec<[u8; 4]> {
     let ms = (block % faces.len()) as f32 * (TURN + REST);
     let fine = draw(faces, ms, size * 2);
     let ((wide, _), (width, height)) = (area(size * 2), area(size));
@@ -222,23 +253,23 @@ fn rest(faces: &Faces, block: usize, size: usize) -> Vec<Option<Hsla>> {
         let near: Vec<_> = near.collect();
         let count = near.len() as u32;
         let mean = |shift: u32| near.iter().map(|c| c >> shift & 255).sum::<u32>() / count;
-        (count > 0).then(|| {
-            let color = mean(16) << 16 | mean(8) << 8 | mean(0);
-            Hsla::from(rgb(color)).opacity(count as f32 / 4.)
-        })
+        match count {
+            0 => [0; 4],
+            _ => [mean(16), mean(8), mean(0), count * 255 / 4].map(|v| v as u8),
+        }
     };
     (0..width * height).map(texel).collect()
 }
 
 /// Without the empty rows, and with the parity of `room`, so it centers on whole texels.
-fn crop(texels: Vec<Option<Hsla>>, width: usize, room: usize) -> Vec<Option<Hsla>> {
-    let empty = |row: &&[Option<Hsla>]| row.iter().all(Option::is_none);
+fn crop(texels: Vec<[u8; 4]>, width: usize, room: usize) -> Vec<[u8; 4]> {
+    let empty = |row: &&[[u8; 4]]| row.iter().all(|texel| texel[3] == 0);
     let above = texels.chunks(width).take_while(empty).count();
     let below = texels.chunks(width).rev().take_while(empty).count();
     let end = texels.len().saturating_sub(below * width);
     let mut kept = texels.get(above * width..end).unwrap_or_default().to_vec();
     if (kept.len() / width + room) % 2 == 1 {
-        kept.resize(kept.len() + width, None);
+        kept.resize(kept.len() + width, [0; 4]);
     }
     kept
 }
@@ -272,18 +303,17 @@ pub(super) struct Read;
 
 impl EventEmitter<Read> for Loader {}
 
-/// The color of each texel.
-type Picture = Arc<Vec<Option<Hsla>>>;
-
 pub(super) struct Loader {
     size: usize,
     /// Points for each texel.
     texel: f32,
-    resting: RefCell<HashMap<(usize, usize), Picture>>,
+    /// By block and size, and whether it is whole.
+    resting: RefCell<HashMap<(usize, usize, bool), Arc<RenderImage>>>,
     faces: Option<Arc<Faces>>,
     /// The faces come from the game.
     real: bool,
     reading: Option<Task<()>>,
+    looked: Option<Instant>,
     since: Instant,
     drawn: Option<Instant>,
     tick: Option<Task<()>>,
@@ -306,6 +336,7 @@ impl Loader {
             faces: None,
             real: false,
             reading: None,
+            looked: None,
             since: Instant::now(),
             drawn: None,
             tick: None,
@@ -319,6 +350,18 @@ impl Loader {
         if self.real || self.reading.is_some() {
             return;
         }
+        let passed = self.looked.map(|last| last.elapsed());
+        if let Some(wait) = passed.and_then(|passed| islands::AGAIN.checked_sub(passed)) {
+            self.reading = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reading = None;
+                    this.read(cx);
+                });
+            }));
+            return;
+        }
+        self.looked = Some(Instant::now());
         let root = cx.try_global::<ArtRoot>().map(|root| root.0.clone());
         let svg = cx.svg_renderer();
         let found = cx.background_executor().spawn(async move {
@@ -329,10 +372,15 @@ impl Loader {
             let found = found.await;
             let _ = this.update(cx, |this, cx| {
                 this.reading = None;
+                if found.is_none() && this.faces.is_some() {
+                    return;
+                }
                 this.real = found.is_some();
                 this.faces = Some(Arc::new(found.unwrap_or_else(plain)));
                 this.since = Instant::now();
-                this.resting.take();
+                for (_, image) in this.resting.take() {
+                    cx.drop_image(image, None);
+                }
                 cx.emit(Read);
                 cx.notify();
             });
@@ -341,31 +389,66 @@ impl Loader {
 }
 
 impl Loader {
+    /// The second half has the same blocks without color.
+    fn at(&self, block: usize, style: Style) -> usize {
+        let half = self.faces.as_ref().map_or(0, |faces| faces.len() / 2);
+        block + if style.off() { half } else { 0 }
+    }
+
     /// The block of an instance at rest, in a square of `side` points.
-    pub fn block(&self, block: usize, side: f32, window: &Window) -> impl IntoElement + use<> {
+    pub fn block(
+        &self,
+        style: Style,
+        side: f32,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let scale = window.scale_factor();
         let room = (side * scale).round() as usize;
         let size = ((side - 3.) * scale * 0.94).round() as usize;
         let size = size - (room + size) % 2;
-        let texels = self.faces.as_ref().map(|faces| {
+        let image = self.faces.as_ref().map(|faces| {
             let mut resting = self.resting.borrow_mut();
-            let made = resting.entry((block % faces.len(), size));
-            let make = || Arc::new(crop(rest(faces, block, size), area(size).0, room));
+            let block = self.at(of(style.place()), style);
+            let made = resting.entry((block, size, self.real || style.built >= 1000));
+            let make = || {
+                let (width, texels) = match self.real {
+                    true => {
+                        let width = area(size).0;
+                        let texels = crop(rest(faces, block, size), width, room);
+                        (width, texels.as_flattened().to_vec())
+                    }
+                    false => (size, islands::small(style, size)),
+                };
+                let height = texels.len() / width / 4;
+                islands::picture(width as u32, height as u32, &texels, &cx.svg_renderer())
+            };
             made.or_insert_with(make).clone()
         });
+        let paint = |image: Arc<RenderImage>| {
+            let area = image.size(0).map(|side| px(i32::from(side) as f32 / scale));
+            canvas(
+                |_, _, _| (),
+                move |at: Bounds<_>, _, window, _| {
+                    let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
+                },
+            )
+            .w(area.width)
+            .h(area.height)
+            .flex_shrink_0()
+        };
         div()
             .size(px(side))
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .children(texels.map(|texels| picture(texels, area(size).0, px(1. / scale))))
+            .children(image.map(paint))
     }
 
-    /// The side of a block, for the bar.
-    pub fn side(&self, block: usize) -> Option<Side> {
-        let faces = self.faces.as_ref()?;
-        Some(Side(faces.clone(), block % faces.len()))
+    /// The side of the block of an instance, for the bar.
+    pub fn side(&self, style: Style) -> Option<Side> {
+        Some(Side(self.faces.clone()?, self.at(of(style.place()), style)))
     }
 }
 
@@ -407,7 +490,7 @@ impl Render for Loader {
             (now - self.since).as_secs_f32() * 1000.
         };
         let texels = self.faces.as_ref().map(|faces| {
-            let colors = draw(faces, ms, self.size).into_iter();
+            let colors = draw(&faces[..WAITING], ms, self.size).into_iter();
             Arc::new(colors.map(|c| c.map(|c| rgb(c).into())).collect::<Vec<_>>())
         });
         // Each texel is a whole number of pixels of the screen.
@@ -453,14 +536,15 @@ mod tests {
             let (width, height) = area(size);
             let blocks: Vec<_> = (0..faces.len()).map(|b| rest(&faces, b, size)).collect();
             assert!(blocks.iter().all(|b| b.len() == width * height));
-            let filled = blocks[0].iter().flatten().count();
+            let count = |texels: &[[u8; 4]]| texels.iter().filter(|t| t[3] > 0).count();
+            let filled = count(&blocks[0]);
             assert!(filled > size * size / 2, "{filled} texels of {size}");
             assert!(blocks[0] != blocks[1]);
             for room in [size + 3, size + 4] {
                 let kept = crop(blocks[0].clone(), width, room);
                 assert_eq!((kept.len() / width + room) % 2, 0);
-                assert!(kept[..width].iter().any(Option::is_some));
-                assert_eq!(kept.iter().flatten().count(), filled);
+                assert!(count(&kept[..width]) > 0);
+                assert_eq!(count(&kept), filled);
             }
         }
     }

@@ -5,9 +5,11 @@ pub mod java;
 pub mod jvm;
 pub mod library;
 use config::Configuration;
+use places::Place;
 pub mod catalog;
 pub mod coordinator;
 pub mod metadata;
+pub mod places;
 pub mod play;
 pub mod queue;
 pub mod runs;
@@ -24,6 +26,8 @@ pub struct Instance {
     pub player: String,
     /// The account it keeps. `None` follows the default.
     pub account: Option<i64>,
+    /// `None` for a place that this build does not know. The library keeps it.
+    pub place: Option<Place>,
     pub config: Configuration,
 }
 
@@ -38,6 +42,7 @@ impl Instance {
             name: name.into(),
             player: nickname(player)?,
             account: None,
+            place: None,
             config: Configuration::reference(false),
         })
     }

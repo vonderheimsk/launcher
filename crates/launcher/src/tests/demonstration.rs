@@ -304,6 +304,7 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
         let draft = Draft {
             name: name.into(),
             account: None,
+            place: None,
             config: Configuration::reference(pack),
         };
         let created = owner.create_instance(name, draft).unwrap();

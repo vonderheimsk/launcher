@@ -514,6 +514,7 @@ pub(crate) mod tests {
             let draft = Draft {
                 name: name.clone(),
                 account: None,
+                place: None,
                 config: launcher_core::config::Configuration::reference(false),
             };
             let new = client.create_instance(&name, draft).unwrap();

@@ -1196,6 +1196,7 @@ impl Client {
                         let draft = Draft {
                             name: item.name.clone(),
                             account: item.account,
+                            place: None,
                             config: item.config.clone(),
                         };
                         item = inner.store.edit(target, &draft)?;
@@ -1916,6 +1917,7 @@ mod tests {
         Draft {
             name: name.into(),
             account: None,
+            place: None,
             config: crate::config::Configuration::reference(false),
         }
     }

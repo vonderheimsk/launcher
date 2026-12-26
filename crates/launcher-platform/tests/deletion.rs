@@ -126,6 +126,7 @@ fn create(library: &mut Library, name: &str) -> Result<Instance> {
     let draft = Draft {
         name: name.into(),
         account: None,
+        place: None,
         config: Configuration::reference(false),
     };
     library.create(&draft, false)

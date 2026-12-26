@@ -24,6 +24,7 @@ use launcher_core::{
     jvm::JvmSettings,
     library::{Contents, Draft, Store, Target},
     nickname,
+    places::Place,
     queue::Stop,
     runs::Run,
 };
@@ -82,13 +83,19 @@ impl Library {
         let mut item = draft.validated(0, &player).map_err(anyhow::Error::msg)?;
         unique(&tx, &item)?;
         item.id = folders::next_id(&tx)?;
+        let place = match draft.place {
+            Some(place) => place,
+            None => Place::pick(&item.name, schema::places(&tx)?),
+        };
+        item.place = Some(place);
         tx.execute(
-            "INSERT INTO instances(id,name,account,config) VALUES (?,?,?,?)",
+            "INSERT INTO instances(id,name,account,config,place) VALUES (?,?,?,?,?)",
             params![
                 item.id,
                 item.name,
                 item.account,
-                serde_json::to_string(&item.config)?
+                serde_json::to_string(&item.config)?,
+                place.id()
             ],
         )?;
         if selected {
@@ -100,20 +107,22 @@ impl Library {
 
     pub fn edit(&mut self, target: Target, draft: &Draft) -> Result<Instance, Stop> {
         let tx = self.db.transaction().map_err(stop)?;
-        current(&tx, target)?;
+        let old = current(&tx, target)?;
         let player = schema::player(&tx, draft.account).map_err(stop)?;
-        let item = draft
+        let mut item = draft
             .validated(target.instance, &player)
             .map_err(|e| Stop::Failed(e.into()))?;
-        let write = || -> Result<()> {
-            unique(&tx, &item)?;
-            let config = serde_json::to_string(&item.config)?;
-            tx.execute(
-                "UPDATE instances SET name=?,account=?,config=? WHERE id=?",
-                params![item.name, item.account, config, item.id],
+        item.place = draft.place.or(old.place);
+        let write =
+            || -> Result<()> {
+                unique(&tx, &item)?;
+                let config = serde_json::to_string(&item.config)?;
+                tx.execute(
+                "UPDATE instances SET name=?,account=?,config=?,place=COALESCE(?,place) WHERE id=?",
+                params![item.name, item.account, config, draft.place.map(Place::id), item.id],
             )?;
-            Ok(())
-        };
+                Ok(())
+            };
         write().map_err(stop)?;
         tx.commit().map_err(stop)?;
         Ok(item)
@@ -388,6 +397,7 @@ mod tests {
         let draft = |name: &str, account, pack| Draft {
             name: name.into(),
             account,
+            place: None,
             config: Configuration::reference(pack),
         };
         let mut db = Library::open(&dir)?;
@@ -410,6 +420,7 @@ mod tests {
         assert!(items[0].config.preset.is_some());
         let mut expected = Instance::validated(1, "Forest", "Alex").unwrap();
         expected.account = Some(2);
+        expected.place = world.place;
         assert_eq!(items[1], expected);
         fs::remove_dir_all(dir)?;
         Ok(())

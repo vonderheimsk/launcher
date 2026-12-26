@@ -396,8 +396,14 @@ impl Launcher {
             if moving {
                 self.monitor.beat(33);
             }
-            let block = entry.instance.map_or(0, |id| (id - 1).rem_euclid(1 << 16));
-            let side = self.loader.read(cx).side(block as usize);
+            let shared = islands::Style {
+                place: Some(Place::Lake),
+                on: true,
+                built: 0,
+                live: false,
+            };
+            let style = entry.instance.map_or(shared, |id| self.style(id));
+            let side = self.loader.read(cx).side(style);
             let percent = i18n::percent(share.thousandths);
             row = row.child(
                 div()

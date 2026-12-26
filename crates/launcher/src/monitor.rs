@@ -115,6 +115,12 @@ impl Monitor {
         self.tasks = tasks;
     }
 
+    /// Files of some game are on their way.
+    pub fn preparing(&self) -> bool {
+        let mut tasks = self.tasks.iter();
+        tasks.any(|task| task.state.active() && matches!(task.work, Work::Prepare { .. }))
+    }
+
     /// The game of the preparation in the header opened.
     pub fn opened(&mut self, play: &Play) {
         if self.lead == Some(play.task) {
@@ -157,6 +163,34 @@ fn instance(work: &Work) -> Option<i64> {
 }
 
 impl Launcher {
+    /// Thousandths of the game of an instance that are here, by its last preparation.
+    pub(super) fn built(&self, id: i64) -> u16 {
+        let mut tasks = self.monitor.tasks.iter().rev();
+        // One that just started has no share yet, so the one before still counts.
+        let last = tasks.find(|task| {
+            let of = matches!(&task.work, Work::Prepare { instance, .. } if *instance == id);
+            of && (task.share.is_some() || !task.state.active())
+        });
+        match last.map(|task| (&task.state, task.share)) {
+            Some((State::Succeeded, _)) => 1000,
+            Some((State::Canceled, _)) => 0,
+            Some((_, share)) => share.map_or(0, |share| share.thousandths),
+            None => {
+                let runs = self.client.runs(id).unwrap_or_default();
+                runs.last_played().map_or(0, |_| 1000)
+            }
+        }
+    }
+
+    /// Files of the game of an instance are arriving now.
+    pub(super) fn arriving(&self, id: i64) -> bool {
+        let mut tasks = self.monitor.tasks.iter();
+        tasks.any(|task| {
+            let of = matches!(&task.work, Work::Prepare { instance, .. } if *instance == id);
+            of && task.state == State::Running
+        })
+    }
+
     pub(super) fn problem(&self, play: &Play) -> Option<String> {
         problem(play, &self.monitor.asked)
     }
@@ -325,8 +359,8 @@ impl Launcher {
     ) -> gpui::AnyElement {
         match instance {
             Some(id) => {
-                let block = (id - 1).rem_euclid(1 << 16) as usize;
-                let block = self.loader.read(cx).block(block, side, window);
+                let loader = self.loader.read(cx);
+                let block = loader.block(self.style(id), side, window, cx);
                 block.into_any_element()
             }
             None => h_flex()

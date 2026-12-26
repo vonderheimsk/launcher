@@ -1,7 +1,9 @@
+mod cost;
 mod demonstration;
 mod list;
 mod parity;
 mod projects;
+mod rest;
 
 use super::*;
 use gpui::{AnyWindowHandle, AsyncApp, Keystroke};
@@ -172,6 +174,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     let draft = |name: &str| Draft {
         name: name.into(),
         account: None,
+        place: None,
         config: Configuration::reference(false),
     };
 

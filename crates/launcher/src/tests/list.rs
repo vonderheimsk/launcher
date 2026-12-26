@@ -36,6 +36,7 @@ async fn long_queue(world: World, shared: Coordinator, cx: &mut AsyncApp) {
         let draft = Draft {
             name: name.into(),
             account: None,
+            place: None,
             config: Configuration::reference(false),
         };
         let made = owner.create_instance(name, draft).unwrap();

@@ -6,6 +6,7 @@ use launcher_core::{
     config::{Configuration, Overrides},
     jvm::JvmSettings,
     nickname,
+    places::Place,
     runs::{End, Run},
 };
 use rusqlite::{Connection, Row, params};
@@ -28,7 +29,8 @@ const CREATE: &str = "
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL UNIQUE COLLATE NOCASE,
         account INTEGER REFERENCES accounts(id),
-        config TEXT NOT NULL
+        config TEXT NOT NULL,
+        place TEXT NOT NULL
     );
     CREATE TABLE selection(slot INTEGER PRIMARY KEY CHECK(slot=1), instance INTEGER NOT NULL REFERENCES instances(id));";
 
@@ -47,13 +49,13 @@ pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        5 => return Ok(()),
+        6 => return Ok(()),
         0 => ensure!(
             !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r
                 .get::<_, bool>(0))?,
             i18n::UNKNOWN_LIBRARY
         ),
-        1..=4 => {
+        1..=5 => {
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             let backup = root.join(format!("library-v{version}-{stamp}.sqlite3"));
             let partial = backup.with_extension("partial");
@@ -94,11 +96,42 @@ pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
         1..=3 => convert_players(&tx, &overrides)?,
         _ => {}
     }
-    tx.execute_batch(RUNS)?;
+    if version < 5 {
+        tx.execute_batch(RUNS)?;
+    }
+    if version > 0 {
+        give_places(&tx)?;
+    }
     list(&tx).context(i18n::VALIDATION_FAILED)?;
-    tx.pragma_update(None, "user_version", 5)?;
+    tx.pragma_update(None, "user_version", 6)?;
     tx.commit()?;
     Ok(())
+}
+
+/// From the oldest to the newest, by the rule of a new instance.
+fn give_places(db: &Connection) -> Result<()> {
+    db.execute_batch("ALTER TABLE instances ADD COLUMN place TEXT NOT NULL DEFAULT '';")?;
+    let names = {
+        let mut query = db.prepare("SELECT id,name FROM instances ORDER BY id")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<(i64, String)>, _>>()?
+    };
+    for (id, name) in names {
+        let place = Place::pick(&name, places(db)?);
+        db.execute(
+            "UPDATE instances SET place=? WHERE id=?",
+            params![place.id(), id],
+        )?;
+    }
+    Ok(())
+}
+
+/// The known places in use, one for each instance.
+pub(super) fn places(db: &Connection) -> Result<Vec<Place>> {
+    let mut query = db.prepare("SELECT place FROM instances")?;
+    let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+    let rows: Vec<_> = rows.collect::<Result<_, _>>()?;
+    Ok(rows.iter().filter_map(|id| Place::from_id(id)).collect())
 }
 
 /// Each nickname becomes an account, and every instance keeps its own.
@@ -180,7 +213,7 @@ pub(super) fn player(db: &Connection, account: Option<i64>) -> Result<String> {
     name.context(missing)?.map_err(Into::into)
 }
 
-const INSTANCE: &str = "SELECT i.id,i.name,a.name,i.account,i.config FROM instances i
+const INSTANCE: &str = "SELECT i.id,i.name,a.name,i.account,i.config,i.place FROM instances i
     LEFT JOIN accounts a ON a.id=COALESCE(i.account,(SELECT account FROM settings))";
 
 pub(super) fn list(db: &Connection) -> Result<Vec<Instance>> {
@@ -261,5 +294,6 @@ fn instance(row: &Row) -> Result<Instance> {
     item.config = serde_json::from_str(&row.get::<_, String>(4)?)
         .with_context(|| i18n::invalid_config(id))?;
     item.config.validate().map_err(anyhow::Error::msg)?;
+    item.place = Place::from_id(&row.get::<_, String>(5)?);
     Ok(item)
 }

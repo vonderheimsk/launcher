@@ -3,6 +3,7 @@ use crate::{
     accounts::{AccountChange, Roster},
     config::Configuration,
     jvm::JvmSettings,
+    places::Place,
     queue::Stop,
     runs::Run,
 };
@@ -39,6 +40,8 @@ pub struct Draft {
     pub name: String,
     /// `None` follows the default account.
     pub account: Option<i64>,
+    /// `None` lets the name pick it for a new instance, and keeps it for the others.
+    pub place: Option<Place>,
     pub config: Configuration,
 }
 
@@ -47,6 +50,7 @@ impl Draft {
     pub fn validated(&self, id: i64, player: &str) -> Result<Instance, &'static str> {
         let mut item = Instance::validated(id, &self.name, player)?;
         item.account = self.account;
+        item.place = self.place;
         self.config.validate()?;
         item.config = self.config.clone();
         Ok(item)
@@ -55,7 +59,13 @@ impl Draft {
 
 impl Instance {
     pub fn revision(&self) -> Revision {
-        Revision::of(&(&self.name, &self.player, self.account, &self.config))
+        Revision::of(&(
+            &self.name,
+            &self.player,
+            self.account,
+            self.place,
+            &self.config,
+        ))
     }
 
     pub fn target(&self) -> Target {

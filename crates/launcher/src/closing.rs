@@ -670,6 +670,7 @@ pub(super) mod tests {
                 let draft = Draft {
                     name: "A".into(),
                     account: None,
+                    place: None,
                     config: Configuration::reference(false),
                 };
                 client

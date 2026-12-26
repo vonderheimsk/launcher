@@ -1,10 +1,11 @@
 //! Window placement that GPUI does not offer. Each function takes a window handle.
 use std::ptr::null_mut;
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
     UI::WindowsAndMessaging::{
-        IsIconic, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
+        GA_ROOT, GetAncestor, GetWindowRect, IsIconic, IsZoomed, SW_RESTORE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WindowFromPoint,
     },
 };
 
@@ -37,6 +38,28 @@ pub fn restore(window: isize) {
 pub fn normal(window: isize) -> bool {
     let window = window as HWND;
     unsafe { IsIconic(window) == 0 && IsZoomed(window) == 0 }
+}
+
+/// Whether other windows hide all of this one, by asking who is at 81 of its points.
+pub fn covered(window: isize) -> bool {
+    let window = window as HWND;
+    let mut area = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(window, &mut area) } == 0 {
+        return false;
+    }
+    let at = |from: i32, to: i32, part: i32| from + 12 + (to - from - 24) * part / 8;
+    !(0..81).any(|i| {
+        let point = POINT {
+            x: at(area.left, area.right, i % 9),
+            y: at(area.top, area.bottom, i / 9),
+        };
+        unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == window }
+    })
 }
 
 /// Windows calls the window back at once, so its state must not be borrowed.

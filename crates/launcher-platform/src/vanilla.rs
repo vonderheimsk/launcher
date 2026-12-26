@@ -446,6 +446,7 @@ mod tests {
                 let draft = launcher_core::library::Draft {
                     name: version.into(),
                     account: None,
+                    place: None,
                     config: item.config.clone(),
                 };
                 db.create(&draft, true)?;
@@ -701,6 +702,7 @@ mod tests {
             let draft = launcher_core::library::Draft {
                 name: format!("Preset {preset} {n}"),
                 account: None,
+                place: None,
                 config: launcher_core::config::Configuration::reference(*preset),
             };
             let created = window.create_instance(&draft.name, draft.clone()).unwrap();

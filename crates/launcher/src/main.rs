@@ -3,12 +3,12 @@ mod accounts;
 mod actions;
 mod bar;
 mod closing;
-mod cover;
 mod deleting;
 mod discover;
 mod games;
 mod home;
 mod instance;
+mod islands;
 mod java;
 mod loader;
 mod look;
@@ -39,6 +39,7 @@ use launcher_core::{
     java::Mismatch,
     library::Draft,
     metadata,
+    places::Place,
     queue::{Limits, Priority, Stop},
     tasks::{Play, TaskId},
 };
@@ -91,6 +92,9 @@ struct Form {
     /// `None` until someone uses the form that opens by itself.
     starter: Option<ClientId>,
     name: Entity<InputState>,
+    /// The name after a pause in the typing. The island of a new instance follows it.
+    settled: String,
+    settling: Option<gpui::Task<()>>,
     /// `None` follows the default.
     account: Option<i64>,
     /// Without own values, each group follows the default.
@@ -151,6 +155,7 @@ struct Launcher {
     notices: usize,
     loader: Entity<loader::Loader>,
     small_loader: Entity<loader::Loader>,
+    islands: Entity<islands::Islands>,
     /// Opens a page in the browser.
     browse: fn(&str, &mut gpui::App),
 }
@@ -201,12 +206,13 @@ impl Launcher {
             notices: 0,
             loader: cx.new(|cx| loader::Loader::new(window, cx)),
             small_loader: cx.new(|cx| loader::Loader::sized(16, 1., window, cx)),
+            islands: cx.new(|_| islands::Islands::new(window)),
             browse: |url, cx| cx.open_url(url),
         };
         app.focus.focus(window, cx);
         cx.subscribe(&app.loader, |_, _, _: &loader::Read, cx| cx.notify())
             .detach();
-        app.loader.update(cx, |loader, cx| loader.read(cx));
+        app.read_art(cx);
         cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
             .detach();
         // Shortcuts need a focused element on screen.
@@ -242,6 +248,7 @@ impl Launcher {
                     app.update_question(window, cx);
                     app.update_deletion(window, cx);
                     app.focus_question(window, cx);
+                    app.read_art(cx);
                     cx.notify()
                 });
                 if shown.is_err() {
@@ -279,6 +286,28 @@ impl Launcher {
             let _ = app.load_library(&client, window, cx);
         }
         app
+    }
+
+    /// A download may have brought the first client, and with it the textures.
+    /// The islands get their color when the download ends, and not in the middle.
+    fn read_art(&mut self, cx: &mut Context<Self>) {
+        if self.monitor.preparing() {
+            return;
+        }
+        self.islands.update(cx, |islands, cx| islands.read(cx));
+        for loader in [&self.loader, &self.small_loader] {
+            loader.update(cx, |loader, cx| loader.read(cx));
+        }
+    }
+
+    fn style(&self, id: i64) -> islands::Style {
+        let item = self.items.iter().find(|item| item.id == id);
+        islands::Style {
+            place: item.and_then(|item| item.place),
+            on: item.is_some_and(|item| item.config.playable()),
+            built: self.built(id),
+            live: self.arriving(id),
+        }
     }
 
     /// Confirms what was done. Errors stay beside their control instead.
@@ -354,12 +383,13 @@ impl Launcher {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::NAME_EXAMPLE)
-                .default_value(name)
+                .default_value(name.clone())
         });
         cx.subscribe(&input, |app, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 app.touch_form(cx);
                 app.forget_refusal();
+                app.settle_name(cx);
                 cx.notify();
             }
         })
@@ -379,6 +409,8 @@ impl Launcher {
                 .unwrap_or_else(|| Configuration::reference(false)),
             item: item.cloned(),
             name: input,
+            settled: name,
+            settling: None,
             account: item.and_then(|item| item.account),
             own_memory: false,
             own_options: false,
@@ -390,6 +422,55 @@ impl Launcher {
             self.fill_java(item, window, cx);
         }
         cx.notify();
+    }
+
+    fn settle_name(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.settling = Some(cx.spawn(async move |this, cx| {
+            let pause = Duration::from_millis(300);
+            cx.background_executor().timer(pause).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(form) = &mut app.form {
+                    form.settled = form.name.read(cx).value().to_string();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The island that the name will receive.
+    fn form_island(
+        &self,
+        form: &Form,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let used = self.items.iter().filter_map(|item| item.place);
+        let style = islands::Style {
+            place: Some(Place::pick(&form.settled, used)),
+            on: form.config.playable(),
+            built: 0,
+            live: false,
+        };
+        let (area, gauge) = measured("form-island".into(), window, cx);
+        let island = area.map(|area| {
+            let island = self.islands.update(cx, |islands, cx| {
+                islands.show(islands::Spot::Form, style, area, 0., window, cx)
+            });
+            let loader = self.loader.read(cx);
+            let block = || loader.block(style, 48., window, cx).into_any_element();
+            island.unwrap_or_else(block)
+        });
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .justify_center()
+            .overflow_hidden()
+            .child(gauge)
+            .children(island)
     }
 
     /// The form that opens by itself and the instance screen belong to the user from the
@@ -446,6 +527,7 @@ impl Launcher {
         let draft = Draft {
             name: form.name.read(cx).value().to_string(),
             account: form.account,
+            place: None,
             config,
         };
         let reply = match &form.item {
@@ -594,7 +676,7 @@ impl Launcher {
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .child(div().flex_1().overflow_hidden().child(cover::landscape(0)))
+                        .child(self.form_island(form, window, cx))
                         .when(form.config.loader.is_none(), |el| {
                             el.child(
                                 v_flex()
@@ -695,6 +777,14 @@ impl Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_work();
+        let creating = self.form.as_ref().is_some_and(|form| form.item.is_none());
+        self.islands.update(cx, |islands, cx| {
+            let stays = |spot| match spot {
+                islands::Spot::Form => creating,
+                islands::Spot::Card(id) => self.items.iter().any(|item| item.id == id),
+            };
+            islands.keep(stays, cx);
+        });
         let screen = v_flex()
             .flex_1()
             .min_h_0()

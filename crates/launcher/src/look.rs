@@ -1,9 +1,9 @@
 //! Colors, type, motion and controls that every screen shares.
 use crate::actions;
 use gpui::{
-    Animation, AnimationExt, App, BoxShadow, DismissEvent, Div, ElementId, Entity, Focusable,
-    FontWeight, Hsla, SharedString, Stateful, StyleRefinement, Window, div, prelude::*, px,
-    relative, rgb,
+    Animation, AnimationExt, App, Bounds, BoxShadow, DismissEvent, Div, ElementId, Entity,
+    Focusable, FontWeight, Hsla, Pixels, SharedString, Size, Stateful, StyleRefinement, Window,
+    canvas, div, prelude::*, px, relative, rgb,
 };
 use gpui_component::{
     Disableable, Theme, ThemeMode,
@@ -229,6 +229,46 @@ pub(super) fn enter(
     holder.with_animation(id, animation, move |el, t| {
         el.opacity(t).top(px(from * (1. - t)))
     })
+}
+
+/// The size of the parent that holds the returned element, known one frame after it first shows.
+pub(super) fn measured(
+    id: ElementId,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Option<Size<f32>>, impl IntoElement + use<>) {
+    let state = window.use_keyed_state(id, cx, |_, _| None);
+    let known = *state.read(cx);
+    let measure = move |area: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+        let now = Some(area.size.map(f32::from));
+        if now != known {
+            cx.defer(move |cx| {
+                state.update(cx, |state, cx| {
+                    *state = now;
+                    cx.notify();
+                });
+            });
+        }
+    };
+    let gauge = canvas(measure, |_, _, _, _| ()).absolute().inset_0();
+    (known, gauge)
+}
+
+/// Whether the pointer is over the element that uses the returned listener.
+pub(super) fn hovered(
+    id: ElementId,
+    window: &mut Window,
+    cx: &mut App,
+) -> (bool, impl Fn(&bool, &mut Window, &mut App) + use<>) {
+    let state = window.use_keyed_state(id, cx, |_, _| false);
+    let now = *state.read(cx);
+    let follow = move |over: &bool, _: &mut Window, cx: &mut App| {
+        state.update(cx, |state, cx| {
+            *state = *over;
+            cx.notify();
+        });
+    };
+    (now, follow)
 }
 
 fn part(id: &ElementId, name: &'static str) -> ElementId {

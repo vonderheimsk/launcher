@@ -107,6 +107,7 @@ async fn demonstrate(demo: &Demo<'_>, limited: &Client, cx: &mut AsyncApp) {
     let draft = |item: &Instance, text: &str| Draft {
         name: text.into(),
         account: item.account,
+        place: None,
         config: item.config.clone(),
     };
     let old = b.target();
@@ -272,6 +273,7 @@ fn two_projects_demonstration() {
             let draft = Draft {
                 name: name.into(),
                 account: None,
+                place: None,
                 config: Configuration::reference(false),
             };
             let created = owner.create_instance(name, draft).unwrap();
