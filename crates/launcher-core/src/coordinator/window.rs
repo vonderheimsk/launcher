@@ -1,5 +1,6 @@
-use super::{Client, Coordinator, Grants, Refusal};
+use super::{Client, Coordinator, Grants, Instances, Refusal};
 use crate::catalog::{Category, Loader, Source};
+use crate::library::Layout;
 use crate::queue::{Answer, Reply, reply};
 use crate::tasks::TaskId;
 use crate::versions::Kind;
@@ -9,6 +10,8 @@ use crate::versions::Kind;
 pub enum WindowAction {
     FilterLibrary(String),
     ArrangeLibrary(Layout),
+    /// The folder of a library that did not open, in File Explorer.
+    OpenLibraryFolder,
     /// Opens the screen of an instance. `None` starts a new one.
     OpenDraft(Option<i64>),
     SetDraft(Field),
@@ -66,12 +69,6 @@ pub enum WindowAction {
     SetBounds(WindowArea),
     /// The only one that works without a window.
     ShowWindow,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
-    Grid,
-    List,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +171,7 @@ impl WindowAction {
         match self {
             Self::FilterLibrary(_) => "library.filter",
             Self::ArrangeLibrary(_) => "library.layout",
+            Self::OpenLibraryFolder => "library.folder",
             Self::OpenDraft(_) => "draft.open",
             Self::SetDraft(_) => "draft.set",
             Self::ReloadDraft => "draft.reload",
@@ -221,6 +219,7 @@ impl WindowAction {
         grants.window
             && match self {
                 Self::OpenDraft(Some(id)) | Self::OpenFolder(id) => grants.instance(*id),
+                Self::OpenLibraryFolder => grants.instances == Instances::All,
                 Self::AskDelete(id) => grants.delete && grants.instance(*id),
                 Self::AnswerDelete(true) => grants.delete,
                 // The question is about an instance or about the defaults.

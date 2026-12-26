@@ -2,7 +2,29 @@ use std::fmt::Display;
 
 pub const LOCALE: &str = "en";
 
-pub const SEARCH_INSTANCES: &str = "Search instances or profiles";
+pub const FIND_INSTANCE: &str = "Find an instance";
+pub const CLEAR_SEARCH: &str = "Clear the search";
+pub fn found(shown: usize, all: usize) -> String {
+    format!("{shown} of {all}")
+}
+pub fn none_found(text: &str) -> String {
+    format!("No instance matches “{text}”")
+}
+pub const NONE_FOUND_HINT: &str = "Try a name, a version, a loader or an account.";
+pub const LIBRARY_COLUMNS: [&str; 8] = [
+    "",
+    "Name",
+    "Version",
+    "Loader",
+    "Account",
+    "Last played",
+    "Total",
+    "",
+];
+pub fn open_instance(name: &str, version: &str, loader: &str) -> String {
+    format!("Open {name}, {version}, {loader}")
+}
+pub const VANILLA: &str = "Vanilla";
 pub const NAME_EXAMPLE: &str = "e.g. Survival";
 pub const NICKNAME: &str = "Your nickname";
 pub const PREPARING_FILES: &str = "Preparing files…";
@@ -17,6 +39,13 @@ pub const PACK_DEPENDENCY: &str = "Requires Balm 21.0.44 (selected)";
 pub const PACK_ORIGIN: &str = "CurseForge via Curse Maven. Play installs this pack.";
 pub const FIRST_INSTANCE: &str = "Your first instance";
 pub const NEW_INSTANCE: &str = "New instance";
+pub const NEW_INSTANCE_HINT: &str = "Any version of Minecraft";
+pub const CREATE_AN_INSTANCE: &str = "Create an instance";
+pub const CREATE_AN_INSTANCE_HINT: &str = "Each instance keeps its own version, mods and worlds.";
+pub const ADD_YOUR_ACCOUNT: &str = "Add your account";
+pub const ADD_YOUR_ACCOUNT_HINT: &str = "Play with a nickname, without signing in.";
+pub const NICKNAME_LABEL: &str = "Nickname";
+pub const CREATE_ACCOUNT: &str = "Create account";
 pub const SWITCH_VANILLA: &str = "Switch to Vanilla";
 pub const USE_PACK: &str = "Use NeoForge + Waystones";
 pub const PACK_DEFAULT_NAME: &str = "Waystones 1.21.1";
@@ -218,26 +247,43 @@ pub fn instance_heading(config: impl Display) -> String {
 
 pub const IN_GAME: &str = "In game";
 pub const NEVER_PLAYED: &str = "No play recorded yet";
-/// `ago` is in seconds. A date in the future counts as now.
-pub fn played(ago: i64, total: i64) -> String {
+/// In seconds. A date in the future counts as now, and a month as 30 days.
+pub fn ago(seconds: i64) -> String {
+    const DAY: i64 = 86400;
     let count = |n: i64, unit: &str| match n {
         1 => format!("1 {unit} ago"),
         _ => format!("{n} {unit}s ago"),
     };
-    let ago = match ago {
-        ..60 => "just now".into(),
-        60..3600 => count(ago / 60, "minute"),
-        3600..86400 => count(ago / 3600, "hour"),
-        _ => count(ago / 86400, "day"),
-    };
+    match (seconds, seconds / DAY) {
+        (..60, _) => "just now".into(),
+        (..3600, _) => count(seconds / 60, "minute"),
+        (_, 0) => count(seconds / 3600, "hour"),
+        (_, days @ ..30) => count(days, "day"),
+        (_, days @ ..360) => count(days / 30, "month"),
+        (_, days) => count((days / 365).max(1), "year"),
+    }
+}
+pub fn played_ago(ago: &str) -> String {
+    format!("Played {ago}")
+}
+/// With a capital letter at the start.
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(char::to_uppercase);
+    first.into_iter().flatten().chain(chars).collect()
+}
+pub fn total(total: i64) -> String {
     let (hours, minutes) = (total / 3600, total / 60 % 60);
-    let total = match (hours, minutes) {
+    match (hours, minutes) {
         (0, 0) => "less than 1 min".into(),
         (0, _) => format!("{minutes} min"),
         (1..10, 1..) => format!("{hours} h {minutes} min"),
         _ => format!("{hours} h"),
-    };
-    format!("Played {ago}  ·  {total} in total")
+    }
+}
+/// `since` and `all` are in seconds.
+pub fn played(since: i64, all: i64) -> String {
+    format!("Played {}  ·  {} in total", ago(since), total(all))
 }
 pub fn unrecorded(reason: &str) -> String {
     format!("Could not record when this game was closed. {reason}")
@@ -245,18 +291,15 @@ pub fn unrecorded(reason: &str) -> String {
 pub const PREPARING: &str = "Preparing";
 pub const DISCOVER: &str = "Discover";
 pub const UNSUPPORTED: &str = "Unsupported";
+pub const NOT_SUPPORTED: &str = "Not supported by this launcher";
 pub const PREPARING_ACTION: &str = "Preparing…";
 pub const PLAY: &str = "Play";
-pub const JUMP_IN: &str = "Jump in";
 pub const LIBRARY: &str = "Library";
+pub const INSTANCES: &str = "Instances";
 pub const GRID: &str = "Grid view";
 pub const LIST: &str = "List view";
-pub const NO_INSTANCES: &str = "No matches. Try another instance name or profile.";
 pub const LICENSE_NOTICE: &str =
     "First launch downloads about 1 GB. A Minecraft Java license is required.";
-pub fn instance_details(config: impl Display, player: impl Display) -> String {
-    format!("{config}  ·  {player}")
-}
 
 pub const SEARCH_MODS: &str = "Search mods by name or keyword";
 pub const DISCOVER_MODS: &str = "Discover mods";
@@ -357,7 +400,7 @@ pub fn with_loader(version: impl Display, family: impl Display, build: impl Disp
 }
 
 pub const LIBRARY_BUSY: &str =
-    "Another launcher process is using the library. Wait for it to finish, then retry.";
+    "Another launcher process is using the library. Wait for it to finish, then reload.";
 pub const DUPLICATE_NAME: &str = "An instance with this name already exists.";
 pub const INSTANCE_IN_USE: &str =
     "This instance is being prepared or played. Edit or delete it when that ends.";
@@ -406,6 +449,19 @@ pub const LIBRARY_CLOSED: &str = "The library is not loaded yet.";
 pub const REUSED_REQUEST: &str = "This creation request was already used with other details.";
 pub const LOADING_LIBRARY: &str = "Loading library…";
 pub const LIBRARY_FAILED: &str = "Could not load the library";
+pub const LIBRARY_USED: &str = "Another launcher is using the library";
+pub const LIBRARY_USED_HINT: &str = "Wait for it to finish, then reload.";
+pub const LIBRARY_NEWER: &str = "This library needs a newer launcher";
+pub const LIBRARY_NEWER_HINT: &str =
+    "It was last opened by a newer version, and this one cannot read it.";
+pub fn layout_lost(reason: &str) -> String {
+    format!("Could not keep this view for the next start. {reason}")
+}
+pub const LIBRARY_DAMAGED: &str = "The library file is damaged or is not a launcher library.";
+pub const LIBRARY_KEPT: &str =
+    "Nothing was deleted. The instances and their worlds are still on this PC.";
+pub const OPEN_LIBRARY_FOLDER: &str = "Open library folder";
+pub const LIBRARY_FOLDER_MISSING: &str = "The library folder does not exist.";
 pub const RELOAD: &str = "Reload";
 pub const SAVING: &str = "Saving…";
 
@@ -560,6 +616,8 @@ pub fn task_account_rename(name: impl Display) -> String {
 pub const TASK_ACCOUNT_REMOVE: &str = "Remove account";
 pub const TASK_ACCOUNT_DEFAULT: &str = "Change default account";
 pub const TASK_SETTINGS: &str = "Save settings";
+pub const TASK_LIBRARY_FOLDER: &str = "Open the library folder";
+pub const TASK_LAYOUT: &str = "Keep the view of the library";
 pub fn unnamed_instance(id: impl Display) -> String {
     format!("instance {id}")
 }

@@ -10,10 +10,12 @@ mod home;
 mod instance;
 mod islands;
 mod java;
+mod library;
 mod loader;
 mod look;
 mod monitor;
 mod settings;
+mod side;
 mod tasks;
 mod versions;
 
@@ -37,7 +39,7 @@ use launcher_core::{
     },
     i18n,
     java::Mismatch,
-    library::Draft,
+    library::{Draft, Layout, Lost},
     metadata,
     places::Place,
     queue::{Limits, Priority, Stop},
@@ -75,7 +77,8 @@ enum Saving {
 
 enum LibraryState {
     Loading,
-    Failed(String),
+    /// Why, and the reason in words.
+    Failed(Lost, String),
     Ready,
 }
 
@@ -137,6 +140,7 @@ struct Launcher {
     search: Entity<InputState>,
     list_view: bool,
     library: LibraryState,
+    shelf: library::Shelf,
     forms: usize,
     items: Vec<Instance>,
     form: Option<Form>,
@@ -168,13 +172,19 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::SEARCH_INSTANCES));
-        cx.subscribe_in(&search, window, |app, input, event, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let text = input.read(cx).value().to_string();
-                app.act(WindowAction::FilterLibrary(text), window, cx);
-            }
-        })
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::FIND_INSTANCE));
+        cx.subscribe_in(
+            &search,
+            window,
+            |app, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    app.act(WindowAction::FilterLibrary(text), window, cx);
+                }
+                InputEvent::PressEnter { .. } => app.open_found(window, cx),
+                _ => {}
+            },
+        )
         .detach();
         seen.retain(|play| !play.active());
         let mut app = Self {
@@ -192,6 +202,7 @@ impl Launcher {
             search,
             list_view: false,
             library: LibraryState::Loading,
+            shelf: library::Shelf::new(cx),
             forms: 0,
             items: vec![],
             form: None,
@@ -239,10 +250,10 @@ impl Launcher {
                 let shown = this.update_in(cx, |app, window, cx| {
                     app.sync();
                     // Another client loaded it.
-                    if matches!(app.library, LibraryState::Failed(_))
+                    if matches!(app.library, LibraryState::Failed(..))
                         && app.client.library().is_some()
                     {
-                        app.library_loaded(window, cx);
+                        app.library_loaded();
                     }
                     app.refresh_screen(window, cx);
                     app.update_question(window, cx);
@@ -260,14 +271,14 @@ impl Launcher {
             }
         })
         .detach();
-        // The time since the last play is part of the instance screen.
+        // The time since the last play is part of the library and of the instance screen.
         cx.spawn(async move |this, cx| {
             loop {
                 let wait = Duration::from_secs(60);
                 cx.background_executor().timer(wait).await;
                 let shown = this.update(cx, |app, cx| {
                     let form = app.form.as_ref();
-                    if form.is_some_and(|form| form.item.is_some()) {
+                    if form.is_none_or(|form| form.item.is_some()) && !app.discover.open {
                         cx.notify();
                     }
                 });
@@ -278,7 +289,7 @@ impl Launcher {
         })
         .detach();
         if app.client.library().is_some() {
-            app.library_loaded(window, cx);
+            app.library_loaded();
             // Something failed while there was no window.
             app.monitor.open = std::mem::take(&mut app.monitor.missed);
         } else {
@@ -582,17 +593,27 @@ impl Launcher {
         let pending = match by.load_library() {
             Ok(pending) => pending,
             Err(refusal) => {
-                self.library = LibraryState::Failed(refusal.message().into());
+                self.library = LibraryState::Failed(Lost::Other, refusal.message().into());
                 return Err(refusal);
             }
         };
         self.library = LibraryState::Loading;
+        self.shelf.since = std::time::Instant::now();
         cx.spawn_in(window, async move |this, cx| {
             let result = pending.reply.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 match result {
-                    Ok(_) => app.library_loaded(window, cx),
-                    Err(stop) => app.library = LibraryState::Failed(stop.message()),
+                    Ok(_) => app.library_loaded(),
+                    Err(stop) => {
+                        let why = match stop {
+                            Stop::Library(why, _) => why,
+                            _ => Lost::Other,
+                        };
+                        app.library = LibraryState::Failed(why, stop.message());
+                        if app.at_home() {
+                            app.shelf.reload.focus(window, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -601,12 +622,10 @@ impl Launcher {
         Ok(())
     }
 
-    fn library_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn library_loaded(&mut self) {
         self.library = LibraryState::Ready;
+        self.list_view = self.client.layout() == Some(Layout::List);
         self.sync();
-        if self.items.is_empty() {
-            self.edit(None, None, window, cx);
-        }
     }
 
     fn ready(&self) -> bool {
@@ -626,30 +645,7 @@ impl Launcher {
         }
         self.monitor.update(self.client.tasks());
         self.sync_plays();
-    }
-
-    fn library_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .px_6();
-        match &self.library {
-            LibraryState::Failed(reason) => body
-                .child(heading(i18n::LIBRARY_FAILED))
-                .child(div().text_color(rgb(ERROR)).child(reason.clone()))
-                .child(
-                    Button::new("library-retry")
-                        .primary()
-                        .label(i18n::RETRY)
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            let client = app.client.clone();
-                            let _ = app.load_library(&client, window, cx);
-                        })),
-                ),
-            _ => body.child(muted(i18n::LOADING_LIBRARY)),
-        }
+        self.settle_front();
     }
 
     fn editor(
@@ -744,16 +740,14 @@ impl Launcher {
                             h_flex()
                                 .gap_2()
                                 .mt_2()
-                                .when(!first, |row| {
-                                    row.child(
-                                        Button::new("cancel")
-                                            .label(i18n::CANCEL)
-                                            .disabled(form.saving)
-                                            .on_click(cx.listener(|app, _, w, cx| {
-                                                app.act(WindowAction::DiscardDraft, w, cx)
-                                            })),
-                                    )
-                                })
+                                .child(
+                                    Button::new("cancel")
+                                        .label(i18n::CANCEL)
+                                        .disabled(form.saving)
+                                        .on_click(cx.listener(|app, _, w, cx| {
+                                            app.act(WindowAction::DiscardDraft, w, cx)
+                                        })),
+                                )
                                 .child(
                                     Button::new("save")
                                         .primary()
@@ -777,17 +771,21 @@ impl Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_work();
+        self.follow_search(window, cx);
         let creating = self.form.as_ref().is_some_and(|form| form.item.is_none());
         self.islands.update(cx, |islands, cx| {
             let stays = |spot| match spot {
                 islands::Spot::Form => creating,
-                islands::Spot::Card(id) => self.items.iter().any(|item| item.id == id),
+                islands::Spot::Card(id) => self.item(id).is_some(),
+                islands::Spot::Top(None) => self.items.is_empty(),
+                islands::Spot::Top(id) => self.shelf.shows(id),
             };
             islands.keep(stays, cx);
         });
         let screen = v_flex()
             .flex_1()
-            .min_h_0()
+            .min_w_0()
+            .h_full()
             .relative()
             .when(self.discover.open, |el| el.child(self.catalog(window, cx)))
             .when(self.accounts.open, |el| {
@@ -819,12 +817,16 @@ impl Render for Launcher {
                 },
             )
             .when(
-                self.at_home() && self.form.is_none() && !self.items.is_empty(),
-                |el| el.child(self.library(window, cx)),
+                self.at_home() && self.form.is_none() && self.ready(),
+                |el| match self.items.is_empty() {
+                    true => el.child(self.welcome(window, cx)),
+                    false => el.child(self.library_screen(window, cx)),
+                },
             )
             .when(self.at_home() && !self.ready(), |el| {
-                el.child(self.library_status(cx))
+                el.child(self.library_status(window, cx))
             });
+        let side = self.side_bar(window, cx);
         let tasks = self.monitor.open.then(|| {
             let panel = self.task_panel(window, cx);
             let place = div().absolute().top(px(52.)).right(px(20.));
@@ -859,14 +861,27 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerJava(false), window, cx);
                 } else if app.monitor.open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
+                } else if app.leave_search(window, cx) {
                 } else if !app.at_home() {
                     app.act(WindowAction::Show(View::Home), window, cx);
                 } else {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|app, _: &library::FindInstance, window, cx| {
+                app.find_instance(window, cx)
+            }))
             .child(self.header(window, cx))
-            .child(screen)
+            .child(
+                // The keyboard reaches the screen before the bar.
+                div()
+                    .flex()
+                    .flex_row_reverse()
+                    .flex_1()
+                    .min_h_0()
+                    .child(screen)
+                    .children(side),
+            )
             .children(tasks)
             .children(self.notice_panel())
             .children(self.refusal_panel(window, cx))

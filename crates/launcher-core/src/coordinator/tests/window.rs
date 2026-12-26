@@ -172,3 +172,38 @@ fn a_window_action_is_checked_on_the_way() {
     let _ = next().run(|_, _| unreachable!());
     assert_eq!(reply.wait(), Err(Refusal::Closing));
 }
+
+#[test]
+fn the_library_folder_and_the_view_need_their_permissions() {
+    let spy = Spy::default();
+    library(&spy);
+    let coordinator = spy.coordinator(1, 16);
+    let grants = |window, instances| Grants {
+        window,
+        instances,
+        ..Grants::default()
+    };
+    let denied = Some(Refusal::Denied);
+    let one = coordinator.client("one", grants(true, Instances::Only(vec![1])));
+    assert_eq!(one.open_library_folder().err(), denied);
+    let folder = one.act(OpenLibraryFolder).wait();
+    assert_eq!(folder, Err(Refusal::Denied));
+    let blind = coordinator.client("blind", grants(false, Instances::All));
+    assert_eq!(blind.open_library_folder().err(), denied);
+    assert_eq!(blind.keep_layout(Layout::List).err(), denied);
+    assert_eq!(blind.layout(), None);
+
+    // The folder opens before the library does.
+    let all = coordinator.client("all", grants(true, Instances::All));
+    let opened = all.open_library_folder().unwrap();
+    spy.run_all();
+    assert_eq!(opened.reply.wait(), Ok(()));
+    assert_eq!(all.layout(), None);
+    coordinator.owner("window").load_library().unwrap();
+    spy.run_all();
+    assert_eq!(all.layout(), Some(Layout::Grid));
+    let kept = one.keep_layout(Layout::List).unwrap();
+    spy.run_all();
+    assert_eq!(kept.reply.wait(), Ok(()));
+    assert_eq!(all.layout(), Some(Layout::List));
+}

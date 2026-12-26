@@ -8,7 +8,7 @@ use launcher_core::{
     catalog::{Listing, Page, Query, Source, SourceError},
     coordinator::{Permission, Providers, Scope, Search, Sources},
     jvm::JvmSettings,
-    library::{Contents, Revision, Store, Target},
+    library::{Contents, Layout, Revision, Store, Target},
     play::{Games, Session},
     runs::Run,
     tasks::Task,
@@ -141,7 +141,7 @@ impl Counted {
 }
 
 impl Store for Counted {
-    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, Stop> {
         self.count().load(only)
     }
     fn create(&self, draft: &Draft, select: bool) -> Result<Instance, String> {
@@ -161,6 +161,15 @@ impl Store for Counted {
     }
     fn open_folder(&self, instance: i64) -> Result<(), Stop> {
         self.count().open_folder(instance)
+    }
+    fn open_library_folder(&self) -> Result<(), String> {
+        self.count().open_library_folder()
+    }
+    fn layout(&self) -> Result<Layout, String> {
+        self.count().layout()
+    }
+    fn keep_layout(&self, layout: Layout) -> Result<(), String> {
+        self.count().keep_layout(layout)
     }
     fn select(&self, instance: i64) -> Result<(), String> {
         self.count().select(instance)

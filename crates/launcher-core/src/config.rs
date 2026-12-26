@@ -120,6 +120,12 @@ impl Configuration {
         }
     }
 
+    /// The loader, or Vanilla.
+    pub fn family(&self) -> &str {
+        let family = self.loader.as_ref().map(|loader| &loader.family);
+        family.map_or(i18n::VANILLA, String::as_str)
+    }
+
     pub fn playable(&self) -> bool {
         self.validate().is_ok() && (self.loader.is_none() || self.preset.is_some())
     }

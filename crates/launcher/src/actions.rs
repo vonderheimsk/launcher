@@ -1,7 +1,5 @@
 use super::*;
-use launcher_core::coordinator::{
-    CloseAnswer, Done, Field, JvmField, Layout, Permission, WindowArea,
-};
+use launcher_core::coordinator::{CloseAnswer, Done, Field, JvmField, Permission, WindowArea};
 use launcher_platform::window::{Area, normal, place, restore};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -80,14 +78,12 @@ impl Launcher {
         self.refresh_screen(window, cx);
         match action {
             FilterLibrary(text) => set_text(&self.search, text, window, cx),
-            ArrangeLibrary(layout) => self.list_view = layout == Layout::List,
+            ArrangeLibrary(layout) => return self.arrange(by, layout, cx),
+            OpenLibraryFolder => return self.open_library_folder(by, cx),
             OpenDraft(id) => return self.open_draft(by, id, window, cx),
             SetDraft(field) => return self.set_draft(by, field, window, cx),
             ReloadDraft => return self.reload_draft(by, window, cx),
             DiscardDraft => {
-                if self.items.is_empty() {
-                    return Err(Refusal::Unavailable);
-                }
                 let form = self.form_for(by, cx)?;
                 if form.item.is_some() {
                     if form.stale || !form.changed(cx) {
@@ -226,8 +222,19 @@ impl Launcher {
         if id.is_some() && shown.map(|item| item.id) == id {
             return Ok(());
         }
+        let first = item.is_none() && self.no_account();
+        if first && !by.owner() {
+            return Err(Refusal::NoAccount);
+        }
         if self.ask_to_leave(by, WindowAction::OpenDraft(id), window, cx)? {
             return Ok(());
+        }
+        if first {
+            self.leave_versions();
+            self.show_home();
+            self.form = None;
+            self.accounts.focus_name(window, cx);
+            return Err(Refusal::NoAccount);
         }
         self.leave_versions();
         self.show_home();

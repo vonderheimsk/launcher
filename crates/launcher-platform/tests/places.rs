@@ -76,7 +76,7 @@ fn every_older_library_gains_places_and_keeps_a_copy() -> Result<()> {
             }
             drop(library);
             let db = Connection::open(data.0.join("library.sqlite3"))?;
-            db.execute_batch("ALTER TABLE instances DROP COLUMN place;")?;
+            db.execute_batch("DROP TABLE preferences; ALTER TABLE instances DROP COLUMN place;")?;
             if version == 4 {
                 db.execute_batch("DROP TABLE runs;")?;
             }
@@ -112,7 +112,7 @@ fn every_older_library_gains_places_and_keeps_a_copy() -> Result<()> {
             for _ in 0..2 {
                 assert_eq!(places(&Library::open(&data.0)?)?, expected(&names));
             }
-            assert_eq!(read(&db)?, 6);
+            assert_eq!(read(&db)?, 7);
             let copies = copies()?;
             assert_eq!(copies.len(), 1);
             let copy = Connection::open(&copies[0])?;

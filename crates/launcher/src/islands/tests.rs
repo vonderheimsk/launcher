@@ -28,7 +28,8 @@ impl Islands {
 
     /// The phases of the assembly that an instance reached, and those of the whole island.
     pub fn built(&self, id: i64) -> Option<(usize, usize)> {
-        let shown = self.shown.get(&Spot::Card(id))?;
+        let top = self.shown.get(&Spot::Top(Some(id)));
+        let shown = top.or_else(|| self.shown.get(&Spot::Card(id)))?;
         Some((shown.goal, shown.ground.goal(1000)))
     }
 

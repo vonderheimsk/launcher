@@ -15,6 +15,11 @@ pub(crate) fn of(root: &Path, id: i64) -> PathBuf {
     root.join("instances").join(id.to_string())
 }
 
+/// Whether any instance left files here.
+pub(crate) fn any(root: &Path) -> bool {
+    fs::read_dir(root.join("instances")).is_ok_and(|mut files| files.next().is_some())
+}
+
 /// A folder that cannot be read is still there.
 fn exists(path: &Path) -> bool {
     let found = path.symlink_metadata();

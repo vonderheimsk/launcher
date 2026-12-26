@@ -47,6 +47,17 @@ mod tests {
         ] {
             assert_eq!(played(ago, total), expected);
         }
+        for (days, expected) in [
+            (29, "29 days ago"),
+            (30, "1 month ago"),
+            (359, "11 months ago"),
+            (360, "1 year ago"),
+            (729, "1 year ago"),
+            (730, "2 years ago"),
+        ] {
+            assert_eq!(ago(days * 24 * hour), expected);
+        }
+        assert_eq!(sentence("just now"), "Just now");
     }
 
     #[test]

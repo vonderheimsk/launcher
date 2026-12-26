@@ -24,13 +24,13 @@ use std::{
 
 pub(super) const BG: u32 = 0x0a0a0b;
 pub(super) const PANEL: u32 = 0x161618;
-const RAISED: u32 = 0x1c1c1f;
+pub(super) const RAISED: u32 = 0x1c1c1f;
 const FLOATING: u32 = 0x222225;
 pub(super) const LINE: u32 = 0x232324;
 pub(super) const TEXT: u32 = 0xf5f5f7;
 pub(super) const SOFT: u32 = 0xd2d2d7;
 pub(super) const MUTED: u32 = 0xa1a1a6;
-const FAINT: u32 = 0x929297;
+pub(super) const FAINT: u32 = 0x929297;
 pub(super) const TORCH: u32 = 0xffc24b;
 const ON_TORCH: u32 = 0x14110a;
 pub(super) const ERROR: u32 = 0xff9a8f;
@@ -127,6 +127,11 @@ pub(super) fn watch_motion(window: &Window, cx: &App) {
         }
     })
     .detach();
+}
+
+/// The curve of every movement, from 0 to 1.
+pub(super) fn eased(part: f32) -> f32 {
+    curve()(part)
 }
 
 fn curve() -> impl Fn(f32) -> f32 {
@@ -358,6 +363,16 @@ pub(super) fn field(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
+    field_of(36., id, input, window, cx)
+}
+
+pub(super) fn field_of(
+    height: f32,
+    id: impl Into<ElementId>,
+    input: Input,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
     let id = id.into();
     let state = window.use_keyed_state(part(&id, "over"), cx, |_, _| false);
     let target = if *state.read(cx) { 0.075 } else { 0.045 };
@@ -370,7 +385,7 @@ pub(super) fn field(
                 cx.notify();
             })
         })
-        .child(Styled::h(input, px(36.)).bg(white(now)))
+        .child(Styled::h(input, px(height)).bg(white(now)))
 }
 
 /// One choice among a few. The mark slides to the chosen one.
@@ -417,6 +432,16 @@ pub(super) fn segment(
     window: &mut Window,
     cx: &mut App,
 ) -> Button {
+    choice(id, chosen, window, cx).label(label)
+}
+
+/// One of the `segments`, without what it says.
+pub(super) fn choice(
+    id: impl Into<ElementId>,
+    chosen: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Button {
     let text = color(if chosen { TEXT } else { MUTED });
     let id = id.into();
     let text = transition(part(&id, "text"), text, 200, window, cx);
@@ -424,7 +449,6 @@ pub(super) fn segment(
     let colors = ButtonCustomVariant::new(cx).foreground(text).color(none);
     Button::new(id)
         .custom(colors)
-        .label(label)
         .toggled(chosen)
         .flex_1()
         .min_w_0()
@@ -491,6 +515,12 @@ pub(super) fn dropdown(
         })
 }
 
+/// Whether the pointer is over a `card`.
+pub(super) fn over(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> bool {
+    let state = window.use_keyed_state(part(&id.into(), "over"), cx, |_, _| false);
+    *state.read(cx)
+}
+
 /// A card that lights up under the pointer when it can be opened.
 pub(super) fn card(
     id: impl Into<ElementId>,
@@ -499,8 +529,19 @@ pub(super) fn card(
     cx: &mut App,
 ) -> Stateful<Div> {
     let id = id.into();
+    let lit = opens && over(id.clone(), window, cx);
+    lit_card(id, opens, lit, window, cx)
+}
+
+pub(super) fn lit_card(
+    id: impl Into<ElementId>,
+    opens: bool,
+    lit: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
     let state = window.use_keyed_state(part(&id, "over"), cx, |_, _| false);
-    let lit = opens && *state.read(cx);
     let (fill, line) = match lit {
         true => (color(RAISED), white(0.2)),
         false => (color(PANEL), white(0.1)),

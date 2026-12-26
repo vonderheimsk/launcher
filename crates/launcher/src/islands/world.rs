@@ -311,7 +311,7 @@ pub(super) struct View {
     pub w: i32,
     pub h: i32,
     ox: i32,
-    oy: i32,
+    pub oy: i32,
     /// Blocks to each side of the center.
     n: i32,
     z: Vec<i16>,

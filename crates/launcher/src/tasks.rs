@@ -1,7 +1,7 @@
 //! The list of tasks, and what each kind of work is called.
 use super::*;
 use crate::{
-    bar::{Tone, bar},
+    bar::{CELL, Tone, bar},
     home::icon,
     monitor::{Entry, Lane},
 };
@@ -24,6 +24,7 @@ pub(super) fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
         gpui::KeyBinding::new("ctrl-t", ToggleTasks, None),
         gpui::KeyBinding::new("escape", CloseTasks, None),
+        gpui::KeyBinding::new("ctrl-f", library::FindInstance, None),
     ]);
 }
 
@@ -47,6 +48,8 @@ pub(super) fn title(work: &Work, items: &[Instance]) -> String {
         Work::DeleteInstance { name, .. } => i18n::task_delete(name),
         Work::CheckContents(id) => i18n::task_contents(name(id)),
         Work::OpenFolder(id) => i18n::task_folder(name(id)),
+        Work::OpenLibraryFolder => i18n::TASK_LIBRARY_FOLDER.into(),
+        Work::KeepLayout => i18n::TASK_LAYOUT.into(),
         Work::ChangeAccount(change) => match change {
             AccountChange::Create(name) => i18n::task_account_add(name),
             AccountChange::Rename(_, name) => i18n::task_account_rename(name),
@@ -413,7 +416,7 @@ impl Launcher {
                     .aria_min_numeric_value(0.)
                     .aria_max_numeric_value(100.)
                     .aria_numeric_value(f64::from(share.thousandths / 10))
-                    .child(bar(side, part, tone, cx.reduce_motion())),
+                    .child(bar(side, part, tone, cx.reduce_motion(), CELL)),
             );
             if !failed {
                 row = row.child(
@@ -533,7 +536,7 @@ impl Launcher {
             Work::CheckVersion(_) => {
                 self.form.is_some() && self.versions.can_check() && self.settings.untouched(cx)
             }
-            Work::LoadLibrary(Instances::All) => matches!(self.library, LibraryState::Failed(_)),
+            Work::LoadLibrary(Instances::All) => matches!(self.library, LibraryState::Failed(..)),
             // Repeating these needs the current contents, so the user starts them again.
             Work::LoadLibrary(_)
             | Work::CreateInstance
@@ -543,6 +546,8 @@ impl Launcher {
             | Work::DeleteInstance { .. }
             | Work::CheckContents(_)
             | Work::OpenFolder(_)
+            | Work::OpenLibraryFolder
+            | Work::KeepLayout
             | Work::ChangeAccount(_)
             | Work::EditSettings => false,
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
@@ -590,6 +595,8 @@ impl Launcher {
             | Work::DeleteInstance { .. }
             | Work::CheckContents(_)
             | Work::OpenFolder(_)
+            | Work::OpenLibraryFolder
+            | Work::KeepLayout
             | Work::ChangeAccount(_)
             | Work::EditSettings => Err(Refusal::Unavailable),
         }

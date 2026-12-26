@@ -141,9 +141,6 @@ impl Launcher {
             return self.fill(item, window, cx);
         }
         self.form = None;
-        if self.items.is_empty() {
-            self.edit(None, None, window, cx);
-        }
         self.fail(i18n::INSTANCE_MISSING.into());
         cx.notify();
     }

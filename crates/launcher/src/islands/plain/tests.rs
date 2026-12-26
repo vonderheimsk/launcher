@@ -149,3 +149,8 @@ fn write_the_loose_islands() {
         }
     }
 }
+
+#[test]
+fn a_pixel_keeps_little() {
+    assert!(size_of::<Seen>() <= 136);
+}

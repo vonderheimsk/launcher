@@ -204,7 +204,7 @@ impl Launcher {
         }
         // From the draft itself, the library is the way out. Other screens return to the draft.
         let draft = self.form.as_ref().is_some_and(|form| form.item.is_none());
-        if view == View::Home && self.at_home() && draft && !self.items.is_empty() {
+        if view == View::Home && self.at_home() && draft {
             self.form_for(by, cx)?;
             self.leave_versions();
             self.form = None;
@@ -532,7 +532,7 @@ impl Launcher {
         let failed: Vec<_> = failed.collect();
         let answered = d.shown().any(|(_, feed)| feed.page().is_some());
         let none = !loading && rows.is_empty() && answered;
-        let wide = (f32::from(window.viewport_size().width) - 48.).min(1312.);
+        let wide = (self.room(window) - 48.).min(1312.);
         let columns = ((wide + 12.) / 412.).floor().max(1.) as u16;
         let count = rows.len();
         let cards: Vec<_> = rows

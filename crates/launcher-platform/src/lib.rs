@@ -16,19 +16,19 @@ pub mod versions;
 pub mod window;
 pub use vanilla::MinecraftGames;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use launcher_core::{
     Instance,
     accounts::{AccountChange, Roster},
     i18n,
     jvm::JvmSettings,
-    library::{Contents, Draft, Store, Target},
+    library::{Contents, Draft, Layout, Lost, Store, Target},
     nickname,
     places::Place,
     queue::Stop,
     runs::Run,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, ErrorCode, params};
 use shell::{Explorer, Shell};
 use std::{
     fs::{self, File},
@@ -59,11 +59,17 @@ impl Library {
             .open(root.join("launcher.lock"))?;
         while let Err(err) = lock.try_lock() {
             if Instant::now() >= until {
-                return Err(err).context(i18n::LIBRARY_BUSY);
+                return Err(err).context(Lost::Busy);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let mut db = Connection::open(root.join("library.sqlite3"))?;
+        let file = root.join("library.sqlite3");
+        // One cut to nothing would look new, and hide the instances that are still here.
+        let cut = fs::metadata(&file).is_ok_and(|file| file.len() == 0);
+        if cut && folders::any(root) {
+            return Err(Error::msg(i18n::UNKNOWN_LIBRARY).context(Lost::Damaged));
+        }
+        let mut db = Connection::open(file)?;
         schema::initialize(&mut db, root)?;
         folders::settle_all(root, &mut db);
         Ok(Self {
@@ -181,6 +187,14 @@ impl Library {
         schema::edit_defaults(&self.db, values)
     }
 
+    pub fn layout(&self) -> Result<Layout> {
+        schema::layout(&self.db)
+    }
+
+    pub fn keep_layout(&self, layout: Layout) -> Result<()> {
+        schema::keep_layout(&self.db, layout)
+    }
+
     pub fn runs(&self) -> Result<Vec<Run>> {
         schema::runs(&self.db)
     }
@@ -277,6 +291,31 @@ fn stop(error: impl Into<anyhow::Error>) -> Stop {
     Stop::Failed(text(error.into()))
 }
 
+/// Why the library did not open. `unread` is for a file that opened with contents that make no
+/// sense.
+fn lost(error: Error, unread: bool) -> Stop {
+    use ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
+    let known = error.downcast_ref::<Lost>().copied();
+    let cause = |cause: &(dyn std::error::Error + 'static)| {
+        if cause.is::<std::io::Error>() {
+            return Some(Lost::Other);
+        }
+        match cause.downcast_ref()? {
+            rusqlite::Error::SqliteFailure(error, _) => match error.code {
+                DatabaseCorrupt | NotADatabase | Unknown => Some(Lost::Damaged),
+                _ => Some(Lost::Other),
+            },
+            _ => Some(Lost::Damaged),
+        }
+    };
+    let why = match known {
+        Some(Lost::Busy | Lost::Newer) => known,
+        _ => error.chain().find_map(cause).or(known),
+    };
+    let other = if unread { Lost::Damaged } else { Lost::Other };
+    Stop::Library(why.unwrap_or(other), text(error))
+}
+
 /// Opens the library on the first load and keeps it locked.
 pub struct LibraryStore {
     root: Result<PathBuf, String>,
@@ -310,11 +349,15 @@ impl LibraryStore {
 }
 
 impl Store for LibraryStore {
-    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, Stop> {
         let mut library = self.library.lock().unwrap();
         if library.is_none() {
-            let root = self.root.as_ref().map_err(Clone::clone)?;
-            *library = Some(Library::open_within(root, Duration::from_secs(1)).map_err(text)?);
+            let root = self.root.as_ref();
+            let root = root.map_err(|why| Stop::Library(Lost::Other, why.clone()))?;
+            *library = Some(
+                Library::open_within(root, Duration::from_secs(1))
+                    .map_err(|error| lost(error, false))?,
+            );
         }
         let library = library.as_ref().unwrap();
         match only {
@@ -324,7 +367,7 @@ impl Store for LibraryStore {
                 .filter_map(|&id| schema::get(&library.db, id).transpose())
                 .collect(),
         }
-        .map_err(text)
+        .map_err(|error| lost(error, true))
     }
 
     fn create(&self, draft: &Draft, select: bool) -> Result<Instance, String> {
@@ -349,6 +392,22 @@ impl Store for LibraryStore {
 
     fn open_folder(&self, instance: i64) -> Result<(), Stop> {
         self.with(|library| library.open_folder(instance, &*self.shell))
+    }
+
+    fn open_library_folder(&self) -> Result<(), String> {
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        if !root.is_dir() {
+            return Err(i18n::LIBRARY_FOLDER_MISSING.into());
+        }
+        self.shell.open(root).map_err(text)
+    }
+
+    fn layout(&self) -> Result<Layout, String> {
+        self.with(|library| library.layout().map_err(text))
+    }
+
+    fn keep_layout(&self, layout: Layout) -> Result<(), String> {
+        self.with(|library| library.keep_layout(layout).map_err(text))
     }
 
     fn select(&self, instance: i64) -> Result<(), String> {

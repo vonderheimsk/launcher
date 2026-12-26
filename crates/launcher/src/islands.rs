@@ -14,8 +14,8 @@ use gpui::{
 };
 use launcher_core::places::Place;
 use launcher_platform::window::covered;
-pub(super) use picture::picture;
-use picture::{Extent, Ground, Layer, Scene, light};
+use picture::{Extent, FADE, Ground, Layer, Scene, floor, light};
+pub(super) use picture::{Glow, picture};
 use plain::Plain;
 use std::{
     cell::Cell,
@@ -32,7 +32,7 @@ const QUICK: Duration = Duration::from_millis(33);
 /// Between two looks for a client that has every texture.
 pub(super) const AGAIN: Duration = Duration::from_secs(1);
 /// Islands ready at once. Those out of view leave first.
-const READY: usize = 20;
+const READY: usize = 12;
 /// How long the island of the game takes to cover the other.
 const REVEAL: Duration = Duration::from_millis(600);
 /// How far the island rises under the pointer, in points.
@@ -42,6 +42,8 @@ const LIFT: f32 = 6.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Spot {
     Card(i64),
+    /// The large panel, with its instance or for the first one.
+    Top(Option<i64>),
     Form,
 }
 
@@ -133,7 +135,9 @@ pub(super) struct Islands {
     /// Missing, with the blur of the shadow and what is built.
     wanted: HashMap<Spot, (Key, f32, u16)>,
     shown: HashMap<Spot, Shown>,
-    lights: HashMap<Option<Place>, Arc<RenderImage>>,
+    lights: HashMap<(Glow, Option<Place>), Arc<RenderImage>>,
+    /// The tiles of the floor, and the pixels for each of their texels.
+    floor: (usize, Vec<Arc<RenderImage>>),
     making: Option<Task<()>>,
     clock: Option<Task<()>>,
     /// When the last two steps were shown, the older first.
@@ -170,6 +174,7 @@ impl Islands {
             wanted: HashMap::new(),
             shown: HashMap::new(),
             lights: HashMap::new(),
+            floor: (0, vec![]),
             making: None,
             clock: None,
             steps: [Instant::now(); 2],
@@ -293,11 +298,17 @@ impl Islands {
                 (shown.goal, shown.live, shown.busy) = (goal, live, true);
             }
         }
+        if matches!(spot, Spot::Top(_)) && self.floor.0 != k {
+            let old = std::mem::replace(&mut self.floor, (k, floor(k, &cx.svg_renderer())));
+            old.1.into_iter().for_each(|tile| cx.drop_image(tile, None));
+        }
         let shown = self.shown.get(&spot);
         // The last blocks come home before the game takes their place.
         missing &= calm || !shown.is_some_and(|shown| shown.key.dark && shown.busy);
         let blur = 14. * scale / k as f32;
         let missing = missing.then_some((spot, (key, blur, style.built)));
+        let floor = shown.filter(|_| matches!(spot, Spot::Top(_)));
+        let floor = floor.map(|shown| self.lay(shown, scale));
         let island = shown.map(|shown| self.stage(shown, lift, scale, cx));
         let this = cx.weak_entity();
         let ask = move |area: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
@@ -312,21 +323,22 @@ impl Islands {
             }
         };
         let ask = canvas(|_, _, _| (), ask).absolute().inset_0();
-        let both = div().absolute().inset_0().child(ask).children(island);
-        Some(both.into_any_element())
+        let all = div().absolute().inset_0().child(ask);
+        Some(all.children(floor).children(island).into_any_element())
     }
 
-    /// The light behind the island of a card.
+    /// The light of a place, over the whole parent. Without a place it is gray.
     pub fn light(
         &mut self,
-        style: Style,
-        lift: f32,
+        glow: Glow,
+        place: Option<Place>,
+        opacity: f32,
         corners: Corners<Pixels>,
         cx: &App,
     ) -> impl IntoElement + use<> {
-        let place = style.place.filter(|_| style.on);
-        let make = || light(place, &cx.svg_renderer());
-        let image = self.lights.entry(place).or_insert_with(make).clone();
+        let make = || light(glow, place, &cx.svg_renderer());
+        let image = self.lights.entry((glow, place)).or_insert_with(make);
+        let image = image.clone();
         let paint = move |area: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             let side = i32::from(image.size(0).width) as f32;
             let edge = area.size.map(|v| v / (side - 2.));
@@ -337,11 +349,40 @@ impl Islands {
             stretch(image, whole, corners, window);
         };
         let light = canvas(|_, _, _| (), paint).size_full();
-        div()
-            .absolute()
-            .inset_0()
-            .opacity(0.55 + 0.45 * lift)
-            .child(light)
+        div().absolute().inset_0().opacity(opacity).child(light)
+    }
+
+    /// The floor around the island, in line with its base. It fades out before the text.
+    fn lay(&self, shown: &Shown, scale: f32) -> impl IntoElement + use<> {
+        let tiles = self.floor.1.clone();
+        let [_, _, _, high] = shown.ground.still.1;
+        let u = shown.key.k as f32 / scale;
+        let base = shown.ground.base as f32 - high as f32 / 2.;
+        let paint = move |area: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+            let on = |v: f32| (v * scale).round() / scale;
+            let [left, top] = [area.origin.x, area.origin.y].map(f32::from);
+            let [w, h] = [area.size.width, area.size.height].map(f32::from);
+            let (x, y) = (on(left + w / 2.), on(top + h / 2.) + base * u);
+            let (reach, down) = (w * 0.68, h * 0.95);
+            let (wide, tall) = (64. * u, 32. * u);
+            let across = (reach / wide).ceil() as i32;
+            let (up, under) = ((y - top) / tall, (top + h - y) / tall);
+            for j in -up.ceil() as i32..under.ceil() as i32 {
+                for i in -across..across {
+                    let (tx, ty) = (x + i as f32 * wide, y + j as f32 * tall);
+                    let far = (tx + wide / 2. - x) / reach;
+                    let far = far.hypot((ty + tall / 2. - top - h * 0.56) / down);
+                    let part = ((1. - far) / 0.65).clamp(0., 1.);
+                    let Some(step) = ((part * FADE as f32).ceil() as usize).checked_sub(1) else {
+                        continue;
+                    };
+                    let at = Bounds::new(point(px(on(tx)), px(on(ty))), size(px(wide), px(tall)));
+                    let tile = tiles[step].clone();
+                    let _ = window.paint_image(at, at, Corners::default(), tile, 0, false);
+                }
+            }
+        };
+        canvas(|_, _, _| (), paint).absolute().inset_0()
     }
 
     /// The island in place, on whole pixels of the screen.
@@ -426,7 +467,7 @@ impl Islands {
             return;
         }
         let next = self.wanted.iter().min_by_key(|(spot, _)| match spot {
-            Spot::Form => 0,
+            Spot::Form | Spot::Top(_) => 0,
             // The newest instances come first in the library.
             Spot::Card(id) => i64::MAX - id,
         });

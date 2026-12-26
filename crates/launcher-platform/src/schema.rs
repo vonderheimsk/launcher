@@ -1,15 +1,16 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use launcher_core::i18n;
 use launcher_core::{
     Instance,
     accounts::Roster,
     config::{Configuration, Overrides},
     jvm::JvmSettings,
+    library::{Layout, Lost},
     nickname,
     places::Place,
     runs::{End, Run},
 };
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -45,17 +46,24 @@ const RUNS: &str = "
         code INTEGER
     );";
 
+/// Small choices of the window, by name.
+const PREFERENCES: &str = "CREATE TABLE preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);";
+const LAYOUT: &str = "library.layout";
+
 pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        6 => return Ok(()),
-        0 => ensure!(
-            !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r
-                .get::<_, bool>(0))?,
-            i18n::UNKNOWN_LIBRARY
-        ),
-        1..=5 => {
+        7 => return Ok(()),
+        0 => {
+            let empty = "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)";
+            let empty: bool = db.query_row(empty, [], |row| row.get(0))?;
+            ensure!(
+                empty,
+                Error::msg(i18n::UNKNOWN_LIBRARY).context(Lost::Damaged)
+            );
+        }
+        1..=6 => {
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             let backup = root.join(format!("library-v{version}-{stamp}.sqlite3"));
             let partial = backup.with_extension("partial");
@@ -70,7 +78,14 @@ pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
                 .sync_all()?;
             std::fs::rename(&partial, backup).context(i18n::BACKUP_FINALIZE_FAILED)?;
         }
-        _ => anyhow::bail!(i18n::unsupported_schema(version)),
+        8.. => {
+            let reason = Error::msg(i18n::unsupported_schema(version));
+            return Err(reason.context(Lost::Newer));
+        }
+        ..0 => {
+            let reason = Error::msg(i18n::unsupported_schema(version));
+            return Err(reason.context(Lost::Damaged));
+        }
     }
     let tx = db.transaction()?;
     if version == 0 {
@@ -99,11 +114,12 @@ pub(super) fn initialize(db: &mut Connection, root: &Path) -> Result<()> {
     if version < 5 {
         tx.execute_batch(RUNS)?;
     }
-    if version > 0 {
+    if (1..6).contains(&version) {
         give_places(&tx)?;
     }
+    tx.execute_batch(PREFERENCES)?;
     list(&tx).context(i18n::VALIDATION_FAILED)?;
-    tx.pragma_update(None, "user_version", 6)?;
+    tx.pragma_update(None, "user_version", 7)?;
     tx.commit()?;
     Ok(())
 }
@@ -197,6 +213,23 @@ pub(super) fn edit_defaults(db: &Connection, values: &JvmSettings) -> Result<()>
     stored.jvm_args = Some(values.options.clone());
     let text = serde_json::to_string(&stored)?;
     db.execute("UPDATE settings SET overrides=?", [text])?;
+    Ok(())
+}
+
+/// The grid for one that this build does not know, which stays stored.
+pub(super) fn layout(db: &Connection) -> Result<Layout> {
+    let query = "SELECT value FROM preferences WHERE name=?";
+    let stored: Option<String> = db.query_row(query, [LAYOUT], |row| row.get(0)).optional()?;
+    Ok(stored
+        .and_then(|id| Layout::from_id(&id))
+        .unwrap_or_default())
+}
+
+pub(super) fn keep_layout(db: &Connection, layout: Layout) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO preferences VALUES(?,?)",
+        [LAYOUT, layout.id()],
+    )?;
     Ok(())
 }
 

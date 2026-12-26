@@ -6,7 +6,7 @@ use super::{
     world::{Block, Island, Small, rnd},
 };
 use launcher_core::places::Place;
-use std::{ops::Range, sync::Arc};
+use std::{num::NonZeroU8, ops::Range, sync::Arc};
 
 type V = [f32; 3];
 
@@ -209,7 +209,7 @@ pub(super) struct Plain {
     tint: V,
     size: (i32, i32),
     /// Where the point zero is, in texels.
-    zero: V2,
+    pub zero: V2,
     off: bool,
     apart: f32,
 }
@@ -502,15 +502,23 @@ enum Ray {
     Sun,
 }
 
+/// Every pixel keeps some of these, so they are small.
 #[derive(Clone, Copy)]
 struct Hit {
-    cube: u16,
-    axis: usize,
     at: V,
+    cube: u16,
+    /// From 1.
+    axis: NonZeroU8,
+}
+
+impl Hit {
+    fn axis(&self) -> usize {
+        usize::from(self.axis.get()) - 1
+    }
 }
 
 /// A side of the picture, so that light spreads only over it: its axis and position.
-type Side = (u8, i32);
+type Side = (u8, i16);
 
 #[derive(Clone, Copy, Default)]
 struct Light {
@@ -530,7 +538,7 @@ impl Light {
 }
 
 /// What the parts of a pixel see, and the light on the sides among them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     hits: [Option<Hit>; PARTS],
     lights: [Light; 3],
@@ -646,6 +654,7 @@ impl<'a> Picture<'a> {
             }
             if let Some((cube, axis, t)) = best {
                 let at = each(|i| from[i] + way[i] * t);
+                let axis = NonZeroU8::MIN.saturating_add(axis as u8);
                 return Some((Hit { cube, axis, at }, t));
             }
             let i = match next {
@@ -677,7 +686,7 @@ impl<'a> Picture<'a> {
 
     fn side(&self, hit: &Hit) -> Side {
         let cube = &self.cubes[hit.cube as usize];
-        (hit.axis as u8 + 1, (cube.hi[hit.axis] * 256.) as i32)
+        (hit.axis.get(), (cube.hi[hit.axis()] * 256.) as i16)
     }
 
     /// The sun and the sky that reach a point, with few samples. Its neighbors have others.
@@ -687,7 +696,7 @@ impl<'a> Picture<'a> {
             salt += 1;
             rnd(seed, salt) as f32
         };
-        let n = hit.axis;
+        let n = hit.axis();
         let (a, b) = ((n + 1) % 3, (n + 2) % 3);
         let mut from = hit.at;
         from[n] += 2e-3;
@@ -732,13 +741,13 @@ impl<'a> Picture<'a> {
         let soft = cube.stuff == Stuff::Soft;
         let wide = if soft { 0.13 } else { 0.075 };
         let (mut to, mut gap) = ([0.; 3], 1.);
-        to[hit.axis] = 1.;
-        for i in (0..3).filter(|i| *i != hit.axis) {
+        to[hit.axis()] = 1.;
+        for i in (0..3).filter(|i| *i != hit.axis()) {
             let sides = [(hit.at[i] - cube.lo[i], -1.), (cube.hi[i] - hit.at[i], 1.)];
             for (far, way) in sides.into_iter().filter(|(far, _)| *far < wide) {
                 let mut near = hit.at;
                 near[i] += way * (far + 0.04);
-                near[hit.axis] -= 0.04;
+                near[hit.axis()] -= 0.04;
                 if !self.filled(near) {
                     to[i] += way * 0.95 * (1. - far.max(0.) / wide).powf(0.7);
                 } else if far < 0.035 && cube.stuff != Stuff::Clear {
@@ -753,12 +762,12 @@ impl<'a> Picture<'a> {
     /// What water and ice show of the blocks over them.
     fn mirror(&self, hit: &Hit) -> V {
         let mut way = [-1., -1.00001, -1.00002];
-        way[hit.axis] = 1.;
+        way[hit.axis()] = 1.;
         let mut from = hit.at;
-        from[hit.axis] += 2e-3;
+        from[hit.axis()] += 2e-3;
         match self.cast(from, way, 12., Ray::Sky) {
             Some((hit, _)) => {
-                let light = [0.55, 0.75, 0.95][hit.axis];
+                let light = [0.55, 0.75, 0.95][hit.axis()];
                 self.cubes[hit.cube as usize].color.map(|v| v * light)
             }
             None => each(|i| SKY[i] * 0.4 + self.plain.tint[i] * 0.35),
@@ -774,7 +783,7 @@ impl<'a> Picture<'a> {
         }
         let high = (hit.at[2] - cube.lo[2]) / (cube.hi[2] - cube.lo[2]);
         let color = match cube.under {
-            Some(under) if hit.axis < 2 && high < 0.72 => under,
+            Some(under) if hit.axis() < 2 && high < 0.72 => under,
             _ => cube.color,
         };
         let turn: f32 = (0..3).map(|i| to[i] * SUN[i]).sum();
@@ -790,7 +799,7 @@ impl<'a> Picture<'a> {
             Stuff::Warm => out = each(|i| out[i] + color[i] * 0.45),
             Stuff::Clear => {
                 let mirror = self.mirror(hit);
-                let part = if hit.axis == 2 { 0.26 } else { 0.1 };
+                let part = if hit.axis() == 2 { 0.26 } else { 0.1 };
                 out = each(|i| out[i] * (1. - part) + mirror[i] * part);
             }
             _ => {}
@@ -985,22 +994,24 @@ impl<'a> Picture<'a> {
     }
 }
 
-/// Splits many pixels between a few threads.
-fn shared<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// Splits many pixels between a few threads. Each one fills its part of the same memory.
+fn shared<T: Clone + Default + Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
     let threads = threads.min(count / 4000).clamp(1, 4);
-    let work = &work;
+    let mut all = vec![T::default(); count];
+    let (part, work) = (count.div_ceil(threads).max(1), &work);
     std::thread::scope(|scope| {
-        let part = |n: usize| count * n / threads..count * (n + 1) / threads;
-        let others: Vec<_> = (1..threads)
-            .map(|n| scope.spawn(move || part(n).map(work).collect::<Vec<_>>()))
-            .collect();
-        let mut all: Vec<_> = part(0).map(work).collect();
-        for other in others {
-            all.extend(other.join().expect("a part of a picture"));
-        }
-        all
-    })
+        let mut parts = all.chunks_mut(part).enumerate();
+        let first = parts.next();
+        let fill = move |(n, to): (usize, &mut [T])| {
+            for (i, to) in to.iter_mut().enumerate() {
+                *to = work(n * part + i);
+            }
+        };
+        parts.for_each(|part| drop(scope.spawn(move || fill(part))));
+        first.into_iter().for_each(fill);
+    });
+    all
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use launcher_core::{
     },
     i18n,
     jvm::{JvmSettings, Memory},
-    library::Draft,
+    library::{Draft, Lost},
     queue::{Limits, Stop},
 };
 use launcher_platform::{Library, LibraryStore, MinecraftGames, versions::MojangVersions};
@@ -165,7 +165,7 @@ fn failed_conversion_rolls_back_and_can_retry() -> Result<()> {
         let stored: Vec<_> = items.iter().map(|i| (i.id, i.config.clone())).collect();
         assert_eq!(stored, [(4, historical(false)), (17, historical(true))]);
     }
-    for v in [0, 7, -1] {
+    for v in [0, 8, -1] {
         db.pragma_update(None, "user_version", v)?;
         assert!(Library::open(&root).is_err());
     }
@@ -445,7 +445,7 @@ fn defaults_are_kept_without_a_migration() -> Result<()> {
     assert!(resolved.options.is_empty());
     let db = Connection::open(root.join("library.sqlite3"))?;
     let read = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0));
-    assert_eq!(read("PRAGMA user_version")?, 6);
+    assert_eq!(read("PRAGMA user_version")?, 7);
     assert_eq!(fs::read_dir(&root)?.count(), 2);
 
     // What this version does not know about is kept, and a broken value is not replaced.
@@ -584,7 +584,9 @@ fn a_failed_load_reports_its_reason_and_can_retry() -> Result<()> {
     let window = coordinator.client("window", Grants::owner());
     let held = Library::open(&root)?;
     let failed = load(&window);
-    assert!(matches!(failed, Err(Stop::Failed(reason)) if reason.contains("using the library")));
+    assert!(
+        matches!(failed, Err(Stop::Library(Lost::Busy, reason)) if reason.contains("using the library"))
+    );
     assert!(window.library().is_none());
     drop(held);
     assert_eq!(load(&window).unwrap().len(), 2);

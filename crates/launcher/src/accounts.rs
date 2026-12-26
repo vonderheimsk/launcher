@@ -84,7 +84,6 @@ impl Screen {
         })
     }
 
-    #[cfg(test)]
     pub fn focus_name(&self, window: &mut Window, cx: &mut Context<Launcher>) {
         self.name.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -150,7 +149,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        let first = self.at_home() && self.no_account() && self.form.is_some();
+        let first = self.at_home() && self.no_account();
         let input = if self.accounts.renaming() {
             self.accounts.new_name.clone()
         } else if !self.accounts.asking() && (self.accounts.open || first) {
@@ -294,6 +293,9 @@ impl Launcher {
                     Ok(()) => {
                         actions::set_text(&app.accounts.name, String::new(), window, cx);
                         app.accounts.starter = None;
+                        if app.items.is_empty() && app.at_home() && app.form.is_none() {
+                            app.shelf.create.focus(window, cx);
+                        }
                         if let Some(name) = added {
                             app.confirm(i18n::account_added(name), cx);
                         }
@@ -338,6 +340,39 @@ impl Launcher {
             None => i18n::unnamed_instance(id),
         });
         names.collect::<Vec<_>>().join(", ")
+    }
+
+    /// In the panel of the empty library.
+    pub(super) fn first_account(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let screen = &self.accounts;
+        let empty = screen.name.read(cx).value().trim().is_empty();
+        let input = Input::new(&screen.name).aria_label(i18n::NICKNAME);
+        let input = input.disabled(screen.saving).text_size(px(16.));
+        let input = field_of(46., "first-nickname", input, window, cx);
+        let off = empty || screen.saving;
+        let add = button("first-account", Kind::Main, off, window, cx)
+            .h(px(46.))
+            .px(px(18.))
+            .rounded(px(10.))
+            .text_size(px(16.))
+            .label(i18n::CREATE_ACCOUNT)
+            .on_click(cx.listener(|app, _, w, cx| app.add_account(w, cx)));
+        let (text, ink) = match screen.refused.clone() {
+            Some(reason) => (reason, WARN),
+            None => (i18n::NICKNAME_HINT.into(), MUTED),
+        };
+        v_flex()
+            .w_full()
+            .child(small(i18n::NICKNAME_LABEL, SOFT).mb(px(6.)))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .max_w(px(420.))
+                    .child(input.flex_1().flex_basis(px(180.)).min_w_0())
+                    .child(add),
+            )
+            .child(small(text, ink).mt_2().min_h(px(40.)))
     }
 
     fn new_account(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

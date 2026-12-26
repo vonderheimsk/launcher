@@ -11,10 +11,8 @@ fn only_the_islands_on_the_screen_move() {
     host("rest", async |shared, _, cx| {
         let shown = shown(cx).await;
         let client = shared.client("test", Grants::owner());
-        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
-        let account = client.create_account("First").unwrap();
-        account.reply.await.unwrap();
-        for n in 0..14 {
+        until(shown.0, &shown.1, cx, |app| app.ready()).await;
+        let made = async |n: i32| {
             let draft = Draft {
                 name: format!("Instance {n}"),
                 account: None,
@@ -23,7 +21,7 @@ fn only_the_islands_on_the_screen_move() {
             };
             let created = client.create_instance(&n.to_string(), draft).unwrap();
             created.reply.await.unwrap();
-        }
+        };
         let wait = async |ms, cx: &mut AsyncApp| {
             let pause = Duration::from_millis(ms);
             cx.background_executor().timer(pause).await;
@@ -37,14 +35,18 @@ fn only_the_islands_on_the_screen_move() {
                 .read_with(cx, |app, cx| app.islands.read(cx).covered());
             assert!(!hidden, "another window covers the test");
         };
-        // The first form has an island of its own.
-        for _ in 0..30 {
+        // The empty library has an island of its own.
+        for _ in 0..100 {
             if read(cx, Islands::ready) == 0 {
                 wait(100, cx).await;
             }
         }
         assert_eq!(read(cx, Islands::ready), 1);
-        assert_eq!(client.act(WindowAction::DiscardDraft).await, Ok(()));
+        let account = client.create_account("First").unwrap();
+        account.reply.await.unwrap();
+        for n in 0..14 {
+            made(n).await;
+        }
         assert_eq!(client.act(WindowAction::Restore).await, Ok(()));
         let front = |cx: &mut AsyncApp| {
             act(&shown, cx, |_, window, _| {
@@ -56,6 +58,11 @@ fn only_the_islands_on_the_screen_move() {
         wait(1500, cx).await;
         // Still without a client, and only what is in view was made.
         let mut first = 0;
+        for _ in 0..50 {
+            if read(cx, Islands::ready) == 0 {
+                wait(100, cx).await;
+            }
+        }
         while first < read(cx, Islands::ready) {
             first = read(cx, Islands::ready);
             wait(1000, cx).await;
@@ -123,24 +130,29 @@ fn an_island_comes_together_with_its_download() {
     host("assembly", async |shared, fake, cx| {
         let shown = shown(cx).await;
         let client = shared.client("test", Grants::owner());
-        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
+        until(shown.0, &shown.1, cx, |app| app.ready()).await;
         let account = client.create_account("First").unwrap();
         account.reply.await.unwrap();
-        let draft = Draft {
-            name: "Winter".into(),
-            account: None,
-            place: None,
-            config: Configuration::reference(false),
-        };
-        let created = client.create_instance("one", draft).unwrap();
-        created.reply.await.unwrap();
-        assert_eq!(client.act(WindowAction::DiscardDraft).await, Ok(()));
+        for name in ["Winter", "B", "C", "D"] {
+            let draft = Draft {
+                name: name.into(),
+                account: None,
+                place: None,
+                config: Configuration::reference(false),
+            };
+            let created = client.create_instance(name, draft).unwrap();
+            created.reply.await.unwrap();
+        }
+        // Its card has the smallest island, the only one quick enough in a test build.
+        let find = WindowAction::FilterLibrary("winter".into());
+        assert_eq!(client.act(find).await, Ok(()));
         assert_eq!(client.act(WindowAction::Restore).await, Ok(()));
         act(&shown, cx, |_, window, _| {
             window.resize(size(px(1060.), px(700.)));
             window.activate_window();
         });
-        let item = client.library().unwrap().remove(0);
+        let item = client.library().unwrap();
+        let item = item.into_iter().find(|item| item.id == 1).unwrap();
         let wait = async |wanted: fn(usize, usize) -> bool, cx: &mut AsyncApp| {
             let mut last = None;
             for _ in 0..100 {

@@ -8,12 +8,12 @@ use launcher_core::{
     catalog::{Category, Listing, Loader, Page, Query, Source, SourceError},
     config::Java,
     coordinator::{
-        AccountQuestion, CatalogFilter, Done, Instances, JavaField, JvmField, Layout, Permission,
+        AccountQuestion, CatalogFilter, Done, Instances, JavaField, JvmField, Permission,
         Providers, Turn, VersionFilter, WindowArea,
     },
     java::{Mismatch, TEMURIN},
     jvm::{JvmSettings, Memory},
-    library::{Contents, Store, Target},
+    library::{Contents, Layout, Store, Target},
     play::{Games, Session},
     runs::{End, Run},
 };
@@ -37,15 +37,15 @@ pub(super) struct Fake {
     java_reads: Arc<AtomicUsize>,
     /// The second instance disappears from the library.
     pub(super) hide: Arc<AtomicBool>,
-    /// No run can be saved.
-    lost: Arc<AtomicBool>,
+    /// No run and no view can be saved.
+    pub(super) lost: Arc<AtomicBool>,
     /// The Recycle Bin takes nothing.
     pub(super) full: Arc<AtomicBool>,
     hold_bin: Arc<AtomicBool>,
     /// What each game received.
     pub(super) played: Arc<Mutex<Vec<(i64, JvmSettings)>>>,
     /// The folders shown in File Explorer.
-    opened: Arc<AtomicUsize>,
+    pub(super) opened: Arc<AtomicUsize>,
 }
 
 /// Not the Java that the fake Minecraft asks for.
@@ -183,7 +183,7 @@ impl Hiding {
 }
 
 impl Store for Hiding {
-    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+    fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, Stop> {
         let mut items = self.0.load(only)?;
         items.retain(|item| !self.hides(item.id));
         Ok(items)
@@ -208,6 +208,18 @@ impl Store for Hiding {
     }
     fn open_folder(&self, instance: i64) -> Result<(), Stop> {
         self.0.open_folder(instance)
+    }
+    fn open_library_folder(&self) -> Result<(), String> {
+        self.0.open_library_folder()
+    }
+    fn layout(&self) -> Result<Layout, String> {
+        self.0.layout()
+    }
+    fn keep_layout(&self, layout: Layout) -> Result<(), String> {
+        match self.2.load(Ordering::Relaxed) {
+            true => Err("full".into()),
+            false => self.0.keep_layout(layout),
+        }
     }
     fn select(&self, instance: i64) -> Result<(), String> {
         self.0.select(instance)
@@ -324,6 +336,7 @@ fn session() -> Vec<Step> {
     };
     vec![
         ok(ArrangeLibrary(Layout::List)),
+        no(OpenLibraryFolder),
         ok(FilterLibrary("a".into())),
         no(ReloadDraft),
         no(DiscardDraft),
@@ -786,7 +799,7 @@ async fn edit(owner: &Client, id: i64, name: &str) {
     edit.reply.await.unwrap();
 }
 
-fn click(shown: &Shown, x: f32, y: f32, cx: &mut AsyncApp) {
+pub(super) fn click(shown: &Shown, x: f32, y: f32, cx: &mut AsyncApp) {
     let position = gpui::point(px(x), px(y));
     let button = gpui::MouseButton::Left;
     let down = gpui::MouseDownEvent {
@@ -808,10 +821,17 @@ fn click(shown: &Shown, x: f32, y: f32, cx: &mut AsyncApp) {
     shown.0.update(cx, send).unwrap();
 }
 
-/// The mouse and the keyboard on the cards and shortcuts of a 1060×700 window.
+/// The mouse and the keyboard on the top panel and the cards of a 1060×700 window.
 async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     use WindowAction::*;
-    assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+    for action in [
+        Show(View::Home),
+        ArrangeLibrary(Layout::Grid),
+        FilterLibrary(String::new()),
+    ] {
+        assert_eq!(run(shown, None, action, cx).await, Ok(()));
+    }
+    act(shown, cx, |app, _, _| app.shelf.rewind());
     settle(shown.0, cx).await;
     let open = |cx: &mut AsyncApp| {
         shown.1.read_with(cx, |app, _| {
@@ -822,8 +842,8 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     let ids = shown.1.read_with(cx, |app, _| {
         app.items.iter().map(|item| item.id).collect::<Vec<_>>()
     });
-    let play = (974., 173.);
-    for (x, y, id) in [(500., 173., ids[0]), (34., 222., ids[1])] {
+    let play = (140., 317.);
+    for (x, y, id) in [(700., 100., ids[0]), (100., 600., ids[1])] {
         click(shown, x, y, cx);
         assert_eq!(open(cx), Some(id));
         assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
@@ -840,7 +860,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     fake.hold_game.store(false, Ordering::Relaxed);
     pause(cx).await;
 
-    // Tab reaches the first shortcut after the header, then the cards.
+    // Tab reaches the top panel after the header, then its Play and the cards.
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
     for _ in 0..7 {
@@ -855,7 +875,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
-    assert_eq!(open(cx), Some(ids[0]));
+    assert_eq!(open(cx), Some(ids[1]));
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
 }
 
@@ -1605,7 +1625,7 @@ async fn deletion(
     pause(cx).await;
     assert_eq!(fake.opened.load(Ordering::Relaxed), 2);
 
-    // Without instances, the first form returns.
+    // Without instances, the panel of the first one returns.
     for action in [
         OpenDraft(Some(keeper)),
         AskDelete(keeper),
@@ -1614,25 +1634,36 @@ async fn deletion(
         assert_eq!(run(shown, None, action, cx).await, Ok(()));
     }
     let first = |app: &Launcher, _: &gpui::App| {
-        let form = app.form.as_ref().is_some_and(|form| form.item.is_none());
         let told = app.notice.as_ref().map(|(_, text)| text.clone());
-        told.filter(|_| app.items.is_empty() && form)
+        told.filter(|_| app.items.is_empty() && app.form.is_none())
     };
     let told = shown.1.read_with(cx, first);
     assert_eq!(told, Some(i18n::deleted("Keeper")));
 }
 
-async fn first_form(shown: &Shown, client: &Client, cx: &mut AsyncApp) {
-    let name = |text: &str| WindowAction::SetDraft(Field::Name(text.into()));
-    assert_eq!(run(shown, Some(client), name("Free"), cx).await, Ok(()));
-    let discard = run(shown, Some(client), WindowAction::DiscardDraft, cx).await;
-    assert_eq!(discard, Err(Refusal::Unavailable));
-    type_in(shown, "x", cx).await;
+/// Without an account there is no form. The window leads to the nickname instead.
+async fn first_steps(shown: &Shown, client: &Client, cx: &mut AsyncApp) {
+    use WindowAction::*;
+    let first = Err(Refusal::NoAccount);
     let before = seen(shown, cx);
-    assert!(before.contains("Freex"));
-    let taken = run(shown, Some(client), name("Mine"), cx).await;
-    assert_eq!(taken, Err(Refusal::FormInUse));
+    assert_eq!(run(shown, Some(client), OpenDraft(None), cx).await, first);
     assert_eq!(seen(shown, cx), before);
+    assert_eq!(run(shown, None, Show(View::Settings), cx).await, Ok(()));
+    assert_eq!(run(shown, None, OpenDraft(None), cx).await, first);
+    settle(shown.0, cx).await;
+    press(shown.0, "x", cx).await;
+    shown.1.read_with(cx, |app, cx| {
+        assert!(app.at_home() && app.form.is_none());
+        assert!(app.accounts.describe(cx).starts_with("false x "));
+    });
+    let typed = |text: &str| SetAccountName(text.into());
+    let taken = run(shown, Some(client), typed("Mine"), cx).await;
+    assert_eq!(taken, Err(Refusal::FormInUse));
+    assert_eq!(run(shown, None, typed(""), cx).await, Ok(()));
+    assert_eq!(run(shown, Some(client), typed("Mine"), cx).await, Ok(()));
+    assert_eq!(run(shown, None, typed(""), cx).await, Ok(()));
+    let discard = run(shown, Some(client), DiscardDraft, cx).await;
+    assert_eq!(discard, Err(Refusal::Unavailable));
 }
 
 async fn forms(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut AsyncApp) {
@@ -1742,6 +1773,7 @@ async fn permissions(shown: &Shown, coordinator: &Coordinator, cx: &mut AsyncApp
     let discover = || Show(View::Discover);
     expect(discover(), denied, cx).await;
     expect(OpenDraft(Some(1)), denied, cx).await;
+    expect(OpenLibraryFolder, denied, cx).await;
     // It may change the text on screen, but not save it.
     expect(OpenDraft(Some(2)), Ok(()), cx).await;
     expect(SetDraft(Field::Name("X".into())), Ok(()), cx).await;
@@ -1950,8 +1982,8 @@ fn both_clients_use_the_same_window_actions() {
         let client = shared.client("test", Grants::owner());
         let other = shared.client("other", Grants::owner());
         let owner = first.1.read_with(cx, |app, _| app.client.clone());
-        until(first.0, &first.1, cx, |app| app.form.is_some()).await;
-        first_form(&first, &client, cx).await;
+        until(first.0, &first.1, cx, |app| app.ready()).await;
+        first_steps(&first, &client, cx).await;
         for name in ["First", "Second", "Other"] {
             let account = client.create_account(name).unwrap();
             account.reply.await.unwrap();
@@ -2008,7 +2040,7 @@ fn both_clients_see_when_an_instance_was_played() {
     host("runs", async move |shared, fake, cx| {
         let first = shown(cx).await;
         let client = shared.client("test", Grants::owner());
-        until(first.0, &first.1, cx, |app| app.form.is_some()).await;
+        until(first.0, &first.1, cx, |app| app.ready()).await;
         let account = client.create_account("First").unwrap();
         account.reply.await.unwrap();
         for name in ["A", "B"] {
@@ -2092,8 +2124,11 @@ fn both_clients_choose_islands() {
     host("islands", async |shared, fake, cx| {
         let shown = shown(cx).await;
         let client = shared.client("test", Grants::owner());
-        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
+        until(shown.0, &shown.1, cx, |app| app.ready()).await;
+        let account = client.create_account("First").unwrap();
+        account.reply.await.unwrap();
         // The island of the form follows a name that nobody typed in the window.
+        assert_eq!(client.act(WindowAction::OpenDraft(None)).await, Ok(()));
         let name = |text: &str| Field::Name(text.into());
         for (field, expected) in [
             (name("Winter"), "Winter"),
@@ -2104,8 +2139,6 @@ fn both_clients_choose_islands() {
             let settled = |app: &Launcher| app.form.as_ref().unwrap().settled == expected;
             until(shown.0, &shown.1, cx, settled).await;
         }
-        let account = client.create_account("First").unwrap();
-        account.reply.await.unwrap();
         let draft = |name: &str, place| Draft {
             name: name.into(),
             account: Some(1),
@@ -2169,7 +2202,7 @@ fn both_clients_delete_instances() {
         let shown = shown(cx).await;
         let client = shared.client("test", Grants::owner());
         let other = shared.client("other", Grants::owner());
-        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
+        until(shown.0, &shown.1, cx, |app| app.ready()).await;
         let account = client.create_account("First").unwrap();
         account.reply.await.unwrap();
         deletion(&shown, &shared, &fake, [&client, &other], cx).await;

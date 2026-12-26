@@ -162,9 +162,6 @@ impl Launcher {
     fn deleted(&mut self, item: Instance, window: &mut Window, cx: &mut Context<Self>) {
         self.end_deletion(window, cx);
         self.form = None;
-        if self.items.is_empty() {
-            self.edit(None, None, window, cx);
-        }
         self.confirm(i18n::deleted(&item.name), cx);
     }
 

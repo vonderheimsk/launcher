@@ -116,6 +116,8 @@ pub(super) struct Ground {
     pub still: Layer,
     /// With its margin, in texels.
     pub shadow: (Arc<RenderImage>, i32),
+    /// How far down the middle of the ground is, in texels.
+    pub base: i32,
 }
 
 enum Kind {
@@ -156,7 +158,12 @@ impl Ground {
             let shadow = shadow(&view.still, (w, h), blur, &svg);
             (still, shadow, Kind::Game { view, fresh })
         };
+        let base = match &kind {
+            Kind::Game { view, .. } => view.oy,
+            Kind::Plain(plain) => plain.zero[1] as i32,
+        };
         Self {
+            base,
             kind,
             size: (w, h),
             svg,
@@ -363,21 +370,90 @@ fn shadow(
     (picture(sw as u32, sh as u32, &d, svg), pad)
 }
 
-/// The light behind a small island. It is stretched over its card.
-pub(super) fn light(place: Option<Place>, svg: &SvgRenderer) -> Arc<RenderImage> {
+/// A light of the place, stretched over what it fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Glow {
+    /// Behind a small island.
+    Card,
+    /// Behind the large one.
+    Stage,
+    /// At the top of the page.
+    Page,
+}
+
+impl Glow {
+    /// The middle and the reach, as parts of what it fills.
+    fn shape(self) -> [f32; 4] {
+        match self {
+            Self::Card => [0.5, 0.5, 0.74, 0.5],
+            Self::Stage => [0.72, 0.46, 0.72, 1.05],
+            Self::Page => [0.6, 0., 0.75, 1.],
+        }
+    }
+}
+
+/// What the panel of the large island takes from its place.
+fn shade(place: Option<Place>) -> [u8; 3] {
+    match place {
+        Some(Place::Workshop) => [0x30, 0x2c, 0x22],
+        Some(Place::Cherry) => [0x35, 0x27, 0x2e],
+        Some(Place::Lake) => [0x23, 0x2f, 0x26],
+        Some(Place::Nether) => [0x38, 0x22, 0x1c],
+        Some(Place::Desert) => [0x33, 0x2e, 0x22],
+        Some(Place::Igloo) => [0x23, 0x2b, 0x3a],
+        None => [0x2a, 0x2a, 0x2e],
+    }
+}
+
+pub(super) fn light(glow: Glow, place: Option<Place>, svg: &SvgRenderer) -> Arc<RenderImage> {
     const SIDE: u32 = 96;
-    let [r, g, b] = place.map_or([150, 150, 156], tint);
-    let part = |v: u32| (v as f32 + 0.5) / SIDE as f32 - 0.5;
+    let [r, g, b] = match glow {
+        Glow::Stage => shade(place),
+        _ => place.map_or([150, 150, 156], tint),
+    };
+    let most = match place {
+        _ if glow != Glow::Page => 1.,
+        None => 0.05,
+        Some(Place::Lake | Place::Desert) => 0.12,
+        Some(Place::Workshop | Place::Cherry) => 0.13,
+        Some(Place::Nether | Place::Igloo) => 0.14,
+    };
+    let [x, y, wide, high] = glow.shape();
+    let part = |v: u32| (v as f32 + 0.5) / SIDE as f32;
     let d = (0..SIDE * SIDE).flat_map(|i| {
-        let far = (part(i % SIDE) / 0.74).hypot(part(i / SIDE) / 0.5).min(1.);
-        let a = match far < 0.55 {
-            true => 0.24 - 0.11 * far / 0.55,
-            false => 0.13 * (1. - far) / 0.45,
+        let (across, down) = (part(i % SIDE) - x, part(i / SIDE) - y);
+        let far = (across / wide).hypot(down / high).min(1.);
+        let a = match glow {
+            Glow::Card if far < 0.55 => 0.24 - 0.11 * far / 0.55,
+            Glow::Card => 0.13 * (1. - far) / 0.45,
+            Glow::Stage => (1. - far / 0.78).max(0.),
+            Glow::Page => most * (1. - far),
         };
         [r, g, b, (a * 255. + 0.5) as u8]
     });
     let d: Vec<_> = d.collect();
     picture(SIDE, SIDE, &d, svg)
+}
+
+/// Steps in which the floor fades out.
+pub(super) const FADE: usize = 10;
+
+/// One tile of the floor behind the large island, two blocks wide, from the faintest to the full
+/// one.
+pub(super) fn floor(k: usize, svg: &SvgRenderer) -> Vec<Arc<RenderImage>> {
+    let (w, h) = (64, 32);
+    let tile = |step: usize| {
+        let a = (0.08 * 255. * step as f32 / FADE as f32).round() as u8;
+        let mut d = vec![0; w * h * 4];
+        for y in 0..h {
+            for x in [y * 2, y * 2 + 1, 62 - y * 2, 63 - y * 2] {
+                let at = (y * w + x) * 4;
+                d[at..at + 4].copy_from_slice(&[255, 255, 255, a]);
+            }
+        }
+        picture((w * k) as u32, (h * k) as u32, &enlarge(&d, w, k), svg)
+    };
+    (1..=FADE).map(tile).collect()
 }
 
 #[cfg(test)]

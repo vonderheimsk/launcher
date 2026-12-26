@@ -266,7 +266,7 @@ fn two_projects_demonstration() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-        until(shown.0, &shown.1, cx, |app| app.form.is_some()).await;
+        until(shown.0, &shown.1, cx, |app| app.ready()).await;
         let account = owner.create_account("Player_01").unwrap();
         account.reply.await.unwrap();
         for name in ["A", "B"] {

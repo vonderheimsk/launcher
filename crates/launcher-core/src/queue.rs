@@ -1,6 +1,7 @@
 use crate::coordinator::Refusal;
 use crate::i18n;
 use crate::java::Mismatch;
+use crate::library::Lost;
 use crate::play::Permit;
 use crate::tasks::{TaskId, Tracked, Work};
 use std::sync::{
@@ -35,12 +36,14 @@ pub enum Stop {
     Canceled,
     /// The Java of the instance needs to be accepted first.
     Java(Mismatch),
+    /// The library did not open. The text tells more.
+    Library(Lost, String),
 }
 
 impl Stop {
     pub fn message(self) -> String {
         match self {
-            Self::Failed(reason) => reason,
+            Self::Failed(reason) | Self::Library(_, reason) => reason,
             Self::Stale => i18n::STALE_INSTANCE.into(),
             Self::Canceled => i18n::TASK_CANCELED.into(),
             Self::Java(mismatch) => mismatch.message(),

@@ -43,6 +43,8 @@ pub enum Work {
     /// Counts what a deletion takes.
     CheckContents(i64),
     OpenFolder(i64),
+    OpenLibraryFolder,
+    KeepLayout,
     ChangeAccount(AccountChange),
     EditSettings,
     Prepare {
@@ -67,6 +69,8 @@ impl Work {
                 | Self::DeleteInstance { .. }
                 | Self::CheckContents(_)
                 | Self::OpenFolder(_)
+                | Self::OpenLibraryFolder
+                | Self::KeepLayout
                 | Self::ChangeAccount(_)
                 | Self::EditSettings
         )

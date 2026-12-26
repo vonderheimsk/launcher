@@ -5,7 +5,9 @@ use crate::{
 };
 use gpui::{Hsla, IntoElement, Rgba, bounds, canvas, fill, point, prelude::*, px, size};
 
-const CELL: usize = 12;
+/// Side of a block, in points.
+pub(super) const CELL: usize = 12;
+pub(super) const SMALL: usize = 8;
 const GAP: usize = 1;
 /// Darker blocks are lifted to this average light, or they vanish on the panel.
 const LIGHT: f32 = 88.;
@@ -22,9 +24,15 @@ fn gray([r, g, b]: [f32; 3]) -> f32 {
 }
 
 /// The texel of a block that is `part` done, or `None` where it did not form yet.
-fn texel(face: &[[f32; 3]], lift: f32, tone: Tone, part: f32, at: [usize; 3]) -> Option<Hsla> {
-    let [x, y, block] = at;
-    let when = 0.62 * (1. - (y + 1) as f32 / CELL as f32) + 0.36 * noise(x, y, block);
+fn texel(
+    face: &[[f32; 3]],
+    lift: f32,
+    tone: Tone,
+    part: f32,
+    [x, y, block]: [usize; 3],
+    cell: usize,
+) -> Option<Hsla> {
+    let when = 0.62 * (1. - (y + 1) as f32 / cell as f32) + 0.36 * noise(x, y, block);
     if part <= when {
         return None;
     }
@@ -39,41 +47,63 @@ fn texel(face: &[[f32; 3]], lift: f32, tone: Tone, part: f32, at: [usize; 3]) ->
         Tone::On => {}
     }
     let edge = if y == 0 { 0.38 } else { 0. };
-    let dark = if y == CELL - 1 { 0.72 } else { 1. };
+    let dark = if y == cell - 1 { 0.72 } else { 1. };
     let [r, g, b] = ink.map(|v| (v + (255. - v) * edge) * dark / 255.);
     Some(Rgba { r, g, b, a: 1. }.into())
 }
 
+/// The width of `count` blocks.
+pub(super) fn width(count: usize, cell: usize) -> f32 {
+    (count * (cell + GAP) - GAP) as f32
+}
+
+/// Half as many texels to a side.
+fn halved(face: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let mut half = vec![[0.; 3]; 256];
+    for (i, texel) in face.iter().enumerate() {
+        let at = &mut half[i / 32 * 16 + i % 16 / 2];
+        *at = [0, 1, 2].map(|q| at[q] + texel[q] / 4.);
+    }
+    half
+}
+
 /// Fills its width. `part` goes from 0 to 1.
-pub(super) fn bar(side: Option<Side>, part: f32, tone: Tone, still: bool) -> impl IntoElement {
+pub(super) fn bar(
+    side: Option<Side>,
+    part: f32,
+    tone: Tone,
+    still: bool,
+    cell: usize,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |area, _, window, _| {
             let face: Vec<_> = side.map_or(vec![[128.; 3]; 256], |side| side.texels().to_vec());
             let mean = face.iter().map(|texel| gray(*texel)).sum::<f32>() / face.len() as f32;
             let lift = (LIGHT / mean.max(1.)).max(1.);
-            let count = (f32::from(area.size.width) as usize + GAP) / (CELL + GAP);
+            let face = if cell > SMALL { face } else { halved(&face) };
+            let count = (f32::from(area.size.width) as usize + GAP) / (cell + GAP);
             for block in 0..count {
                 let mut part = part * count as f32 - block as f32;
                 if still {
                     part = (part + 1e-4).floor();
                 }
-                let left = area.origin + point(px((block * (CELL + GAP)) as f32), px(0.));
+                let left = area.origin + point(px((block * (cell + GAP)) as f32), px(0.));
                 let mut paint = |x: usize, y: usize, w: usize, h: usize, color: Hsla| {
                     let at = left + point(px(x as f32), px(y as f32));
                     let run = size(px(w as f32), px(h as f32));
                     window.paint_quad(fill(bounds(at, run), color));
                 };
                 if part < 1. {
-                    paint(0, 0, CELL, 1, white(0.055));
-                    paint(0, 1, CELL, CELL - 1, white(0.118));
+                    paint(0, 0, cell, 1, white(0.055));
+                    paint(0, 1, cell, cell - 1, white(0.118));
                 }
                 if part <= 0. {
                     continue;
                 }
-                for y in 0..CELL {
-                    let line: Vec<_> = (0..CELL)
-                        .map(|x| texel(&face, lift, tone, part, [x, y, block]))
+                for y in 0..cell {
+                    let line: Vec<_> = (0..cell)
+                        .map(|x| texel(&face, lift, tone, part, [x, y, block], cell))
                         .collect();
                     let mut x = 0;
                     for run in line.chunk_by(|a, b| a == b) {
@@ -87,7 +117,7 @@ pub(super) fn bar(side: Option<Side>, part: f32, tone: Tone, still: bool) -> imp
         },
     )
     .w_full()
-    .h(px(CELL as f32))
+    .h(px(cell as f32))
 }
 
 #[cfg(test)]
@@ -99,7 +129,7 @@ mod tests {
         let face = vec![[100.; 3]; 256];
         let filled = |part: f32| {
             let all = (0..CELL * CELL).map(|at| [at % CELL, at / CELL, 3]);
-            let formed = all.filter_map(|at| texel(&face, 1., Tone::On, part, at));
+            let formed = all.filter_map(|at| texel(&face, 1., Tone::On, part, at, CELL));
             formed.count()
         };
         let steps: Vec<_> = (0..=20).map(|n| filled(n as f32 / 20.)).collect();

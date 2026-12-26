@@ -8,7 +8,7 @@ use crate::config::{Configuration, Java, Overrides};
 use crate::i18n;
 use crate::java::Mismatch;
 use crate::jvm::{Crowd, JvmSettings, Settings};
-use crate::library::{Contents, Draft, Revision, Store, Target};
+use crate::library::{Contents, Draft, Layout, Revision, Store, Target};
 use crate::play::{Games, Gate, Session, Share};
 use crate::queue::{
     Cancel, Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply,
@@ -26,8 +26,8 @@ use access::Access;
 pub use access::{AccessRequest, ClientId, Permission, RequestId};
 use recording::Recording;
 pub use window::{
-    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaField, JvmField, Layout,
-    LeaveAnswer, Order, Turn, VersionFilter, View, WindowAction, WindowArea,
+    AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaField, JvmField, LeaveAnswer,
+    Order, Turn, VersionFilter, View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {
@@ -163,6 +163,8 @@ impl Grants {
                 self.delete && self.instance(*instance)
             }
             Work::OpenFolder(id) => self.window && self.instance(*id),
+            Work::OpenLibraryFolder => self.window && self.instances == Instances::All,
+            Work::KeepLayout => self.window,
             Work::ChangeAccount(_) => self.manages_accounts(),
             Work::EditSettings => self.edits_settings(),
             Work::Prepare { instance, .. } | Work::Game { instance, .. } => {
@@ -217,6 +219,8 @@ pub enum Refusal {
     /// The change would reach the instance being prepared or played.
     AccountInUse,
     MissingAccount,
+    /// Nothing can be created before the first account.
+    NoAccount,
     Closing,
     MissingRequest,
     OwnerAccess,
@@ -241,6 +245,7 @@ impl Refusal {
             Self::InUse => i18n::INSTANCE_IN_USE,
             Self::AccountInUse => i18n::ACCOUNT_IN_USE,
             Self::MissingAccount => i18n::ACCOUNT_MISSING,
+            Self::NoAccount => i18n::NO_ACCOUNT,
             Self::Closing => i18n::CLOSING,
             Self::MissingRequest => i18n::MISSING_REQUEST,
             Self::OwnerAccess => i18n::OWNER_ACCESS,
@@ -298,6 +303,7 @@ struct Loaded {
     items: Vec<Instance>,
     roster: Roster,
     defaults: JvmSettings,
+    layout: Layout,
     /// Of every instance, in the order they were recorded.
     runs: Vec<GameRun>,
 }
@@ -850,6 +856,7 @@ impl Client {
                         let items = inner.store.load(None)?;
                         let roster = inner.store.accounts()?;
                         let defaults = inner.store.defaults()?;
+                        let layout = inner.store.layout()?;
                         // Later ones would miss what a game saves meanwhile.
                         let first = inner.loaded.lock().unwrap().is_none();
                         let runs = first.then(|| inner.store.runs()).transpose()?;
@@ -859,6 +866,7 @@ impl Client {
                             items: items.clone(),
                             roster,
                             defaults,
+                            layout,
                             runs: kept.or(runs).unwrap_or_default(),
                         });
                         items
@@ -1150,6 +1158,40 @@ impl Client {
             Work::OpenFolder(id),
             move |inner| {
                 inner.store.open_folder(id)?;
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
+    }
+
+    /// Works before the library opens, when a person has to look at its files.
+    pub fn open_library_folder(&self) -> Result<Pending<()>, Refusal> {
+        self.library_work(
+            Work::OpenLibraryFolder,
+            |inner| {
+                inner.store.open_library_folder()?;
+                Ok(Value::Done)
+            },
+            |value| matches!(value, Value::Done).then_some(()),
+        )
+    }
+
+    /// How the library was last shown. Only for clients of the window.
+    pub fn layout(&self) -> Option<Layout> {
+        let window = self.access.rights().grants.window;
+        let loaded = self.inner.loaded.lock().unwrap();
+        let loaded = loaded.as_ref().filter(|_| window);
+        loaded.map(|loaded| loaded.layout)
+    }
+
+    pub fn keep_layout(&self, layout: Layout) -> Result<Pending<()>, Refusal> {
+        self.library_work(
+            Work::KeepLayout,
+            move |inner| {
+                inner.store.keep_layout(layout)?;
+                if let Some(loaded) = &mut *inner.loaded.lock().unwrap() {
+                    loaded.layout = layout;
+                }
                 Ok(Value::Done)
             },
             |value| matches!(value, Value::Done).then_some(()),
@@ -1667,10 +1709,10 @@ mod tests {
     }
 
     impl Store for Spy {
-        fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, String> {
+        fn load(&self, only: Option<&[i64]>) -> Result<Vec<Instance>, Stop> {
             self.ran.lock().unwrap().push(format!("load {only:?}"));
             if self.offline.load(Ordering::SeqCst) {
-                return Err("offline".into());
+                return Err(Stop::Failed("offline".into()));
             }
             let items = self.items.lock().unwrap();
             let wanted = |i: &&Instance| only.is_none_or(|ids| ids.contains(&i.id));
@@ -1723,6 +1765,17 @@ mod tests {
         }
         fn open_folder(&self, instance: i64) -> Result<(), Stop> {
             self.ran.lock().unwrap().push(format!("folder {instance}"));
+            Ok(())
+        }
+        fn open_library_folder(&self) -> Result<(), String> {
+            self.ran.lock().unwrap().push("library folder".into());
+            Ok(())
+        }
+        fn layout(&self) -> Result<Layout, String> {
+            Ok(Layout::Grid)
+        }
+        fn keep_layout(&self, layout: Layout) -> Result<(), String> {
+            self.ran.lock().unwrap().push(format!("{layout:?}"));
             Ok(())
         }
         fn select(&self, instance: i64) -> Result<(), String> {

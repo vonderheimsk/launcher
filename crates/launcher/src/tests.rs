@@ -1,5 +1,6 @@
 mod cost;
 mod demonstration;
+mod library;
 mod list;
 mod parity;
 mod projects;
@@ -191,7 +192,7 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
     })
     .await;
     view.read_with(cx, |app, cx| {
-        assert!(matches!(&app.library, LibraryState::Failed(e) if e == "no library"));
+        assert!(matches!(&app.library, LibraryState::Failed(Lost::Other, e) if e == "no library"));
         assert!(app.form.is_none());
         assert!(app.can_retry(&app.client.tasks()[0].work, cx));
     });
@@ -204,12 +205,12 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         let client = app.client.clone();
         app.load_library(&client, window, cx).unwrap();
     });
-    until(window, view, cx, |app| app.ready() && app.form.is_some()).await;
-    // The first form asks for an account and creates nothing before it.
+    until(window, view, cx, |app| app.ready()).await;
+    // The empty library asks for an account before anything else.
     let account = |text: &str| WindowAction::SetAccountName(text.into());
     act(window, view, cx, |app, window, cx| {
-        app.save(window, cx);
-        assert!(app.no_account() && !app.form.as_ref().unwrap().saving);
+        app.act(WindowAction::OpenDraft(None), window, cx);
+        assert!(app.no_account() && app.form.is_none());
         app.act(account("no spaces"), window, cx);
         app.accounts.focus_name(window, cx);
     });
