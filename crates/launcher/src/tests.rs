@@ -1,4 +1,5 @@
 mod demonstration;
+mod list;
 mod parity;
 mod projects;
 
@@ -92,6 +93,33 @@ pub(super) async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) {
 }
 
 /// Slow disks may need longer than one `settle`.
+impl Launcher {
+    /// The active Play that started last.
+    pub fn job(&self) -> Option<TaskId> {
+        self.active().next_back().map(|play| play.task)
+    }
+
+    pub fn running(&self) -> bool {
+        let last = self.active().next_back();
+        last.is_some_and(|play| play.progress == Progress::Running)
+    }
+
+    /// What a person reads after a refusal, a form that failed or a Play that stopped.
+    pub fn reason(&self) -> String {
+        let form = self.form.as_ref().filter(|form| form.item.is_none());
+        let form = form.and_then(|form| form.refused.clone());
+        let plays = self.entries().into_iter();
+        let plays = plays.filter(|entry| entry.lane == monitor::Lane::Failed);
+        let plays: Vec<_> = plays.filter_map(|entry| entry.reason).collect();
+        let shown = self.refusal.clone().or(form);
+        shown.unwrap_or_else(|| plays.join("\n"))
+    }
+
+    pub fn counts(&self) -> String {
+        self.summary(&self.entries())
+    }
+}
+
 async fn until(
     window: AnyWindowHandle,
     view: &Entity<Launcher>,
@@ -216,15 +244,15 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         input.update(cx, |input, cx| input.set_value("a", window, cx));
         app.save(window, cx);
     });
-    until(window, view, cx, |app| app.error).await;
+    until(window, view, cx, |app| !app.reason().is_empty()).await;
     act(window, view, cx, |app, window, cx| {
-        assert_eq!(app.message, i18n::DUPLICATE_NAME);
+        assert_eq!(app.reason(), i18n::DUPLICATE_NAME);
         let name = app.form.as_ref().unwrap().name.clone();
         name.update(cx, |input, cx| input.focus(window, cx));
     });
     press(window, "backspace", cx).await;
     act(window, view, cx, |app, window, cx| {
-        assert!(app.message.is_empty() && !app.error);
+        assert_eq!(app.reason(), "");
         app.act(WindowAction::DiscardDraft, window, cx);
     });
 
@@ -281,12 +309,12 @@ async fn check_library(window: AnyWindowHandle, view: &Entity<Launcher>, cx: &mu
         app.sync();
         let (client, item) = (app.client.clone(), app.items[0].clone());
         app.start(&client, &item, cx).unwrap();
-        assert!(app.job.is_some() && app.in_use(1));
+        assert!(app.job().is_some() && app.in_use(1));
     });
-    until(window, view, cx, |app| app.job.is_none()).await;
+    until(window, view, cx, |app| app.job().is_none()).await;
     view.read_with(cx, |app, _| {
-        assert!(app.job.is_none() && app.active().next().is_none() && app.error);
-        assert_eq!(app.message, i18n::UNSUPPORTED_CONFIG);
+        assert!(app.job().is_none() && app.active().next().is_none() && app.monitor.missed);
+        assert_eq!(app.reason(), i18n::UNSUPPORTED_CONFIG);
     });
 
     act(window, view, cx, |app, _, _| {
@@ -420,9 +448,9 @@ fn keyboard_and_retry_guards() {
             });
             settle(window, cx).await;
             press(window, "ctrl-t", cx).await;
-            assert!(view.read_with(cx, |app, _| app.tasks_open));
+            assert!(view.read_with(cx, |app, _| app.monitor.open));
             press(window, "escape", cx).await;
-            assert!(!view.read_with(cx, |app, _| app.tasks_open));
+            assert!(!view.read_with(cx, |app, _| app.monitor.open));
 
             window
                 .update(cx, |_, window, cx| {

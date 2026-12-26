@@ -52,7 +52,11 @@ pub enum WindowAction {
     },
     RetryTask(TaskId),
     ShowTasks(bool),
-    PlaceTasks(Side),
+    /// Shows every waiting task, or only the first ones.
+    ExpandTasks(bool),
+    /// Takes one ended task off the list of this window, or all of them.
+    ClearTasks(Option<TaskId>),
+    CloseNotice,
     CloseWindow,
     /// Only for the owner.
     AnswerClose(CloseAnswer),
@@ -143,12 +147,6 @@ pub enum CatalogFilter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Top,
-    Bottom,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseAnswer {
     Keep,
     Cancel,
@@ -205,7 +203,9 @@ impl WindowAction {
             Self::OpenProject { .. } => "catalog.open_project",
             Self::RetryTask(_) => "task.retry",
             Self::ShowTasks(_) => "tasks.show",
-            Self::PlaceTasks(_) => "tasks.place",
+            Self::ExpandTasks(_) => "tasks.expand",
+            Self::ClearTasks(_) => "tasks.clear",
+            Self::CloseNotice => "notice.close",
             Self::CloseWindow => "window.close",
             Self::AnswerClose(_) => "window.close.answer",
             Self::Minimize => "window.minimize",

@@ -1,6 +1,6 @@
 use super::*;
 use launcher_core::coordinator::{
-    CloseAnswer, Done, Field, JvmField, Layout, Permission, Side, WindowArea,
+    CloseAnswer, Done, Field, JvmField, Layout, Permission, WindowArea,
 };
 use launcher_platform::window::{Area, normal, place, restore};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -42,6 +42,8 @@ impl Launcher {
         {
             self.fail(refusal.message().into());
         }
+        // The list shows new work at once.
+        self.sync();
         cx.notify();
     }
 
@@ -72,6 +74,7 @@ impl Launcher {
         if !frame && (self.closing.is_some() || asked) {
             return Err(Refusal::Unavailable);
         }
+        self.refusal = None;
         // The screen may be a moment behind.
         self.sync();
         self.refresh_screen(window, cx);
@@ -95,7 +98,6 @@ impl Launcher {
                 }
                 self.leave_versions();
                 self.form = None;
-                self.clear_message();
             }
             OpenFolder(id) => return self.open_folder(by, id, window, cx),
             AskDelete(id) => return self.ask_delete(by, id, window, cx),
@@ -134,7 +136,9 @@ impl Launcher {
             }
             RetryTask(task) => return self.retry(by, task, window, cx),
             ShowTasks(open) => self.show_tasks(by, open, window, cx),
-            PlaceTasks(side) => self.tasks_top = side == Side::Top,
+            ExpandTasks(all) => self.monitor.expanded = all,
+            ClearTasks(task) => return self.clear_tasks(by, task),
+            CloseNotice => {}
             CloseWindow => {
                 if !by.owner() {
                     self.guard_accounts(by)?;

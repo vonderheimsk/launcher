@@ -3,10 +3,11 @@ use crate::accounts::AccountChange;
 use crate::catalog::{Query, Source};
 use crate::coordinator::{AttemptId, ClientId, Instances, Scope};
 use crate::i18n;
-use crate::play::Gate;
+use crate::play::{Gate, Share};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 pub const KEPT: usize = 20;
 
@@ -113,7 +114,11 @@ pub struct Task {
     pub work: Work,
     pub state: State,
     pub progress: Option<(&'static str, usize, usize)>,
+    /// Of a whole preparation.
+    pub share: Option<Share>,
     pub cancelable: bool,
+    /// The date, in seconds since 1970.
+    pub ended: Option<i64>,
 }
 
 impl Task {
@@ -131,6 +136,8 @@ pub struct Play {
     pub progress: Progress,
     /// Why the end of the game could not be recorded.
     pub unrecorded: Option<String>,
+    /// The date, in seconds since 1970.
+    pub ended: Option<i64>,
 }
 
 impl Play {
@@ -153,6 +160,8 @@ struct Session {
     play: Play,
     work: Work,
     gate: Arc<Gate>,
+    /// When the game opened, by the clock of the runs.
+    opened: Option<Duration>,
     changed: u64,
 }
 
@@ -200,6 +209,8 @@ impl Board {
                 work,
                 state,
                 progress: None,
+                share: None,
+                ended: None,
                 cancelable: !matches!(control, Control::None),
             },
             control,
@@ -267,9 +278,54 @@ impl Board {
             play,
             work,
             gate,
+            opened: None,
             changed,
         });
         wake(entries);
+    }
+
+    pub(crate) fn play_opened(&self, attempt: AttemptId, now: Duration) {
+        let mut entries = self.0.lock().unwrap();
+        let mut sessions = entries.sessions.iter_mut();
+        if let Some(session) = sessions.find(|s| s.play.attempt == attempt) {
+            session.opened.get_or_insert(now);
+        }
+    }
+
+    /// When the open game of this instance opened.
+    pub(crate) fn opened(
+        &self,
+        instance: i64,
+        visible: impl Fn(&Work) -> bool,
+    ) -> Option<Duration> {
+        let entries = self.0.lock().unwrap();
+        let mut sessions = entries.sessions.iter();
+        let open =
+            |s: &&Session| s.play.instance == instance && s.play.progress == Progress::Running;
+        sessions.find(open).filter(|s| visible(&s.work))?.opened
+    }
+
+    /// Shows waiting tasks in the order in which they will run.
+    pub(crate) fn arrange(&self, order: Vec<TaskId>) {
+        let mut guard = self.0.lock().unwrap();
+        let entries = &mut *guard;
+        let old = std::mem::take(&mut entries.list);
+        let (mut waiting, mut list): (Vec<_>, Vec<_>) = old
+            .into_iter()
+            .enumerate()
+            .partition(|(_, entry)| order.contains(&entry.task.id));
+        let places: Vec<_> = waiting.iter().map(|(at, _)| *at).collect();
+        waiting.sort_by_key(|(_, entry)| order.iter().position(|id| *id == entry.task.id));
+        for (place, (at, mut entry)) in places.into_iter().zip(waiting) {
+            if place != at {
+                entries.changes += 1;
+                entry.changed = entries.changes;
+            }
+            list.push((place, entry));
+        }
+        list.sort_by_key(|(place, _)| *place);
+        entries.list = list.into_iter().map(|(_, entry)| entry).collect();
+        wake(guard);
     }
 
     /// Shown with the last progress, which comes right after.
@@ -291,6 +347,7 @@ impl Board {
             entries.changes += 1;
             session.changed = entries.changes;
             session.play.progress = progress;
+            session.play.ended = (!session.play.active()).then(crate::runs::now);
             wake(guard);
         }
     }
@@ -399,6 +456,7 @@ impl Board {
         entry.changed = entries.changes;
         if !entry.task.state.active() {
             entry.task.cancelable = false;
+            entry.task.ended = Some(crate::runs::now());
             entry.control = Control::None;
             entries.ended.push_back(id);
             if entries.ended.len() > KEPT
@@ -436,6 +494,10 @@ impl Tracked {
     pub fn progress(&self, step: &'static str, done: usize, total: usize) {
         self.board
             .update(self.id, |task| task.progress = Some((step, done, total)));
+    }
+
+    pub(crate) fn share(&self, share: Share) {
+        self.board.update(self.id, |task| task.share = Some(share));
     }
 
     /// False means it had already ended, so its result must not be delivered.

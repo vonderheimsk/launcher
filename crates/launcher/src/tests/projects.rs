@@ -191,7 +191,7 @@ async fn demonstrate(demo: &Demo<'_>, limited: &Client, cx: &mut AsyncApp) {
     assert!(shown.1.read_with(cx, |app, _| app.asks_to_leave()));
     demo.go(by, save(), cx).await;
     assert_eq!((named(owner, 2).name.as_str(), first(cx)), ("Gamma", 1));
-    let counts = shown.1.read_with(cx, |app, _| app.task_counts().0);
+    let counts = shown.1.read_with(cx, |app, _| app.counts());
     assert_ne!(counts, i18n::NO_TASKS);
     let effect = "edit reached B, A stayed active, tasks visible";
     demo.note(4, "client", "library.edit", "2", effect);
@@ -237,7 +237,7 @@ async fn demonstrate(demo: &Demo<'_>, limited: &Client, cx: &mut AsyncApp) {
     pause(cx).await;
     shown.1.read_with(cx, |app, _| {
         assert!(app.form.is_none());
-        assert_eq!(app.message, i18n::INSTANCE_MISSING);
+        assert_eq!(app.reason(), i18n::INSTANCE_MISSING);
     });
     let left = owner.library().unwrap();
     assert_eq!(left, [a]);

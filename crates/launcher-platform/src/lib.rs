@@ -1,6 +1,6 @@
 pub mod art;
 pub mod catalog;
-mod clock;
+pub mod clock;
 mod download;
 mod endpoints;
 mod folders;

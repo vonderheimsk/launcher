@@ -165,10 +165,7 @@ impl Launcher {
         if self.items.is_empty() {
             self.edit(None, None, window, cx);
         }
-        self.clear_message();
-        self.message = i18n::deleted(&item.name);
-        // Over the progress of the others, until another screen opens.
-        self.stuck = self.job.is_some();
+        self.confirm(i18n::deleted(&item.name), cx);
     }
 
     pub(super) fn end_deletion(&mut self, window: &mut Window, cx: &mut Context<Self>) {

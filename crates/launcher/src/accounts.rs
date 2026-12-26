@@ -179,7 +179,10 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Done {
-        if !self.accounts.open || self.accounts.saving {
+        // The menu of the header chooses the default from any screen.
+        let shown =
+            self.accounts.open || self.ready() && matches!(about, AccountQuestion::SetDefault(_));
+        if !shown || self.accounts.saving {
             return Err(Refusal::Unavailable);
         }
         let seen = self.accounts.list.clone().ok_or(Refusal::Unavailable)?;
@@ -296,6 +299,9 @@ impl Launcher {
                         }
                     }
                     Err(stop) => {
+                        if !asked && !app.accounts.open && added.is_none() {
+                            app.fail(stop.clone().message());
+                        }
                         app.accounts.refused = Some(stop.message());
                         app.ask_again(window, cx);
                         if app.closing.is_some() {

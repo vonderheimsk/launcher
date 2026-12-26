@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod accounts;
 mod actions;
+mod bar;
 mod closing;
 mod cover;
 mod deleting;
@@ -11,6 +12,7 @@ mod instance;
 mod java;
 mod loader;
 mod look;
+mod monitor;
 mod settings;
 mod tasks;
 mod versions;
@@ -123,9 +125,7 @@ struct Launcher {
     wanted: bool,
     close_focus: FocusHandle,
     focus: FocusHandle,
-    tasks_focus: FocusHandle,
-    tasks_open: bool,
-    tasks_top: bool,
+    monitor: monitor::Monitor,
     versions: versions::Picker,
     discover: discover::Discover,
     accounts: accounts::Screen,
@@ -138,25 +138,19 @@ struct Launcher {
     form: Option<Form>,
     leaving: Option<instance::Leaving>,
     deleting: Option<deleting::Question>,
-    message: String,
+    /// Why the last action was refused, when no control is beside it.
+    refusal: Option<String>,
     /// The latest Play of each instance, as last shown here.
     plays: Vec<Play>,
-    /// The active Play that started last. The message bar follows it.
-    job: Option<TaskId>,
     /// The active ones that started here, and who asked for each.
     started: Vec<(TaskId, Client)>,
     questions: VecDeque<games::Question>,
     java_list: java::List,
-    /// These two are about `job`.
-    running: bool,
-    held: Option<&'static str>,
-    error: bool,
     /// Shown for a moment, with a number that tells it from the next one.
     notice: Option<(usize, String)>,
     notices: usize,
     loader: Entity<loader::Loader>,
-    /// The message says why a Play stopped, so progress does not replace it.
-    stuck: bool,
+    small_loader: Entity<loader::Loader>,
     /// Opens a page in the browser.
     browse: fn(&str, &mut gpui::App),
 }
@@ -185,9 +179,7 @@ impl Launcher {
             wanted: false,
             close_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
-            tasks_focus: cx.focus_handle(),
-            tasks_open: false,
-            tasks_top: false,
+            monitor: monitor::Monitor::new(cx),
             versions: versions::Picker::new(window, cx),
             discover: discover::Discover::new(window, cx),
             accounts: accounts::Screen::new(window, cx),
@@ -200,22 +192,23 @@ impl Launcher {
             form: None,
             leaving: None,
             deleting: None,
-            message: String::new(),
+            refusal: None,
             plays: seen,
-            job: None,
             started: vec![],
             questions: VecDeque::new(),
             java_list: Default::default(),
-            running: false,
-            held: None,
-            error: false,
             notice: None,
             notices: 0,
             loader: cx.new(|cx| loader::Loader::new(window, cx)),
-            stuck: false,
+            small_loader: cx.new(|cx| loader::Loader::sized(16, 1., window, cx)),
             browse: |url, cx| cx.open_url(url),
         };
         app.focus.focus(window, cx);
+        cx.subscribe(&app.loader, |_, _, _: &loader::Read, cx| cx.notify())
+            .detach();
+        app.loader.update(cx, |loader, cx| loader.read(cx));
+        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
+            .detach();
         // Shortcuts need a focused element on screen.
         cx.on_focus_lost(window, |app, window, cx| {
             let asking = app.asks_to_leave()
@@ -224,8 +217,8 @@ impl Launcher {
                 || app.deleting.is_some();
             let focus = if app.closing.is_some() || asking {
                 &app.close_focus
-            } else if app.tasks_open {
-                &app.tasks_focus
+            } else if app.monitor.open {
+                &app.monitor.focus
             } else {
                 &app.focus
             };
@@ -279,6 +272,8 @@ impl Launcher {
         .detach();
         if app.client.library().is_some() {
             app.library_loaded(window, cx);
+            // Something failed while there was no window.
+            app.monitor.open = std::mem::take(&mut app.monitor.missed);
         } else {
             let client = app.client.clone();
             let _ = app.load_library(&client, window, cx);
@@ -311,10 +306,34 @@ impl Launcher {
         Some(top.child(enter(("notice", *id), 280, -8., text)))
     }
 
+    fn refusal_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let text = self.refusal.clone()?;
+        let close = tool("notice-close", "\u{e711}", i18n::DISMISS.into(), window, cx)
+            .on_click(cx.listener(|app, _, w, cx| app.act(WindowAction::CloseNotice, w, cx)));
+        let panel = floating(h_flex())
+            .id("refusal")
+            .role(gpui::Role::Alert)
+            .occlude()
+            .max_w(px(560.))
+            .pl_4()
+            .pr_1()
+            .py_1()
+            .gap_2()
+            .border_color(gpui::Hsla::from(rgb(ERROR)).opacity(0.45))
+            .text_color(rgb(ERROR))
+            .child(div().min_w_0().py_1().child(text))
+            .child(tip("notice-tip", i18n::DISMISS.into(), close));
+        let row = h_flex().w_full().px_4().justify_center().child(panel);
+        let top = div().absolute().top(px(70.)).left_0().right_0();
+        Some(top.child(enter("refusal-enter", 280, -8., row)))
+    }
+
     fn fail(&mut self, reason: String) {
-        self.error = true;
-        self.stuck = false;
-        self.message = reason;
+        self.refusal = Some(reason);
     }
 
     fn edit(
@@ -370,7 +389,6 @@ impl Launcher {
             self.fill_jvm(item, window, cx);
             self.fill_java(item, window, cx);
         }
-        self.clear_message();
         cx.notify();
     }
 
@@ -385,23 +403,18 @@ impl Launcher {
         }
     }
 
-    /// The instance screen shows the reason in place, because a Play may be using the message.
+    /// A form shows the reason in place.
     fn refuse(&mut self, reason: String) {
         match &mut self.form {
-            Some(form) if form.item.is_some() => form.refused = Some(reason),
-            Some(form) => {
-                form.refused = Some(reason.clone());
-                self.fail(reason);
-            }
+            Some(form) => form.refused = Some(reason),
             None => self.fail(reason),
         }
     }
 
     fn forget_refusal(&mut self) {
         let form = self.form.as_mut().filter(|form| !form.stale);
-        let refused = form.and_then(|form| form.refused.take());
-        if refused.is_some_and(|reason| reason == self.message) {
-            self.clear_message();
+        if let Some(form) = form {
+            form.refused = None;
         }
     }
 
@@ -444,7 +457,6 @@ impl Launcher {
         cx.notify();
         form.saving = true;
         form.refused = None;
-        self.clear_message();
         cx.spawn_in(window, async move |this, cx| {
             let result = match reply {
                 Saving::Edit(pending) => pending.reply.await.map(Some),
@@ -458,7 +470,6 @@ impl Launcher {
                         app.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.form = None;
-                        app.clear_message();
                     }
                     Err(stop) => {
                         if let Some(form) = &mut app.form {
@@ -531,6 +542,7 @@ impl Launcher {
         if let Some(settings) = self.client.settings() {
             self.settings.current = Some(settings);
         }
+        self.monitor.update(self.client.tasks());
         self.sync_plays();
     }
 
@@ -569,7 +581,7 @@ impl Launcher {
             h_flex()
                 .w_full()
                 .max_w(px(840.))
-                .h(px(418.))
+                .h(px(if form.refused.is_some() { 474. } else { 418. }))
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(LINE))
@@ -645,6 +657,7 @@ impl Launcher {
                         })
                         .child(instance::name_field(form, form.saving))
                         .child(self.account_field(form, form.saving, window, cx))
+                        .children(form.refused.clone().map(|reason| small(reason, ERROR)))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -681,7 +694,8 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut screen = v_flex()
+        self.follow_work();
+        let screen = v_flex()
             .flex_1()
             .min_h_0()
             .relative()
@@ -721,11 +735,12 @@ impl Render for Launcher {
             .when(self.at_home() && !self.ready(), |el| {
                 el.child(self.library_status(cx))
             });
-        if self.tasks_open {
-            screen = screen.child(self.task_panel(cx));
-        }
-        let notice = self.notice();
-        v_flex()
+        let tasks = self.monitor.open.then(|| {
+            let panel = self.task_panel(window, cx);
+            let place = div().absolute().top(px(52.)).right(px(20.));
+            place.child(enter("tasks-enter", 280, -8., panel))
+        });
+        let shown = v_flex()
             .size_full()
             .relative()
             .bg(rgb(BG))
@@ -733,7 +748,7 @@ impl Render for Launcher {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_action(cx.listener(|app, _: &tasks::ToggleTasks, window, cx| {
-                app.act(WindowAction::ShowTasks(!app.tasks_open), window, cx)
+                app.act(WindowAction::ShowTasks(!app.monitor.open), window, cx)
             }))
             .on_action(cx.listener(|app, _: &tasks::CloseTasks, window, cx| {
                 let menu = |context: &gpui::KeyContext| context.contains("PopupMenu");
@@ -752,7 +767,7 @@ impl Render for Launcher {
                     app.act(WindowAction::AnswerMemory(false), window, cx);
                 } else if app.asks() {
                     app.act(WindowAction::AnswerJava(false), window, cx);
-                } else if app.tasks_open {
+                } else if app.monitor.open {
                     app.act(WindowAction::ShowTasks(false), window, cx);
                 } else if !app.at_home() {
                     app.act(WindowAction::Show(View::Home), window, cx);
@@ -762,47 +777,16 @@ impl Render for Launcher {
             }))
             .child(self.header(window, cx))
             .child(screen)
-            .when(!notice.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .px_6()
-                        .pb_2()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
-                        .min_h(px(48.))
-                        .gap_3()
-                        .pt_2()
-                        .child(
-                            div()
-                                .id("notice")
-                                .flex_1()
-                                .min_w_0()
-                                .max_h(px(120.))
-                                .overflow_y_scroll()
-                                .text_color(rgb(if self.error { ERROR } else { SOFT }))
-                                .child(notice),
-                        )
-                        .when_some(
-                            self.job.filter(|_| !self.running && !self.stuck),
-                            |el, job| {
-                                el.child(self.pause_button("pause", job, self.held.is_some(), cx))
-                                    .child(Button::new("stop").label(i18n::CANCEL).on_click(
-                                        cx.listener(move |app, _, _, _| {
-                                            app.client.cancel(job);
-                                        }),
-                                    ))
-                            },
-                        ),
-                )
-            })
-            .when(!self.tasks_top, |el| el.child(self.task_bar(cx)))
+            .children(tasks)
             .children(self.notice_panel())
+            .children(self.refusal_panel(window, cx))
             .children(self.account_dialog(window, cx))
             .children(self.delete_dialog(window, cx))
             .children(self.play_dialog(window, cx))
             .children(self.closing.and_then(|c| self.close_dialog(c, window, cx)))
-            .children(self.leave_dialog(window, cx))
+            .children(self.leave_dialog(window, cx));
+        self.keep_time(window, cx);
+        shown
     }
 }
 

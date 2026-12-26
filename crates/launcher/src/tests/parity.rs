@@ -9,7 +9,7 @@ use launcher_core::{
     config::Java,
     coordinator::{
         AccountQuestion, CatalogFilter, Done, Instances, JavaField, JvmField, Layout, Permission,
-        Providers, Side, Turn, VersionFilter, WindowArea,
+        Providers, Turn, VersionFilter, WindowArea,
     },
     java::{Mismatch, TEMURIN},
     jvm::{JvmSettings, Memory},
@@ -244,11 +244,12 @@ fn describe(app: &Launcher, cx: &gpui::App) -> String {
     let library = app.search.read(cx).value();
     let (discover, versions) = (app.discover.describe(cx), app.versions.describe(cx));
     let (accounts, settings) = (app.accounts.describe(cx), app.settings.describe(cx));
-    let (list, tasks, top) = (app.list_view, app.tasks_open, app.tasks_top);
-    let (asking, message) = (app.closing.is_some(), &app.message);
+    let (list, tasks, all) = (app.list_view, app.monitor.open, app.monitor.expanded);
+    let (asking, message) = (app.closing.is_some(), app.reason());
+    let notice = app.notice.as_ref().map(|(_, text)| text);
     let (java, deletion) = (app.asks(), app.describe_deletion());
     format!(
-        "{deletion} {library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {top} {asking} {java} {message}"
+        "{deletion} {library} {list} {form:?} | {versions} | {discover} | {accounts} | {settings} | {tasks} {all} {asking} {java} {message} {notice:?}"
     )
 }
 
@@ -267,6 +268,8 @@ enum Step {
     Play,
     /// Whoever runs the session plays the first instance.
     PlayHere,
+    /// Hides the failures of the instances.
+    Dismiss,
 }
 
 fn java(field: JavaField) -> WindowAction {
@@ -497,6 +500,16 @@ fn session() -> Vec<Step> {
         ok(ask(AccountQuestion::SetDefault(1))),
         ok(AnswerAccount(true)),
         ok(Show(View::Home)),
+        // Another screen keeps the draft. The library leaves it, with the version list too.
+        ok(OpenDraft(None)),
+        ok(name("Kept")),
+        ok(Show(View::Settings)),
+        ok(Show(View::Home)),
+        ok(name("Kept too")),
+        ok(OpenVersions),
+        ok(Show(View::Home)),
+        no(CloseVersions),
+        no(name("Gone")),
         ok(OpenDraft(None)),
         no(own_memory(true)),
         no(memory("4096")),
@@ -549,11 +562,16 @@ fn session() -> Vec<Step> {
         ok(FilterCatalog(CatalogFilter::Source(None))),
         Retry(|work| matches!(work, Work::Search { .. })),
         ok(ShowTasks(true)),
-        ok(PlaceTasks(Side::Top)),
+        ok(ExpandTasks(true)),
+        ok(ClearTasks(None)),
+        no(ClearTasks(None)),
+        ok(ExpandTasks(false)),
+        ok(CloseNotice),
         ok(Show(View::Home)),
         ok(ShowTasks(false)),
         Play,
         Retry(|work| matches!(work, Work::Prepare { .. })),
+        Dismiss,
         Do(area(0., 100.), Err(InvalidArea)),
         Do(area(f32::NAN, 700.), Err(InvalidArea)),
         Do(area(-1e6, 700.), Err(InvalidArea)),
@@ -612,6 +630,8 @@ async fn play_session(
     // The same start for both clients.
     act(shown, cx, |app, window, cx| {
         *app = Launcher::new(app.coordinator.clone(), app.client.plays(), window, cx);
+        // Another window shows the last failures again.
+        app.monitor.cleared = app.plays.iter().map(|play| play.task).collect();
         app.browse = |url, cx| cx.set_global(Opened(url.into()));
         cx.set_global(Opened::default());
     });
@@ -647,6 +667,20 @@ async fn play_session(
                 let caller = client.map_or("window", |_| "test");
                 assert_eq!(new.unwrap().caller, caller, "{:?}", task.work);
                 "task.retry".into()
+            }
+            Step::Dismiss => {
+                ended(shown, cx).await;
+                let failed = shown.1.read_with(cx, |app, _| {
+                    let failed = app.entries().into_iter();
+                    let failed = failed.filter(|e| e.lane == monitor::Lane::Failed);
+                    failed.map(|entry| entry.id).collect::<Vec<_>>()
+                });
+                assert!(!failed.is_empty());
+                for id in failed {
+                    let action = WindowAction::ClearTasks(Some(id));
+                    assert_eq!(run(shown, client, action, cx).await, Ok(()));
+                }
+                "tasks.clear".into()
             }
             Step::Outdate => {
                 let item = named(owner, 1);
@@ -716,7 +750,7 @@ pub(super) async fn play_as(shown: &Shown, client: Option<&Client>, id: i64, cx:
 
 pub(super) async fn ended(shown: &Shown, cx: &mut AsyncApp) {
     pause(cx).await;
-    while shown.1.read_with(cx, |app, _| app.job.is_some()) {
+    while shown.1.read_with(cx, |app, _| app.job().is_some()) {
         pause(cx).await;
     }
 }
@@ -794,7 +828,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     // Tab reaches the first shortcut after the header, then the cards.
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
-    for _ in 0..6 {
+    for _ in 0..7 {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
@@ -802,7 +836,7 @@ async fn cards(shown: &Shown, fake: &Fake, cx: &mut AsyncApp) {
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
     act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
     settle(shown.0, cx).await;
-    for _ in 0..8 {
+    for _ in 0..9 {
         press(shown.0, "tab", cx).await;
     }
     enter(shown, cx);
@@ -865,9 +899,8 @@ async fn screens(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
     assert_eq!(active(cx), 2);
     let running = |cx: &mut AsyncApp| {
         shown.1.read_with(cx, |app, _| {
-            assert!(app.running && app.in_use(2));
-            assert_eq!(app.message, i18n::GAME_RUNNING);
-            assert_ne!(app.task_counts().0, i18n::NO_TASKS);
+            assert!(app.running() && app.in_use(2));
+            assert_eq!(app.counts(), "1 in game");
         })
     };
     running(cx);
@@ -945,8 +978,8 @@ async fn screens(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
     };
     let missing = |cx: &mut AsyncApp| {
         shown.1.read_with(cx, |app, _| {
-            assert!(app.form.is_none() && app.error);
-            assert_eq!(app.message, i18n::INSTANCE_MISSING);
+            assert!(app.form.is_none());
+            assert_eq!(app.reason(), i18n::INSTANCE_MISSING);
         })
     };
     go(None, OpenDraft(Some(2)), cx).await;
@@ -1041,16 +1074,29 @@ async fn accounts(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut As
     // The menu of the screen, with the keyboard: the second account comes after the default.
     go(None, Show(View::Home), cx).await;
     go(None, OpenDraft(Some(1)), cx).await;
-    act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
-    settle(shown.0, cx).await;
-    for _ in 0..12 {
-        press(shown.0, "tab", cx).await;
-        if focus_in(shown.0, "Popover", cx) {
-            break;
+    let menu = async |skip: usize, cx: &mut AsyncApp| {
+        act(shown, cx, |app, window, cx| app.focus.focus(window, cx));
+        settle(shown.0, cx).await;
+        let mut found = 0;
+        for _ in 0..14 {
+            press(shown.0, "tab", cx).await;
+            found += usize::from(focus_in(shown.0, "Popover", cx));
+            if found > skip {
+                break;
+            }
         }
+        press(shown.0, "space", cx).await;
+        assert!(focus_in(shown.0, "PopupMenu", cx), "no account menu");
+    };
+    // The one of the header comes first, and asks the same question as the accounts screen.
+    menu(0, cx).await;
+    for key in ["down", "down", "enter"] {
+        press(shown.0, key, cx).await;
     }
-    press(shown.0, "space", cx).await;
-    assert!(focus_in(shown.0, "PopupMenu", cx), "no account menu");
+    assert!(asking(cx) && seen(shown, cx).contains("SetDefault(2)"));
+    go(None, AnswerAccount(false), cx).await;
+    assert!(!asking(cx));
+    menu(1, cx).await;
     for _ in 0..3 {
         press(shown.0, "down", cx).await;
     }
@@ -1254,7 +1300,7 @@ async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], c
     // A Play from outside the window only leaves the reason here.
     client.play(named(&owner, 2).target(), |_| {}).unwrap();
     pause(cx).await;
-    let message = shown.1.read_with(cx, |app, _| app.message.clone());
+    let message = shown.1.read_with(cx, |app, _| app.reason());
     assert_eq!((asks(cx), message), (false, ASKED.message()));
 
     // Without the permission for Java, the answer counts for one Play.
@@ -1264,7 +1310,7 @@ async fn questions(shown: &Shown, shared: &Coordinator, clients: [&Client; 2], c
     };
     let player = shared.client("player", player);
     let failed = |cx: &mut AsyncApp| {
-        let message = shown.1.read_with(cx, |app, _| app.message.clone());
+        let message = shown.1.read_with(cx, |app, _| app.reason());
         assert_eq!((asks(cx), message), (false, "no game".into()));
     };
     for _ in 0..2 {
@@ -1308,18 +1354,23 @@ async fn several(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
             app.active().map(|play| play.instance).collect::<Vec<_>>()
         })
     };
-    let bar = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| (app.notice(), app.status()));
-    let about = |id, text| i18n::about(&named(&owner, id).name, text);
+    let bar = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| (app.counts(), app.reason()));
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
 
-    // The bar names the last one that started, also on the screen of the other.
+    // The failures of the tests before this one.
+    act(shown, cx, |app, _, _| {
+        app.monitor.cleared = app.plays.iter().map(|play| play.task).collect();
+        app.monitor.missed = false;
+    });
+
+    // The same on every screen.
     keep(&[1, 2]);
     assert_eq!(begin(&owner, 1, cx).await, Ok(()));
-    let one = (i18n::GAME_RUNNING.into(), i18n::IN_GAME.into());
+    let one = ("1 in game".to_string(), String::new());
     assert_eq!(bar(cx), one);
     assert_eq!(begin(client, 2, cx).await, Ok(()));
     assert_eq!(active(cx), [1, 2]);
-    let both = (about(2, i18n::GAME_RUNNING), "2 in game".into());
+    let both = ("2 in game".to_string(), String::new());
     assert_eq!(bar(cx), both);
     assert_eq!(run(shown, None, OpenDraft(Some(1)), cx).await, Ok(()));
     assert_eq!(bar(cx), both);
@@ -1327,14 +1378,35 @@ async fn several(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Asy
     let again = client.play(named(&owner, 1).target(), |_| {});
     assert_eq!(again.err(), Some(Refusal::SamePlay));
 
-    // A failure stays over the other game until another screen opens.
+    // A failure turns the button red until the list opens, and its row stays.
     keep(&[2]);
     pause(cx).await;
-    assert_eq!(bar(cx).0, about(1, "exit 1"));
+    let failed = ("1 in game, 1 failed".to_string(), "exit 1".to_string());
+    assert_eq!(bar(cx), failed);
     assert_eq!(active(cx), [2]);
-    assert!(shown.1.read_with(cx, |app, _| app.error && app.running));
+    let missed = |cx: &mut AsyncApp| shown.1.read_with(cx, |app, _| app.monitor.missed);
+    assert!(missed(cx));
     assert_eq!(run(shown, None, Show(View::Home), cx).await, Ok(()));
+    assert!(missed(cx) && bar(cx) == failed);
+    assert_eq!(run(shown, None, ShowTasks(true), cx).await, Ok(()));
+    assert!(!missed(cx) && bar(cx) == failed);
+    let task = shown.1.read_with(cx, |app, _| {
+        app.plays
+            .iter()
+            .find(|play| play.instance == 1)
+            .unwrap()
+            .task
+    });
+    assert_eq!(
+        run(shown, Some(client), ClearTasks(Some(task)), cx).await,
+        Ok(())
+    );
     assert_eq!(bar(cx), one);
+    let again = run(shown, None, ClearTasks(Some(task)), cx).await;
+    assert_eq!(again, Err(Refusal::Unavailable));
+    // Other clients still see it.
+    assert!(other.plays().iter().any(|play| play.task == task));
+    assert_eq!(run(shown, None, ShowTasks(false), cx).await, Ok(()));
 
     // Each one answers about memory for itself, and only once.
     fake.pc_mib.store(4096 + 2 * 2048 - 1, Ordering::Relaxed);
@@ -1474,7 +1546,8 @@ async fn deletion(
         assert_eq!(run(shown, by, AnswerDelete(true), cx).await, Ok(()));
         assert!(!asks(cx) && !listed(id));
         let home = |app: &Launcher, _: &gpui::App| {
-            (app.form.is_none() && !app.error).then(|| app.notice())
+            let told = app.notice.as_ref().map(|(_, text)| text.clone());
+            told.filter(|_| app.form.is_none() && app.refusal.is_none())
         };
         let told = shown.1.read_with(cx, home);
         assert_eq!(told, Some(i18n::deleted("Renamed")));
@@ -1522,7 +1595,8 @@ async fn deletion(
     }
     let first = |app: &Launcher, _: &gpui::App| {
         let form = app.form.as_ref().is_some_and(|form| form.item.is_none());
-        (app.items.is_empty() && form).then(|| app.notice())
+        let told = app.notice.as_ref().map(|(_, text)| text.clone());
+        told.filter(|_| app.items.is_empty() && form)
     };
     let told = shown.1.read_with(cx, first);
     assert_eq!(told, Some(i18n::deleted("Keeper")));
@@ -1560,6 +1634,7 @@ async fn forms(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Async
         OpenDraft(None),
         OpenDraft(Some(1)),
         DiscardDraft,
+        Show(View::Home),
         ReloadDraft,
         ChooseVersion("1.21".into()),
         FilterVersions(VersionFilter::Text("1".into())),
@@ -1574,9 +1649,10 @@ async fn forms(shown: &Shown, fake: &Fake, clients: [&Client; 2], cx: &mut Async
         );
         assert_eq!(seen(shown, cx), before, "{label}");
     }
-    // The screen is not the form, and the instance can still be edited by its ID.
-    let show = |view| Show(view);
-    assert_eq!(run(shown, Some(client), show(View::Home), cx).await, Ok(()));
+    // Another screen keeps the draft, and the instance can still be edited by its ID.
+    for view in [View::Settings, View::Home] {
+        assert_eq!(run(shown, Some(client), Show(view), cx).await, Ok(()));
+    }
     let item = client.library().unwrap()[0].clone();
     let draft = Draft {
         name: item.name.clone(),
@@ -1800,7 +1876,7 @@ async fn closing(first: Shown, fake: &Fake, client: &Client, cx: &mut AsyncApp) 
     fake.keep.lock().unwrap().clear();
     let third = shown(cx).await;
     third.1.read_with(cx, |app, _| {
-        assert!(app.error && app.message.ends_with("exit 1"));
+        assert!(app.monitor.open && app.reason() == "exit 1\nexit 1");
         let failed = State::Failed("exit 1".into());
         let mut tasks = app.client.tasks().into_iter().rev().take(2);
         assert!(tasks.all(|task| task.state == failed));
@@ -1961,7 +2037,8 @@ fn both_clients_see_when_an_instance_was_played() {
         fake.hold_game.store(false, Ordering::Relaxed);
         ended(&first, cx).await;
         first.1.read_with(cx, |app, _| {
-            assert!(app.error && app.message == i18n::unrecorded("full"));
+            assert!(app.monitor.missed);
+            assert_eq!(app.reason(), i18n::unrecorded("full"));
         });
         fake.lost.store(false, Ordering::Relaxed);
 

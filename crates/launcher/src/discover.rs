@@ -202,10 +202,14 @@ impl Launcher {
         if self.ask_to_leave(by, WindowAction::Show(view), window, cx)? {
             return Ok(());
         }
-        self.form.take_if(|form| form.item.is_some());
-        if self.stuck {
-            self.clear_message();
+        // From the draft itself, the library is the way out. Other screens return to the draft.
+        let draft = self.form.as_ref().is_some_and(|form| form.item.is_none());
+        if view == View::Home && self.at_home() && draft && !self.items.is_empty() {
+            self.form_for(by, cx)?;
+            self.leave_versions();
+            self.form = None;
         }
+        self.form.take_if(|form| form.item.is_some());
         if search {
             self.discover.by = Some(by.clone());
         }

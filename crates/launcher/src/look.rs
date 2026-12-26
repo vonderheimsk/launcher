@@ -13,6 +13,7 @@ use gpui_component::{
     input::Input,
     menu::PopupMenu,
     popover::Popover,
+    tooltip::Tooltip,
     v_flex,
 };
 use launcher_platform::motion;
@@ -34,6 +35,11 @@ pub(super) const TORCH: u32 = 0xffc24b;
 const ON_TORCH: u32 = 0x14110a;
 pub(super) const ERROR: u32 = 0xff9a8f;
 pub(super) const WARN: u32 = 0xeac489;
+pub(super) const GOOD: u32 = 0x93d3a2;
+pub(super) const GOLD: [f32; 3] = [255., 194., 75.];
+pub(super) const ERROR_INK: [f32; 3] = [255., 159., 146.];
+/// How long a progress takes to reach its new value, in milliseconds.
+const GLIDE: f32 = 330.;
 
 pub(super) const DISPLAY: &str = "Inter Display";
 const FONTS: [&[u8]; 5] = [
@@ -133,8 +139,41 @@ struct Moving<T> {
     since: Instant,
 }
 
+/// A part that grows to `target` at a steady pace, and whether it is still moving. The caller asks
+/// for the next frame.
+pub(super) fn glide(
+    id: impl Into<ElementId>,
+    target: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, bool) {
+    let now = Instant::now();
+    let state = window.use_keyed_state(id, cx, |_, _| Moving {
+        from: target,
+        to: target,
+        since: now,
+    });
+    let still = cx.reduce_motion();
+    state.update(cx, |state, _| {
+        let part = ((now - state.since).as_secs_f32() * 1000. / GLIDE).min(1.);
+        let value = state.from + (state.to - state.from) * part;
+        if still || target < value {
+            (state.from, state.to) = (target, target);
+        } else if state.to != target {
+            *state = Moving {
+                from: value,
+                to: target,
+                since: now,
+            };
+        } else {
+            return (value, part < 1. && state.from != state.to);
+        }
+        (state.from, state.from != state.to)
+    })
+}
+
 /// The value on its way to `target`, which takes `ms` from wherever it is now.
-fn transition<T: Lerp + Clone + PartialEq + 'static>(
+pub(super) fn transition<T: Lerp + Clone + PartialEq + 'static>(
     id: impl Into<ElementId>,
     target: T,
     ms: u64,
@@ -384,7 +423,7 @@ pub(super) fn dropdown(
     id: &'static str,
     trigger: Button,
     items: impl Fn(PopupMenu) -> PopupMenu + 'static,
-) -> impl IntoElement {
+) -> Popover {
     let popover = SharedString::from(format!("menu-{id}"));
     Popover::new(popover.clone())
         .appearance(false)
@@ -497,6 +536,31 @@ pub(super) fn page(width: f32, title: &'static str, hint: Option<&'static str>) 
                 .child(title),
         )
         .children(hint.map(|hint| div().mt_1().text_color(rgb(MUTED)).child(hint)))
+}
+
+/// Says what a control does. The buttons above already follow the pointer, so they cannot.
+pub(super) fn tip(id: &'static str, text: String, control: Button) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+        .child(control)
+}
+
+/// A small button with only a picture.
+pub(super) fn tool(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    about: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> Button {
+    button(id, Kind::Plain, false, window, cx)
+        .size(px(30.))
+        .px_0()
+        .flex_shrink_0()
+        .accessibility_label(about)
+        .child(crate::home::icon(glyph).text_size(px(12.)))
 }
 
 /// Above everything else, on a panel almost opaque.

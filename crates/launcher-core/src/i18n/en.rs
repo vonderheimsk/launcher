@@ -7,9 +7,7 @@ pub const NAME_EXAMPLE: &str = "e.g. Survival";
 pub const NICKNAME: &str = "Your nickname";
 pub const PREPARING_FILES: &str = "Preparing files…";
 pub const SETUP_INTERRUPTED: &str = "Setup was interrupted.";
-pub const GAME_RUNNING: &str = "Minecraft is running";
 pub const GAME_CLOSED: &str = "Game closed";
-pub const SETUP_CANCELED_RESUME: &str = "Setup canceled. Click Play to resume.";
 pub const VANILLA_HINT: &str = "Vanilla";
 pub const CHOOSE_VERSION: &str = "Choose Minecraft version";
 pub const PLAN: &str = "Installation plan";
@@ -29,6 +27,9 @@ pub const ACCOUNTS_HINT: &str =
     "Local profiles, without signing in. The nickname decides which player you are in a world.";
 pub const FIRST_ACCOUNT: &str = "Add a local profile to play.";
 pub const ADD_ACCOUNT: &str = "Add account";
+pub fn default_account(name: &str) -> String {
+    format!("{name}  ·  default")
+}
 pub const MANAGE_ACCOUNTS: &str = "Manage accounts";
 pub const DEFAULT: &str = "Default";
 pub fn account_added(name: impl Display) -> String {
@@ -111,6 +112,9 @@ pub fn option_exit(option: &str) -> String {
     format!("{option} makes Java close without opening the game.")
 }
 pub const JAVA: &str = "Java";
+pub const MINECRAFT: &str = "Minecraft";
+pub const MODS: &str = "Mods";
+pub const OPEN: &str = "Open";
 pub const JAVA_AUTOMATIC: &str = "Automatic";
 pub const JAVA_TEMURIN: &str = "Temurin version";
 pub const JAVA_LOCAL: &str = "On this PC";
@@ -180,12 +184,21 @@ pub const NICKNAME_HINT: &str = "3–16 characters (A–Z, a–z, 0–9, _)";
 pub const CONFIRM_PACK: &str = "Confirm pack";
 pub const CREATE: &str = "Create instance";
 pub const CLOSE_TITLE: &str = "Close the launcher?";
-pub const CLOSE_WORK: &str = "Tasks are still running.";
-pub const PAUSED_RESUMES: &str = "Paused preparations resume in background.";
-pub const CLOSE_WITH_GAME: &str =
-    "Minecraft is open. Closing the launcher does not close the game.";
-pub const CLOSE_GAME_AND_WORK: &str =
-    "Minecraft is open and other tasks are still running. The game stays open either way.";
+pub const CLOSE_WORK: &str = "The work can finish in background. The launcher leaves when it ends.";
+pub const PAUSED_RESUMES: &str = "What is paused resumes in background.";
+pub const STOPPING: &str = "Stopping at a safe point";
+pub const CANCELING_HINT: &str = "The window closes when everything stops safely.";
+pub const OTHER_TASKS: &str = "Other tasks";
+pub fn close_with_games(games: usize, other: bool) -> &'static str {
+    match (games > 1, other) {
+        (false, false) => "The game stays open. The launcher leaves after it closes.",
+        (true, false) => "The games stay open. The launcher leaves after the last one closes.",
+        (false, true) => {
+            "The game stays open either way. The other tasks can finish in background."
+        }
+        (true, true) => "The games stay open either way. The other tasks can finish in background.",
+    }
+}
 pub const KEEP_WORKING: &str = "Keep working in background";
 pub const KEEP_RUNNING: &str = "Keep running in background";
 pub const CANCEL_AND_CLOSE: &str = "Cancel and close";
@@ -230,18 +243,6 @@ pub fn unrecorded(reason: &str) -> String {
     format!("Could not record when this game was closed. {reason}")
 }
 pub const PREPARING: &str = "Preparing";
-pub const IDLE: &str = "No instances running";
-pub fn active(preparing: usize, games: usize) -> String {
-    let preparing = (preparing > 0).then(|| format!("{preparing} preparing"));
-    let games = (games > 0).then(|| format!("{games} in game"));
-    let counts: Vec<_> = preparing.into_iter().chain(games).collect();
-    counts.join(", ")
-}
-/// Names the instance that a message is about.
-pub fn about(name: &str, message: &str) -> String {
-    format!("{name}   ·   {message}")
-}
-pub const HOME: &str = "Home";
 pub const DISCOVER: &str = "Discover";
 pub const UNSUPPORTED: &str = "Unsupported";
 pub const PREPARING_ACTION: &str = "Preparing…";
@@ -455,17 +456,20 @@ pub const UNAVAILABLE: &str = "This action is not available right now.";
 pub const NOT_LISTED: &str = "This project is not on the current list.";
 pub const INVALID_AREA: &str = "The window must fit its minimum size and stay on a screen.";
 
-pub const NO_TASKS: &str = "No active tasks";
+pub const NO_TASKS: &str = "Nothing is running";
 pub const TASKS: &str = "Tasks";
-pub const NO_HISTORY: &str = "Nothing has run yet.";
-pub const TASKS_TO_TOP: &str = "Move to top";
-pub const TASKS_TO_BOTTOM: &str = "Move to bottom";
-pub const CLOSE: &str = "Close";
-pub const TASK_QUEUED: &str = "Queued";
+pub const NO_TASKS_HINT: &str = "Preparations and games show here, on every screen.";
+pub const WAITING: &str = "Waiting";
+pub const FINISHED: &str = "Finished";
+pub const CLEAR: &str = "Clear";
+pub const DISMISS: &str = "Dismiss";
+pub const MOVE_UP: &str = "Move up";
+pub const SHOW_FEWER: &str = "Show fewer";
+pub const READY: &str = "Ready";
+pub const PREPARED: &str = "Prepared";
 pub const TASK_RUNNING: &str = "Running";
 pub const TASK_PAUSING: &str = "Pausing…";
 pub const TASK_PAUSED: &str = "Paused";
-pub const TASK_DONE: &str = "Done";
 pub const TASK_FAILED: &str = "Failed";
 pub const TASK_CANCELED: &str = "Canceled";
 pub const TASK_INTERRUPTED: &str = "Interrupted. Retry.";
@@ -474,22 +478,47 @@ pub const TASK_LOAD_JAVA: &str = "Load Java versions";
 pub fn held(state: &str, progress: &str) -> String {
     format!("{state}   ·   {progress}")
 }
-pub fn task_summary(running: usize, paused: usize, queued: usize, failed: usize) -> String {
-    let counts = [
-        (running, "running"),
-        (paused, "paused"),
-        (queued, "queued"),
-        (failed, "failed"),
-    ];
-    let shown: Vec<_> = counts
+/// Games, running, paused, waiting and failed.
+pub fn task_summary(counts: [usize; 5]) -> String {
+    let names = ["in game", "running", "paused", "waiting", "failed"];
+    let shown = counts
         .into_iter()
-        .filter(|(count, _)| *count > 0)
+        .zip(names)
+        .filter(|(count, _)| *count > 0);
+    let shown: Vec<_> = shown
         .map(|(count, name)| format!("{count} {name}"))
         .collect();
     if shown.is_empty() {
         return NO_TASKS.into();
     }
-    shown.join("  ·  ")
+    shown.join(", ")
+}
+pub fn tasks_label(summary: &str) -> String {
+    format!("Tasks. {summary}")
+}
+pub fn show_more(count: usize) -> String {
+    format!("Show {count} more")
+}
+pub fn games_open(count: usize) -> String {
+    format!("{count} in game")
+}
+/// A control and what it is for, for screen readers.
+pub fn control(action: &str, name: &str) -> String {
+    format!("{action}: {name}")
+}
+pub fn percent(thousandths: u16) -> String {
+    format!("{}%", thousandths / 10)
+}
+/// How long a game is open.
+pub fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match hours {
+        0 => format!("{minutes}:{seconds:02}"),
+        _ => format!("{hours}:{minutes:02}:{seconds:02}"),
+    }
+}
+pub fn time((hour, minute): (u16, u16)) -> String {
+    format!("{hour:02}:{minute:02}")
 }
 pub fn task_search(source: impl Display, text: &str, page: usize) -> String {
     let text = if text.is_empty() {
@@ -632,6 +661,10 @@ pub fn java_label(major: u8) -> &'static str {
         25 => "Java 25",
         _ => "Java",
     }
+}
+/// Whether a step prepares Java itself.
+pub fn is_java(step: &str) -> bool {
+    [17, 21, 25, 0].map(java_label).contains(&step)
 }
 
 pub const WINDOWS_RULE: &str = "Unsupported Windows version rule.";

@@ -9,7 +9,7 @@ use crate::i18n;
 use crate::java::Mismatch;
 use crate::jvm::{Crowd, JvmSettings, Settings};
 use crate::library::{Contents, Draft, Revision, Store, Target};
-use crate::play::{Games, Gate, Session};
+use crate::play::{Games, Gate, Session, Share};
 use crate::queue::{
     Cancel, Limits, Priority, Queue, Reply, Request, Run, Spawn, Stop, Subscriber, reply,
 };
@@ -27,7 +27,7 @@ pub use access::{AccessRequest, ClientId, Permission, RequestId};
 use recording::Recording;
 pub use window::{
     AccountQuestion, CatalogFilter, CloseAnswer, Done, Field, JavaField, JvmField, Layout,
-    LeaveAnswer, Order, Side, Turn, VersionFilter, View, WindowAction, WindowArea,
+    LeaveAnswer, Order, Turn, VersionFilter, View, WindowAction, WindowArea,
 };
 
 pub trait Providers: Send + Sync {
@@ -1288,13 +1288,15 @@ impl Client {
         report: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Result<TaskId, Refusal> {
         let instance = target.instance;
-        let (name, defaults, max_mib) = {
+        let (name, defaults, max_mib, mods) = {
             let loaded = self.inner.loaded.lock().unwrap();
             let loaded = loaded.as_ref().ok_or(Refusal::MissingProject)?;
             let item = loaded.items.iter().find(|item| item.id == instance);
             let item = item.ok_or(Refusal::MissingProject)?;
             let memory = loaded.defaults.with(&item.config.overrides).memory;
-            (item.name.clone(), loaded.defaults.clone(), memory.max_mib)
+            let mods = item.config.preset.is_some();
+            let name = item.name.clone();
+            (name, loaded.defaults.clone(), memory.max_mib, mods)
         };
         let accepts = self.crowded().load(Ordering::SeqCst);
         let playing = Playing::claim(&self.inner, instance, max_mib, accepts)?;
@@ -1319,6 +1321,7 @@ impl Client {
             task,
             progress: Progress::Preparing(i18n::PREPARING_FILES, 0, 0),
             unrecorded: None,
+            ended: None,
         };
         let work = Work::Game {
             instance,
@@ -1344,6 +1347,7 @@ impl Client {
             let (told, ended) = (gate.clone(), gate.clone());
             let recording = Arc::new(Mutex::new(None));
             let (opens, inner) = (recording.clone(), client.inner.clone());
+            let share = Mutex::new(Share::new(mods));
             let session = Session::new(
                 gate,
                 queue.play_limit(),
@@ -1354,10 +1358,14 @@ impl Client {
                     match &progress {
                         Progress::Preparing(step, done, total) => {
                             if let Some(task) = &*setup {
+                                let mut share = share.lock().unwrap();
+                                *share = share.after(step, *done, *total);
+                                task.share(*share);
                                 task.progress(step, *done, *total);
                             }
                         }
                         Progress::Running => {
+                            shown.play_opened(attempt, inner.games.awake());
                             let mut open = opens.lock().unwrap();
                             open.get_or_insert_with(|| Recording::start(&inner, instance));
                             if let Some(task) = setup.take() {
@@ -1470,6 +1478,41 @@ impl Client {
 
     pub fn cancel(&self, task: TaskId) -> bool {
         self.inner.cancel(task, self.control(task))
+    }
+
+    /// The waiting tasks that `move_up` accepts now.
+    pub fn movable(&self) -> Vec<TaskId> {
+        let rights = self.access.rights();
+        self.inner.queue.movable(&self.waiting(&rights.grants))
+    }
+
+    /// Puts a waiting task before the previous one that this client can see. It answers the same
+    /// for a task that started, is a save or cannot be seen.
+    pub fn move_up(&self, task: TaskId) -> Result<(), Refusal> {
+        let rights = self.access.rights();
+        self.inner.open()?;
+        let seen = self.waiting(&rights.grants);
+        let board = &self.inner.board;
+        let moved = seen.contains(&task)
+            && self
+                .inner
+                .queue
+                .move_up(task, &seen, |order| board.arrange(order));
+        moved.then_some(()).ok_or(Refusal::Unavailable)
+    }
+
+    fn waiting(&self, grants: &Grants) -> Vec<TaskId> {
+        let tasks = self.inner.board.snapshot(|work| grants.covers(work));
+        let waiting = tasks.iter().filter(|task| task.state == State::Queued);
+        waiting.map(|task| task.id).collect()
+    }
+
+    /// How long the game of this instance is open, in seconds, without the time asleep.
+    pub fn open_for(&self, instance: i64) -> Option<u64> {
+        let rights = self.access.rights();
+        let visible = |work: &Work| rights.grants.covers(work);
+        let opened = self.inner.board.opened(instance, visible)?;
+        Some(self.inner.games.awake().saturating_sub(opened).as_secs())
     }
 
     fn control(&self, task: TaskId) -> Control {
@@ -2143,6 +2186,129 @@ mod tests {
         assert_eq!(client.tasks().len(), 4);
         spy.run_all();
         assert_eq!(spy.ran().join(" "), "first list click auto");
+    }
+
+    fn queued(client: &Client) -> String {
+        let tasks = client.tasks().into_iter();
+        let queued = tasks.filter(|task| task.state == State::Queued);
+        let names = queued.map(|task| match task.work {
+            Work::CheckVersion(id) => id,
+            Work::LoadVersions => "list".into(),
+            work => format!("{work:?}"),
+        });
+        names.collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_waiting_task_moves_one_place() {
+        let spy = Spy::default();
+        let window = spy.coordinator(1, 4).client("window", Grants::owner());
+        let first = window.check_version("first", Explicit).unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|id| window.check_version(id, Explicit).unwrap());
+        assert_eq!(window.movable(), [b.task, c.task]);
+        for task in [first.task, a.task] {
+            assert_eq!(window.move_up(task), Err(Refusal::Unavailable));
+        }
+        // Also with a full queue.
+        window.check_version("d", Explicit).unwrap();
+        assert_eq!(window.load_versions(Explicit).err(), Some(Refusal::Busy));
+        assert_eq!(window.move_up(c.task), Ok(()));
+        assert_eq!(queued(&window), "a c b d");
+        assert_eq!(window.move_up(c.task), Ok(()));
+        assert_eq!(window.move_up(c.task), Err(Refusal::Unavailable));
+        assert_eq!(queued(&window), "c a b d");
+        spy.run_all();
+        assert_eq!(spy.ran().join(" "), "first c a b d");
+        assert_eq!(window.move_up(b.task), Err(Refusal::Unavailable));
+    }
+
+    #[test]
+    fn a_task_moves_with_what_it_needs() {
+        let spy = Spy::default();
+        spy.unlisted.store(true, Ordering::SeqCst);
+        let window = spy.coordinator(1, 16).client("window", Grants::owner());
+        let first = search(Sources::One(Source::Modrinth), Scope::Global);
+        window.submit(first, Explicit).unwrap();
+        window.load_java(Automatic).unwrap();
+        let check = window.check_version("a", Automatic).unwrap();
+        // It cannot pass the list, only what comes before it.
+        assert_eq!(window.move_up(check.task), Ok(()));
+        assert_eq!(queued(&window), "list a LoadJava");
+        assert_eq!(window.move_up(check.task), Err(Refusal::Unavailable));
+        spy.run_all();
+        assert_eq!(spy.ran().join(" "), "list a java");
+    }
+
+    #[test]
+    fn a_moved_task_takes_the_priority_of_the_one_it_passes() {
+        let spy = Spy::default();
+        let window = spy.coordinator(1, 16).client("window", Grants::owner());
+        window.check_version("first", Explicit).unwrap();
+        window.check_version("a", Explicit).unwrap();
+        let auto = window.check_version("auto", Automatic).unwrap();
+        window.check_version("b", Explicit).unwrap();
+        window.move_up(auto.task).unwrap();
+        spy.run_all();
+        assert_eq!(spy.ran().join(" "), "first auto a b");
+    }
+
+    #[test]
+    fn automatic_work_is_passed_at_most_four_times() {
+        let spy = Spy::default();
+        let window = spy.coordinator(1, 16).client("window", Grants::owner());
+        window.check_version("first", Explicit).unwrap();
+        window.check_version("auto", Automatic).unwrap();
+        for id in 0..6 {
+            let task = window.check_version(&id.to_string(), Explicit).unwrap();
+            while window.move_up(task.task).is_ok() {}
+        }
+        assert_eq!(queued(&window), "5 4 3 2 1 0 auto");
+        spy.run_all();
+        assert_eq!(spy.ran()[1], "auto");
+    }
+
+    #[test]
+    fn a_client_moves_only_what_it_can_see() {
+        let spy = Spy::default();
+        let coordinator = spy.coordinator(1, 16);
+        let window = coordinator.owner("window");
+        let searches = coordinator.client("test", only(&[]));
+        let one = |client: &Client| {
+            let search = search(Sources::One(Source::Modrinth), Scope::Global);
+            client.submit(search, Explicit).unwrap();
+            client.tasks().last().unwrap().id
+        };
+        let first = one(&window);
+        let theirs = one(&window);
+        let hidden = window.check_version("hidden", Explicit).unwrap();
+        let mine = one(&searches);
+        assert_eq!(searches.move_up(hidden.task), Err(Refusal::Unavailable));
+        assert_eq!(searches.movable(), [mine]);
+        assert_eq!(searches.move_up(mine), Ok(()));
+        let order = |client: &Client| client.tasks().iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(order(&window), [first, mine, theirs, hidden.task]);
+        assert_eq!(order(&searches), [first, mine, theirs]);
+        window
+            .revoke_access(searches.id(), Permission::Search)
+            .unwrap();
+        assert_eq!(searches.move_up(theirs), Err(Refusal::Unavailable));
+        coordinator.close();
+        assert_eq!(window.move_up(theirs), Err(Refusal::Closing));
+    }
+
+    #[test]
+    fn shared_work_moves_for_everyone() {
+        let spy = Spy::default();
+        let coordinator = spy.coordinator(1, 16);
+        let (a, b) = (coordinator.owner("a"), coordinator.owner("b"));
+        a.check_version("first", Explicit).unwrap();
+        a.check_version("x", Explicit).unwrap();
+        a.check_version("y", Explicit).unwrap();
+        let again = b.check_version("y", Explicit).unwrap();
+        assert_eq!(b.move_up(again.task), Ok(()));
+        assert_eq!(queued(&a), "y y x");
+        spy.run_all();
+        assert_eq!(spy.ran().join(" "), "first y x");
     }
 
     #[test]

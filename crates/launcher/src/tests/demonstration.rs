@@ -19,7 +19,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct Held {
+pub(super) struct Held {
     held: Mutex<HashSet<String>>,
     failing: AtomicBool,
     busy: AtomicUsize,
@@ -31,13 +31,13 @@ struct Held {
 
 /// Every server and game. A held name waits until it is released.
 #[derive(Clone, Default)]
-struct World(Arc<Held>);
+pub(super) struct World(Arc<Held>);
 
 impl World {
-    fn hold(&self, name: &str) {
+    pub(super) fn hold(&self, name: &str) {
         self.0.held.lock().unwrap().insert(name.into());
     }
-    fn free(&self, name: &str) {
+    pub(super) fn free(&self, name: &str) {
         self.0.held.lock().unwrap().remove(name);
     }
     fn is_held(&self, name: &str) -> bool {
@@ -51,7 +51,7 @@ impl World {
         }
         self.0.busy.fetch_sub(1, Ordering::SeqCst);
     }
-    fn called(&self, name: &str) -> usize {
+    pub(super) fn called(&self, name: &str) -> usize {
         let calls = self.0.calls.lock().unwrap();
         calls.iter().filter(|call| *call == name).count()
     }
@@ -131,7 +131,7 @@ impl Games for World {
     }
 }
 
-struct Counted(LibraryStore, World);
+pub(super) struct Counted(pub LibraryStore, pub World);
 
 impl Counted {
     fn count(&self) -> &LibraryStore {
@@ -253,7 +253,7 @@ fn window_act(shown: &Shown, action: WindowAction, cx: &mut AsyncApp) {
 }
 
 fn summary(shown: &Shown, cx: &mut AsyncApp) -> String {
-    shown.1.read_with(cx, |app, _| app.task_counts().0)
+    shown.1.read_with(cx, |app, _| app.counts())
 }
 
 fn play(shown: &Shown, id: i64, cx: &mut AsyncApp) -> Target {
@@ -377,7 +377,7 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
     settle(first.0, cx).await;
     let waiting = summary(&first, cx);
     assert!(
-        waiting.contains("running") && waiting.contains("queued"),
+        waiting.contains("running") && waiting.contains("waiting"),
         "{waiting}"
     );
     for view in [View::Discover, View::Home] {
@@ -397,7 +397,7 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
     }
     let theirs = slow.1.await.unwrap();
     until(first.0, &first.1, cx, |app| {
-        app.running && app.discover.found(Source::Modrinth).is_some()
+        app.running() && app.discover.found(Source::Modrinth).is_some()
     })
     .await;
     assert_eq!(mine(Source::Modrinth, cx), theirs.items);
@@ -450,7 +450,7 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
     let effect = "new attempt succeeded, the failure and the Modrinth result were kept";
     trace.note(3, "window", "task.retry", curseforge, effect);
     world.free("game");
-    until(first.0, &first.1, cx, |app| app.job.is_none()).await;
+    until(first.0, &first.1, cx, |app| app.job().is_none()).await;
 
     // 4
     let outsider = shared.client("outsider", Grants::default());
@@ -518,18 +518,19 @@ async fn demonstrate(demo: &Demo, cx: &mut AsyncApp) -> Vec<Instance> {
     wait(cx, || world.0.games.lock().unwrap().len() == 2).await;
     assert_eq!(client.act(WindowAction::ShowWindow).await, Ok(()));
     let second = shown(cx).await;
-    until(second.0, &second.1, cx, |app| app.running).await;
+    until(second.0, &second.1, cx, |app| app.running()).await;
     let effect = "finished in background, the game opened once, the window returned";
     trace.note(5, "window", "window.close.answer", &place(target), effect);
     world.free("game");
-    until(second.0, &second.1, cx, |app| app.job.is_none()).await;
+    until(second.0, &second.1, cx, |app| app.job().is_none()).await;
     assert_eq!(world.0.games.lock().unwrap()[1], (1, target.revision));
     let failures = second.1.read_with(cx, |app, _| {
         let failed = |t: &Task| matches!(t.state, State::Failed(_));
         app.client.tasks().iter().any(failed)
     });
     let idle = summary(&second, cx);
-    assert!(!idle.contains("running") && !idle.contains("queued"));
+    let rest = idle.replace(i18n::NO_TASKS, "");
+    assert!(!rest.contains("running") && !rest.contains("waiting"));
     assert!(failures || idle == i18n::NO_TASKS);
     trace.note(5, "window", "—", "—", &format!("at rest: {idle}"));
 

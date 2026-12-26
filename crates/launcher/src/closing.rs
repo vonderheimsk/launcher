@@ -1,4 +1,5 @@
 use super::*;
+use crate::monitor::{Entry, Lane};
 use gpui::{AnyElement, AnyWindowHandle, App, AsyncApp, Div, Global, WeakEntity};
 use gpui_component::FocusTrapElement;
 use launcher_core::{Progress, coordinator::Order, tasks::Play};
@@ -281,10 +282,17 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let activity = self.coordinator.activity();
+        let entries = self.entries();
+        let games: Vec<_> = entries.iter().filter(|e| e.lane == Lane::Game).collect();
+        let rest: Vec<_> = entries.iter().filter(|e| e.lane < Lane::Game).collect();
         let (text, keep, cancel) = match (activity.game, activity.other) {
-            (true, false) => (i18n::CLOSE_WITH_GAME, i18n::KEEP_RUNNING, None),
+            (true, false) => (
+                i18n::close_with_games(games.len(), false),
+                i18n::KEEP_RUNNING,
+                None,
+            ),
             (true, true) => (
-                i18n::CLOSE_GAME_AND_WORK,
+                i18n::close_with_games(games.len(), true),
                 i18n::KEEP_RUNNING,
                 Some(i18n::CANCEL_OTHER_AND_CLOSE),
             ),
@@ -294,13 +302,40 @@ impl Launcher {
                 Some(i18n::CANCEL_AND_CLOSE),
             ),
         };
-        let paused = self.active().any(|play| self.hold(play.task).is_some());
-        let text = match paused {
-            true => format!("{text} {}", i18n::PAUSED_RESUMES),
-            false => text.into(),
-        };
+        let paused = rest.iter().any(|entry| entry.lane == Lane::Held);
+        let both = !games.is_empty() && !rest.is_empty();
+        let mut list = v_flex()
+            .id("close-list")
+            .mt_1()
+            .px(px(14.))
+            .py(px(6.))
+            .min_h(px(60.))
+            .overflow_y_scroll()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(white(0.09));
+        for (name, group) in [(i18n::IN_GAME, &games), (i18n::OTHER_TASKS, &rest)] {
+            let last = name == i18n::OTHER_TASKS;
+            let rows = group.iter().map(|entry| self.close_row(entry, window, cx));
+            let rows: Vec<_> = rows.collect();
+            if both {
+                let name = muted(name).pt_1().text_size(px(12.));
+                list = list.child(name.when(last, |el| {
+                    el.mt_1().pt_2().border_t_1().border_color(white(0.09))
+                }));
+            }
+            list = list.children(rows);
+        }
+        let list = (both || !games.is_empty() || !rest.is_empty()).then_some(list);
         if let Closing::Leaving { cancel } = closing {
-            let content = Dialog::new("canceling", i18n::CANCELING);
+            let wait = h_flex()
+                .gap(px(10.))
+                .child(self.small_loader.clone())
+                .child(i18n::STOPPING);
+            let content = Dialog::new("canceling", i18n::CANCELING)
+                .text(i18n::CANCELING_HINT)
+                .list(list)
+                .child(wait);
             return cancel.then(|| self.dialog(content, cx));
         }
         let mut answer = |id: &'static str, kind, label, answer| {
@@ -310,6 +345,8 @@ impl Launcher {
         };
         let content = Dialog::new("closing", i18n::CLOSE_TITLE)
             .text(text)
+            .list(list)
+            .children(paused.then(|| muted(i18n::PAUSED_RESUMES)))
             .back(WindowAction::AnswerClose(CloseAnswer::Back))
             .answer(answer(
                 "close-back",
@@ -324,6 +361,38 @@ impl Launcher {
         Some(self.dialog(content, cx))
     }
 
+    fn close_row(&self, entry: &Entry, window: &Window, cx: &gpui::App) -> Div {
+        let row = h_flex()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .min_h(px(40.))
+            .child(self.block(entry.instance, 28., window, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(TEXT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(entry.name.clone()),
+                    )
+                    .when(entry.lane == Lane::Running && entry.plays(), |el| {
+                        el.child(muted(entry.step.clone()).truncate())
+                    }),
+            );
+        match (entry.lane, entry.instance, entry.share) {
+            (Lane::Game, Some(id), _) => row.child(self.open_time(id)),
+            (Lane::Running, _, Some(share)) => {
+                row.child(small(i18n::percent(share.thousandths), SOFT).flex_shrink_0())
+            }
+            (Lane::Running, ..) => row.child(self.small_loader.clone()),
+            _ => row.child(small(entry.step.clone(), SOFT).flex_shrink_0()),
+        }
+    }
+
     /// Over the whole window, which waits for the answer.
     pub(super) fn dialog(&self, dialog: Dialog, cx: &mut Context<Self>) -> Div {
         let Dialog {
@@ -332,10 +401,13 @@ impl Launcher {
             body,
             answers,
             back,
+            wide,
         } = dialog;
         let text = v_flex()
             .id("dialog-text")
             .min_h_0()
+            .flex()
+            .flex_col()
             .overflow_y_scroll()
             .gap_2()
             .text_color(rgb(SOFT))
@@ -346,7 +418,7 @@ impl Launcher {
             .id("dialog")
             .occlude()
             .w_full()
-            .max_w(px(440.))
+            .max_w(px(if wide { 560. } else { 440. }))
             .max_h_full()
             .p_6()
             .gap(px(22.))
@@ -386,6 +458,7 @@ pub(super) struct Dialog {
     answers: Vec<Button>,
     /// What a click outside does.
     back: Option<WindowAction>,
+    wide: bool,
 }
 
 impl Dialog {
@@ -396,12 +469,23 @@ impl Dialog {
             body: vec![],
             answers: vec![],
             back: None,
+            wide: false,
         }
     }
 
     pub fn child(mut self, part: impl IntoElement) -> Self {
         self.body.push(part.into_any_element());
         self
+    }
+
+    pub fn children(self, parts: impl IntoIterator<Item = impl IntoElement>) -> Self {
+        parts.into_iter().fold(self, Self::child)
+    }
+
+    /// Scrolls by itself, so the text and the answers stay in view.
+    pub fn list(mut self, list: Option<gpui::Stateful<Div>>) -> Self {
+        self.wide = list.is_some();
+        self.children(list)
     }
 
     pub fn text(self, text: impl Into<String>) -> Self {
@@ -610,7 +694,7 @@ pub(super) mod tests {
                 }
                 first.1.update(cx, |app, _| {
                     assert!(app.closing.is_none() && !app.form.as_ref().unwrap().saving);
-                    assert_eq!(app.message, i18n::DUPLICATE_NAME);
+                    assert_eq!(app.reason(), i18n::DUPLICATE_NAME);
                     app.form = None;
                 });
 
@@ -619,7 +703,7 @@ pub(super) mod tests {
                 settle(first.0, cx).await;
                 act(&first, cx, |app, window, cx| {
                     app.request_close(window, cx);
-                    assert!(app.running && app.closing == Some(Closing::Asking));
+                    assert!(app.running() && app.closing == Some(Closing::Asking));
                 });
                 press(first.0, "escape", cx).await;
                 assert!(first.1.read_with(cx, |app, _| app.closing.is_none()));
@@ -630,7 +714,7 @@ pub(super) mod tests {
                 end.send(Err(Stop::Failed("exit 1".into()))).unwrap();
                 let second = shown(cx).await;
                 second.1.read_with(cx, |app, _| {
-                    assert!(app.error && app.message == "exit 1");
+                    assert!(app.monitor.open && app.reason() == "exit 1");
                     assert!(app.ready() && app.items.len() == 1 && app.form.is_none());
                 });
 
@@ -639,13 +723,12 @@ pub(super) mod tests {
                 play(&second, cx);
                 settle(second.0, cx).await;
                 act(&second, cx, |app, _, _| {
-                    assert!(app.client.pause(app.job.unwrap()));
+                    assert!(app.client.pause(app.job().unwrap()));
                     app.sync();
                 });
                 settle(second.0, cx).await;
                 second.1.read_with(cx, |app, _| {
-                    assert_eq!(app.held, Some(i18n::TASK_PAUSED));
-                    assert_eq!(app.notice(), "Paused   ·   Files   ·   1 of 2");
+                    assert_eq!(app.hold(app.job().unwrap()), Some(i18n::TASK_PAUSED));
                 });
                 choose(&second, 1, cx).await;
                 drop(second);
@@ -654,7 +737,7 @@ pub(super) mod tests {
                 cx.update(show);
                 let second = shown(cx).await;
                 second.1.read_with(cx, |app, _| {
-                    assert!(app.running && app.held.is_none());
+                    assert!(app.running() && app.hold(app.job().unwrap()).is_none());
                 });
                 end.send(Ok(())).unwrap();
                 settle(second.0, cx).await;
@@ -665,7 +748,7 @@ pub(super) mod tests {
                 settle(second.0, cx).await;
                 act(&second, cx, |app, window, cx| {
                     app.leave(false, window, cx);
-                    assert!(app.client.pause(app.job.unwrap()));
+                    assert!(app.client.pause(app.job().unwrap()));
                 });
                 drop(second);
                 gone(cx).await;
@@ -673,7 +756,7 @@ pub(super) mod tests {
                 cx.update(show);
                 let second = shown(cx).await;
                 second.1.read_with(cx, |app, _| {
-                    assert!(app.running && app.held.is_none());
+                    assert!(app.running() && app.hold(app.job().unwrap()).is_none());
                 });
                 end.send(Ok(())).unwrap();
                 settle(second.0, cx).await;
@@ -691,7 +774,7 @@ pub(super) mod tests {
                 };
                 third.1.read_with(cx, |app, _| {
                     assert_eq!(states(app), [State::Running, State::Running]);
-                    assert!(app.message.is_empty());
+                    assert_eq!(app.reason(), "");
                 });
                 done.send(client).unwrap();
                 if cancel {

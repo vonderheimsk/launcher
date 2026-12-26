@@ -1,11 +1,22 @@
+//! The list of tasks, and what each kind of work is called.
 use super::*;
+use crate::{
+    bar::{Tone, bar},
+    home::icon,
+    monitor::{Entry, Lane},
+};
 use gpui::{Div, Stateful, Window};
-use gpui_component::Sizable;
 use launcher_core::{
     accounts::AccountChange,
-    coordinator::{Done, Instances, Side},
-    tasks::{State, Task, Work},
+    coordinator::{Done, Instances},
+    play::{Phase, Share},
+    tasks::{State, Work},
 };
+
+/// Waiting tasks before the others are asked for.
+const FIRST: usize = 4;
+/// Results in the list.
+const LAST: usize = 5;
 
 gpui::actions!(launcher, [ToggleTasks, CloseTasks]);
 
@@ -56,22 +67,45 @@ pub(super) fn held(state: &State) -> Option<&'static str> {
     }
 }
 
-fn status(task: &Task) -> (String, u32) {
-    let step = task
-        .progress
-        .map(|(step, done, total)| i18n::progress(step, done, total));
-    match &task.state {
-        State::Queued => (i18n::TASK_QUEUED.into(), MUTED),
-        State::Running => (step.unwrap_or(i18n::TASK_RUNNING.into()), TORCH),
-        State::Pausing | State::Paused => {
-            let label = held(&task.state).unwrap_or_default();
-            let text = step.map_or(label.into(), |step| i18n::held(label, &step));
-            (text, MUTED)
-        }
-        State::Succeeded => (i18n::TASK_DONE.into(), MUTED),
-        State::Failed(_) => (i18n::TASK_FAILED.into(), ERROR),
-        State::Canceled => (i18n::TASK_CANCELED.into(), MUTED),
+fn group_name(name: &'static str) -> Div {
+    h_flex()
+        .px_4()
+        .h(px(24.))
+        .justify_between()
+        .text_size(px(12.))
+        .text_color(rgb(MUTED))
+        .child(name)
+}
+
+fn line_row() -> Div {
+    h_flex()
+        .min_h(px(34.))
+        .px_4()
+        .gap(px(10.))
+        .text_size(px(13.))
+}
+
+/// The names of the parts, each as wide as its part of the whole.
+fn stages(share: Share) -> Div {
+    let now = share.phase();
+    let mut parts = vec![(Phase::Java, i18n::JAVA, 0.25)];
+    let game = if share.mods { 0.5 } else { 0.75 };
+    parts.push((Phase::Minecraft, i18n::MINECRAFT, game));
+    if share.mods {
+        parts.push((Phase::Mods, i18n::MODS, 0.25));
     }
+    let parts = parts.into_iter().map(|(phase, name, part)| {
+        let ink = match phase.cmp(&now) {
+            std::cmp::Ordering::Less => GOOD,
+            std::cmp::Ordering::Equal => TEXT,
+            std::cmp::Ordering::Greater => MUTED,
+        };
+        div()
+            .w(gpui::relative(part))
+            .text_color(rgb(ink))
+            .child(name)
+    });
+    h_flex().text_size(px(12.)).children(parts)
 }
 
 impl Launcher {
@@ -83,125 +117,171 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         // Another client must not take the focus from someone typing.
-        let moves = open != self.tasks_open && by.owner();
-        self.tasks_open = open;
+        let moves = open != self.monitor.open && by.owner();
+        self.monitor.open = open;
+        self.monitor.missed &= !open;
+        self.monitor.follow = None;
         if !moves {
             return;
         }
-        let focus = if self.tasks_open {
-            &self.tasks_focus
+        let focus = if open {
+            &self.monitor.focus
         } else {
             &self.focus
         };
         focus.focus(window, cx);
     }
 
-    pub(super) fn task_counts(&self) -> (String, u32) {
-        let tasks = self.client.tasks();
-        let count = |of: fn(&State) -> bool| tasks.iter().filter(|t| of(&t.state)).count();
-        let running = count(|s| matches!(s, State::Running | State::Pausing));
-        let paused = count(|s| *s == State::Paused);
-        let queued = count(|s| *s == State::Queued);
-        let failed = count(|s| matches!(s, State::Failed(_)));
-        let color = if running + queued > 0 {
-            TORCH
-        } else if failed > 0 {
-            ERROR
-        } else {
-            MUTED
+    pub(super) fn task_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let entries = self.entries();
+        let summary = self.summary(&entries);
+        let area = window.viewport_size();
+        let (wide, tall) = (f32::from(area.width), f32::from(area.height));
+        let count = |lane| entries.iter().filter(|e| e.lane == lane).count();
+        let (waiting, ended) = (count(Lane::Waiting), count(Lane::Ended));
+        let quiet = entries.is_empty();
+        let movable = self.client.movable();
+        let head = h_flex()
+            .px_4()
+            .pt(px(14.))
+            .pb(px(10.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(i18n::TASKS),
+            )
+            .when(!quiet, |el| el.child(muted(summary)));
+        let mut list = v_flex()
+            .id("task-list")
+            .max_h(px((tall - 170.).clamp(120., 520.)))
+            .overflow_y_scroll()
+            .pb_2();
+        if quiet {
+            let none = v_flex().px_6().pt(px(14.)).pb(px(26.)).items_center();
+            let none = none.child(i18n::NO_TASKS);
+            list = list.child(none.child(muted(i18n::NO_TASKS_HINT).text_center()));
+        }
+        let line = |el: Div, first: bool| match first {
+            true => el,
+            false => el.border_t_1().border_color(white(0.07)),
         };
-        (i18n::task_summary(running, paused, queued, failed), color)
+        let mut first = true;
+        let main = |lane| matches!(lane, Lane::Running | Lane::Held | Lane::Game | Lane::Failed);
+        for entry in entries.iter().filter(|entry| main(entry.lane)) {
+            list = list.child(line(self.task_row(entry, window, cx), first));
+            first = false;
+        }
+        if waiting > 0 {
+            // One more line would take the place of the button.
+            let all = self.monitor.expanded || waiting <= FIRST + 1;
+            let shown = if all { waiting } else { FIRST };
+            let mut group = v_flex().pt_2().pb_1().child(
+                group_name(i18n::WAITING)
+                    .when(waiting > FIRST, |el| el.child(muted(waiting.to_string()))),
+            );
+            let rows = entries.iter().filter(|e| e.lane == Lane::Waiting);
+            for entry in rows.take(shown) {
+                let moves = movable.contains(&entry.id);
+                group = group.child(self.waiting_row(entry, moves, window, cx));
+            }
+            if waiting > FIRST + 1 {
+                let label = match all {
+                    true => i18n::SHOW_FEWER.into(),
+                    false => i18n::show_more(waiting - FIRST),
+                };
+                let more = button("tasks-expand", Kind::Plain, false, window, cx)
+                    .label(label)
+                    .aria_expanded(all)
+                    .text_color(rgb(MUTED))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.act(WindowAction::ExpandTasks(!all), window, cx)
+                    }));
+                group = group.child(h_flex().px_1().child(more));
+            }
+            list = list.child(line(group, first));
+            first = false;
+        }
+        if ended > 0 {
+            let clear = button("tasks-clear", Kind::Plain, false, window, cx)
+                .label(i18n::CLEAR)
+                .h(px(24.))
+                .px_1()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.act(WindowAction::ClearTasks(None), window, cx)
+                }));
+            let mut group = v_flex()
+                .pt_2()
+                .pb_1()
+                .child(group_name(i18n::FINISHED).child(clear));
+            let rows = entries.iter().filter(|e| e.lane == Lane::Ended);
+            for entry in rows.take(LAST) {
+                group = group.child(self.ended_row(entry, window, cx));
+            }
+            list = list.child(line(group, first));
+        }
+        floating(v_flex())
+            .id("tasks")
+            .role(gpui::Role::Dialog)
+            .aria_label(i18n::TASKS)
+            .track_focus(&self.monitor.focus)
+            .occlude()
+            .w(px((wide - 40.).min(400.)))
+            .bg(rgb(0x1e1e21))
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|app, _, window, cx| {
+                if !app.monitor.over {
+                    app.act(WindowAction::ShowTasks(false), window, cx);
+                }
+            }))
+            .child(head)
+            .child(list)
     }
 
-    pub(super) fn task_summary(&self, cx: &mut Context<Self>) -> Button {
-        let (text, color) = self.task_counts();
-        Button::new("task-summary")
-            .small()
-            .ghost()
-            .tooltip(i18n::TASKS)
-            .child(div().text_color(rgb(color)).child(text))
-            .on_click(cx.listener(|app, _, window, cx| {
-                app.act(WindowAction::ShowTasks(!app.tasks_open), window, cx)
+    /// The name of an instance opens it.
+    fn task_name(&self, entry: &Entry, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = entry.id.get() as usize;
+        let name = div()
+            .id(("task-name", id))
+            .max_w_full()
+            .truncate()
+            .font_weight(FontWeight::MEDIUM)
+            .child(entry.name.clone());
+        let opens = entry.instance.filter(|_| entry.plays());
+        let Some(instance) = opens.filter(|id| self.item(*id).is_some()) else {
+            return name;
+        };
+        name.role(gpui::Role::Button)
+            .aria_label(i18n::control(i18n::OPEN, &entry.name))
+            .tab_index(0)
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|el| el.underline())
+            .focus_visible(focused)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.act(WindowAction::ShowTasks(false), window, cx);
+                app.act(WindowAction::OpenDraft(Some(instance)), window, cx);
             }))
     }
 
-    pub(super) fn task_bar(&self, cx: &mut Context<Self>) -> Div {
-        h_flex()
-            .h(px(36.))
-            .flex_shrink_0()
-            .px_4()
-            .bg(rgb(BG))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .child(self.task_summary(cx))
-    }
-
-    pub(super) fn task_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let top = self.tasks_top;
-        let tasks = self.client.tasks();
-        v_flex()
-            .id("tasks")
-            .track_focus(&self.tasks_focus)
-            .occlude()
-            .absolute()
-            .left_0()
-            .right_0()
-            .when(top, |el| el.top_0().border_b_1())
-            .when(!top, |el| el.bottom_0().border_t_1())
-            .max_h(px(260.))
-            .bg(rgb(PANEL))
-            .border_color(rgb(TORCH))
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .child(div().flex_1().child(i18n::TASKS))
-                    .child(
-                        Button::new("tasks-place")
-                            .xsmall()
-                            .label(if top {
-                                i18n::TASKS_TO_BOTTOM
-                            } else {
-                                i18n::TASKS_TO_TOP
-                            })
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                let side = if top { Side::Bottom } else { Side::Top };
-                                app.act(WindowAction::PlaceTasks(side), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("tasks-close")
-                            .xsmall()
-                            .label(i18n::CLOSE)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.act(WindowAction::ShowTasks(false), window, cx)
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("task-list")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_4()
-                    .pb_3()
-                    .gap_2()
-                    .when(tasks.is_empty(), |el| el.child(muted(i18n::NO_HISTORY)))
-                    .children(tasks.into_iter().rev().map(|task| self.task_row(task, cx))),
-            )
-    }
-
-    pub(super) fn pause_button(
+    fn pause_button(
         &self,
-        name: impl Into<gpui::ElementId>,
-        task: TaskId,
-        held: bool,
+        entry: &Entry,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(name)
-            .label(if held { i18n::RESUME } else { i18n::PAUSE })
-            .on_click(cx.listener(move |app, _, _, cx| {
+    ) -> Stateful<Div> {
+        let (task, held) = (entry.id, entry.lane == Lane::Held);
+        let (glyph, label) = match held {
+            true => ("\u{e768}", i18n::RESUME),
+            false => ("\u{e769}", i18n::PAUSE),
+        };
+        let about = i18n::control(label, &entry.name);
+        let id = ("task-pause", task.get() as usize);
+        let control =
+            tool(id, glyph, about, window, cx).on_click(cx.listener(move |app, _, _, cx| {
                 if held {
                     app.client.resume(task);
                 } else {
@@ -209,64 +289,233 @@ impl Launcher {
                 }
                 app.sync();
                 cx.notify();
-            }))
+            }));
+        tip("pause-tip", label.into(), control)
     }
 
-    fn task_row(&self, task: Task, cx: &mut Context<Self>) -> Div {
-        let id = task.id;
-        let (label, color) = status(&task);
-        let retry = matches!(task.state, State::Failed(_)) && self.can_retry(&task.work, cx);
-        v_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .text_size(px(13.))
+    fn cancel_button(
+        &self,
+        entry: &Entry,
+        follow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let task = entry.id;
+        let about = i18n::control(i18n::CANCEL, &entry.name);
+        let id = ("task-cancel", task.get() as usize);
+        let control = tool(id, "\u{e711}", about, window, cx)
+            .when(follow, |b| b.track_focus(&self.monitor.follow_focus))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.client.cancel(task);
+                app.sync();
+                cx.notify();
+            }));
+        tip("cancel-tip", i18n::CANCEL.into(), control)
+    }
+
+    /// `Retry` and `×` of a failure.
+    fn failure_buttons(
+        &self,
+        entry: &Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Option<gpui::AnyElement>; 2] {
+        let task = entry.id;
+        let id = task.get() as usize;
+        let retry = self.can_retry(&entry.work, cx) && self.retryable(&self.client, task).is_some();
+        let retry = retry.then(|| {
+            button(("task-retry", id), Kind::Quiet, false, window, cx)
+                .h(px(30.))
+                .px(px(10.))
+                .label(i18n::RETRY)
+                .accessibility_label(i18n::control(i18n::RETRY, &entry.name))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.act(WindowAction::RetryTask(task), window, cx)
+                }))
+        });
+        let about = i18n::control(i18n::DISMISS, &entry.name);
+        let hide = tool(("task-hide", id), "\u{e711}", about, window, cx).on_click(cx.listener(
+            move |app, _, window, cx| app.act(WindowAction::ClearTasks(Some(task)), window, cx),
+        ));
+        let hide = tip("hide-tip", i18n::DISMISS.into(), hide);
+        [
+            retry.map(IntoElement::into_any_element),
+            Some(hide.into_any_element()),
+        ]
+    }
+
+    fn task_row(&self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let game = entry.lane == Lane::Game;
+        let failed = entry.lane == Lane::Failed;
+        let running = entry.lane == Lane::Running;
+        let step = small(entry.step.clone(), MUTED).max_w_full().truncate();
+        let mut top = h_flex()
+            .gap(px(2.))
+            .child(self.block(entry.instance, 32., window, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .ml(px(10.))
+                    .items_start()
+                    .child(self.task_name(entry, cx))
+                    .child(step),
+            );
+        if let Some(instance) = entry.instance.filter(|_| game) {
+            top = top.child(self.open_time(instance));
+        }
+        if running && entry.share.is_none() {
+            top = top.child(self.small_loader.clone());
+        }
+        if entry.pausable || entry.lane == Lane::Held {
+            top = top.child(self.pause_button(entry, window, cx));
+        }
+        if failed {
+            top = top.children(
+                self.failure_buttons(entry, window, cx)
+                    .into_iter()
+                    .flatten(),
+            );
+        } else if entry.cancelable {
+            top = top.child(self.cancel_button(entry, false, window, cx));
+        }
+        let mut row = v_flex()
+            .px_4()
+            .pt(px(12.))
+            .pb(px(14.))
+            .gap(px(8.))
+            .child(top);
+        if let Some(share) = entry.share {
+            let tone = match entry.lane {
+                Lane::Held => Tone::Held,
+                Lane::Failed => Tone::Failed,
+                _ => Tone::On,
+            };
+            let id = ("task-bar", entry.id.get() as usize);
+            let (part, moving) = glide(id, f32::from(share.thousandths) / 1000., window, cx);
+            if moving {
+                self.monitor.beat(33);
+            }
+            let block = entry.instance.map_or(0, |id| (id - 1).rem_euclid(1 << 16));
+            let side = self.loader.read(cx).side(block as usize);
+            let percent = i18n::percent(share.thousandths);
+            row = row.child(
+                div()
+                    .id(("task-progress", entry.id.get() as usize))
+                    .role(gpui::Role::ProgressIndicator)
+                    .aria_label(i18n::control(&entry.name, &entry.step))
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(100.)
+                    .aria_numeric_value(f64::from(share.thousandths / 10))
+                    .child(bar(side, part, tone, cx.reduce_motion())),
+            );
+            if !failed {
+                row = row.child(
+                    h_flex()
+                        .gap_3()
+                        .child(stages(share).flex_1())
+                        .child(small(percent, SOFT).text_size(px(12.))),
+                );
+            }
+        }
+        row.children(entry.reason.clone().map(|reason| {
+            div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(ERROR))
+                .child(reason)
+        }))
+    }
+
+    fn waiting_row(
+        &self,
+        entry: &Entry,
+        moves: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let task = entry.id;
+        let follow = self.monitor.follow == Some(task);
+        let up = moves.then(|| {
+            let about = i18n::control(i18n::MOVE_UP, &entry.name);
+            let id = ("task-up", task.get() as usize);
+            tool(id, "\u{e74a}", about, window, cx)
+                .when(follow, |b| b.track_focus(&self.monitor.follow_focus))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    // It may have started a moment before.
+                    let _ = app.client.move_up(task);
+                    app.sync();
+                    app.monitor.follow = Some(task);
+                    app.monitor.follow_focus.focus(window, cx);
+                    cx.notify();
+                }))
+        });
+        let up = up.map(|up| tip("up-tip", i18n::MOVE_UP.into(), up));
+
+        let cancel = entry
+            .cancelable
+            .then(|| self.cancel_button(entry, follow && !moves, window, cx));
+        line_row()
+            .child(self.block(entry.instance, 20., window, cx))
+            .child(self.task_name(entry, cx).flex_1().min_w_0())
+            .children(up)
+            .children(cancel)
+    }
+
+    fn ended_row(&self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let failed = entry.reason.is_some();
+        let (glyph, ink) = match (failed, entry.good) {
+            (true, _) => ("\u{e783}", ERROR),
+            (_, true) => ("\u{e73e}", GOOD),
+            _ => ("\u{e738}", MUTED),
+        };
+        let time = entry.ended.and_then(launcher_platform::clock::local);
+        let row = line_row()
             .child(
                 h_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(title(&task.work, &self.items)),
-                    )
-                    .child(div().text_color(rgb(color)).child(label))
-                    .when(task.pausable() || task.state.held(), |row| {
-                        let held = task.state.held();
-                        row.child(
-                            self.pause_button(("task-pause", id.get() as usize), id, held, cx)
-                                .xsmall(),
-                        )
-                    })
-                    .when(task.cancelable, |row| {
-                        row.child(
-                            Button::new(("task-cancel", id.get() as usize))
-                                .xsmall()
-                                .label(i18n::CANCEL)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.client.cancel(id);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(retry, |row| {
-                        row.child(
-                            Button::new(("task-retry", id.get() as usize))
-                                .xsmall()
-                                .label(i18n::RETRY)
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.act(WindowAction::RetryTask(id), window, cx)
-                                })),
-                        )
-                    }),
+                    .w(px(20.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon(glyph).text_size(px(12.)).text_color(rgb(ink))),
             )
-            .when_some(
-                match task.state {
-                    State::Failed(reason) => Some(reason),
-                    _ => None,
-                },
-                |el, reason| el.child(div().text_color(rgb(ERROR)).child(reason)),
-            )
+            .child(self.task_name(entry, cx).min_w(px(64.)))
+            .child(muted(entry.step.clone()).flex_1().min_w(px(60.)).truncate())
+            .children(time.map(|time| muted(i18n::time(time)).text_size(px(12.))));
+        if !failed {
+            return row;
+        }
+        let row = row.children(
+            self.failure_buttons(entry, window, cx)
+                .into_iter()
+                .flatten(),
+        );
+        let reason = entry.reason.clone().unwrap_or_default();
+        v_flex().child(row).child(
+            div()
+                .pl(px(46.))
+                .pr_4()
+                .pb_1()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(ERROR))
+                .child(reason),
+        )
+    }
+
+    /// The failed work behind a row, if `by` can see it.
+    fn retryable(&self, by: &Client, id: TaskId) -> Option<Work> {
+        let task = by.tasks().into_iter().find(|task| task.id == id);
+        let failed = task.filter(|task| matches!(task.state, State::Failed(_)));
+        if let Some(task) = failed {
+            return Some(task.work);
+        }
+        // A game that failed, or one whose task is no longer kept.
+        let play = by.plays().into_iter().find(|play| play.task == id)?;
+        let stopped = matches!(play.progress, Progress::Failed(_) | Progress::AskJava(_));
+        stopped.then(|| Work::Prepare {
+            instance: play.instance,
+            name: String::new(),
+        })
     }
 
     pub(super) fn can_retry(&self, work: &Work, cx: &gpui::App) -> bool {
@@ -310,9 +559,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Done {
         // Only the tasks that `by` could start are visible to it.
-        let task = by.tasks().into_iter().find(|task| task.id == id);
-        let failed = task.filter(|task| matches!(task.state, State::Failed(_)));
-        let work = failed.map(|task| task.work);
+        let work = self.retryable(by, id);
         let work = work.filter(|work| self.can_retry(work, cx));
         match work.ok_or(Refusal::Unavailable)? {
             Work::Search { source, .. } => self.retry_search(by, source, cx),

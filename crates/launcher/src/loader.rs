@@ -1,10 +1,13 @@
-//! A block that turns a quarter and becomes the next one, for waits without a known progress.
+//! The blocks of the game: at rest for each instance, and one that turns and becomes the next
+//! for waits without a known progress.
 use gpui::{
-    Context, Image, ImageFormat, IntoElement, Render, SvgRenderer, Task, Window, bounds, canvas,
-    fill, point, prelude::*, px, rgb, size,
+    Context, EventEmitter, Hsla, Image, ImageFormat, IntoElement, Render, SvgRenderer, Task,
+    Window, bounds, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use launcher_platform::art;
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2},
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,9 +20,7 @@ pub(super) struct ArtRoot(pub PathBuf);
 impl gpui::Global for ArtRoot {}
 
 const SIDE: usize = 32;
-const TEXELS: usize = SIDE / 2;
-const WIDTH: usize = SIDE + 2;
-const HEIGHT: usize = SIDE + SIDE / 8 + 1;
+const TEXELS: usize = 16;
 const TURN: f32 = 620.;
 const REST: f32 = 280.;
 const FRAME: Duration = Duration::from_millis(33);
@@ -40,6 +41,11 @@ const BLOCKS: [[&str; 3]; 6] = [
     ["cherry_planks"; 3],
 ];
 const OVERLAY: &str = "grass_block_side_overlay";
+
+/// Width and height of the picture of a block of `side`.
+fn area(side: usize) -> (usize, usize) {
+    (side + 2, side + side / 8 + 1)
+}
 
 type Face = [[f32; 3]; TEXELS * TEXELS];
 type Faces = Vec<[Face; 3]>;
@@ -110,7 +116,7 @@ fn plain() -> Faces {
     shades.into_iter().enumerate().map(block).collect()
 }
 
-fn noise(u: usize, v: usize, face: usize) -> f32 {
+pub(super) fn noise(u: usize, v: usize, face: usize) -> f32 {
     let mut x = (u * 73 + v * 1151 + face * 21001 + 7) as u32;
     for _ in 0..3 {
         x ^= x >> 15;
@@ -128,7 +134,8 @@ fn ease(t: f32) -> f32 {
 }
 
 /// The block after `ms`, one color for each texel of the picture.
-fn draw(faces: &Faces, ms: f32) -> Vec<Option<u32>> {
+fn draw(faces: &Faces, ms: f32, size: usize) -> Vec<Option<u32>> {
+    let (width, height) = area(size);
     let step = (ms / (TURN + REST)) as usize;
     // The block at rest is the next one before it turns.
     let (step, t) = match ms % (TURN + REST) / TURN {
@@ -137,12 +144,12 @@ fn draw(faces: &Faces, ms: f32) -> Vec<Option<u32>> {
     };
     let from = &faces[step % faces.len()];
     let to = &faces[(step + 1) % faces.len()];
-    let (side, n) = (SIDE as f32, TEXELS as f32);
+    let (side, n) = (size as f32, TEXELS as f32);
     let angle = FRAC_PI_4 + ease(t) * FRAC_PI_2;
     let (sin, cos) = angle.sin_cos();
     let wide = side / SQRT_2;
     let hop = ((PI * t).sin() * side / 8.).round();
-    let top = HEIGHT as f32 - side + side / 4. - hop;
+    let top = height as f32 - side + side / 4. - hop;
     let mix = t * 1.3 - 0.15;
     let texel = |side: usize, face: usize, u: f32, v: f32, light: f32| {
         let clamp = |x: f32| x.floor().clamp(0., n - 1.) as usize;
@@ -171,10 +178,10 @@ fn draw(faces: &Faces, ms: f32) -> Vec<Option<u32>> {
         }
         Some((rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32)
     };
-    let mut out = Vec::with_capacity(WIDTH * HEIGHT);
-    for at in 0..WIDTH * HEIGHT {
-        let (x, y) = ((at % WIDTH) as f32 + 0.5, (at / WIDTH) as f32 + 0.5);
-        let (sx, sy) = ((x - WIDTH as f32 / 2.) / wide, (y - top) / wide * 2.);
+    let mut out = Vec::with_capacity(width * height);
+    for at in 0..width * height {
+        let (x, y) = ((at % width) as f32 + 0.5, (at / width) as f32 + 0.5);
+        let (sx, sy) = ((x - width as f32 / 2.) / wide, (y - top) / wide * 2.);
         let (px, pz) = (sx * cos + sy * sin, -sx * sin + sy * cos);
         if px.abs() < 0.5 && pz.abs() < 0.5 {
             out.push(texel(0, 0, (px + 0.5) * n, (pz + 0.5) * n, 1.));
@@ -187,7 +194,7 @@ fn draw(faces: &Faces, ms: f32) -> Vec<Option<u32>> {
             if ny < 0.02 || along.abs() > 0.5 {
                 return None;
             }
-            let v = (y - top - (ny / 2. - along * nx) * wide / 2.) / n;
+            let v = (y - top - (ny / 2. - along * nx) * wide / 2.) / (side / 2.);
             let side = if nx < 0. { 1 } else { 2 };
             let light = 0.7 - 0.1414 * nx;
             (0. ..1.)
@@ -198,7 +205,81 @@ fn draw(faces: &Faces, ms: f32) -> Vec<Option<u32>> {
     out
 }
 
+/// A block at rest, each texel as an average of four.
+fn rest(faces: &Faces, block: usize, size: usize) -> Vec<Option<Hsla>> {
+    let ms = (block % faces.len()) as f32 * (TURN + REST);
+    let fine = draw(faces, ms, size * 2);
+    let ((wide, _), (width, height)) = (area(size * 2), area(size));
+    // The finer picture is two texels narrower than twice the width.
+    let shift = (width * 2 - wide) / 2;
+    let texel = |at: usize| {
+        let (x, y) = (at % width * 2, at / width * 2);
+        let near = [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter();
+        let near = near.filter_map(|(i, j)| {
+            let x = (x + i).checked_sub(shift).filter(|x| *x < wide)?;
+            fine.get((y + j) * wide + x).copied().flatten()
+        });
+        let near: Vec<_> = near.collect();
+        let count = near.len() as u32;
+        let mean = |shift: u32| near.iter().map(|c| c >> shift & 255).sum::<u32>() / count;
+        (count > 0).then(|| {
+            let color = mean(16) << 16 | mean(8) << 8 | mean(0);
+            Hsla::from(rgb(color)).opacity(count as f32 / 4.)
+        })
+    };
+    (0..width * height).map(texel).collect()
+}
+
+/// Without the empty rows, and with the parity of `room`, so it centers on whole texels.
+fn crop(texels: Vec<Option<Hsla>>, width: usize, room: usize) -> Vec<Option<Hsla>> {
+    let empty = |row: &&[Option<Hsla>]| row.iter().all(Option::is_none);
+    let above = texels.chunks(width).take_while(empty).count();
+    let below = texels.chunks(width).rev().take_while(empty).count();
+    let end = texels.len().saturating_sub(below * width);
+    let mut kept = texels.get(above * width..end).unwrap_or_default().to_vec();
+    if (kept.len() / width + room) % 2 == 1 {
+        kept.resize(kept.len() + width, None);
+    }
+    kept
+}
+
+/// Paints the texels as runs of one color.
+fn picture(texels: Arc<Vec<Option<Hsla>>>, width: usize, texel: gpui::Pixels) -> impl IntoElement {
+    let height = texels.len() / width;
+    canvas(
+        |_, _, _| (),
+        move |area, _, window, _| {
+            for (y, line) in texels.chunks(width).enumerate() {
+                let mut x = 0;
+                for run in line.chunk_by(|a, b| a == b) {
+                    if let Some(color) = run[0] {
+                        let at = area.origin + point(texel * x as f32, texel * y as f32);
+                        let run = size(texel * run.len() as f32, texel);
+                        window.paint_quad(fill(bounds(at, run), color));
+                    }
+                    x += run.len();
+                }
+            }
+        },
+    )
+    .w(texel * width as f32)
+    .h(texel * height as f32)
+    .flex_shrink_0()
+}
+
+/// The faces were read again.
+pub(super) struct Read;
+
+impl EventEmitter<Read> for Loader {}
+
+/// The color of each texel.
+type Picture = Arc<Vec<Option<Hsla>>>;
+
 pub(super) struct Loader {
+    size: usize,
+    /// Points for each texel.
+    texel: f32,
+    resting: RefCell<HashMap<(usize, usize), Picture>>,
     faces: Option<Arc<Faces>>,
     /// The faces come from the game.
     real: bool,
@@ -212,9 +293,16 @@ pub(super) struct Loader {
 
 impl Loader {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::sized(SIDE, 2., window, cx)
+    }
+
+    pub fn sized(size: usize, texel: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
             .detach();
         Self {
+            size,
+            texel,
+            resting: RefCell::default(),
             faces: None,
             real: false,
             reading: None,
@@ -227,7 +315,7 @@ impl Loader {
     }
 
     /// A client may have arrived since the last wait.
-    fn read(&mut self, cx: &mut Context<Self>) {
+    pub fn read(&mut self, cx: &mut Context<Self>) {
         if self.real || self.reading.is_some() {
             return;
         }
@@ -244,9 +332,48 @@ impl Loader {
                 this.real = found.is_some();
                 this.faces = Some(Arc::new(found.unwrap_or_else(plain)));
                 this.since = Instant::now();
+                this.resting.take();
+                cx.emit(Read);
                 cx.notify();
             });
         }));
+    }
+}
+
+impl Loader {
+    /// The block of an instance at rest, in a square of `side` points.
+    pub fn block(&self, block: usize, side: f32, window: &Window) -> impl IntoElement + use<> {
+        let scale = window.scale_factor();
+        let room = (side * scale).round() as usize;
+        let size = ((side - 3.) * scale * 0.94).round() as usize;
+        let size = size - (room + size) % 2;
+        let texels = self.faces.as_ref().map(|faces| {
+            let mut resting = self.resting.borrow_mut();
+            let made = resting.entry((block % faces.len(), size));
+            let make = || Arc::new(crop(rest(faces, block, size), area(size).0, room));
+            made.or_insert_with(make).clone()
+        });
+        div()
+            .size(px(side))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .children(texels.map(|texels| picture(texels, area(size).0, px(1. / scale))))
+    }
+
+    /// The side of a block, for the bar.
+    pub fn side(&self, block: usize) -> Option<Side> {
+        let faces = self.faces.as_ref()?;
+        Some(Side(faces.clone(), block % faces.len()))
+    }
+}
+
+pub(super) struct Side(Arc<Faces>, usize);
+
+impl Side {
+    pub fn texels(&self) -> &[[f32; 3]] {
+        &self.0[self.1][1]
     }
 }
 
@@ -279,29 +406,19 @@ impl Render for Loader {
         } else {
             (now - self.since).as_secs_f32() * 1000.
         };
-        let texels = self.faces.as_ref().map(|faces| draw(faces, ms));
+        let texels = self.faces.as_ref().map(|faces| {
+            let colors = draw(faces, ms, self.size).into_iter();
+            Arc::new(colors.map(|c| c.map(|c| rgb(c).into())).collect::<Vec<_>>())
+        });
         // Each texel is a whole number of pixels of the screen.
         let scale = window.scale_factor();
-        let texel = px((2. * scale).round().max(1.) / scale);
-        canvas(
-            |_, _, _| (),
-            move |area, _, window, _| {
-                for (y, line) in texels.iter().flat_map(|all| all.chunks(WIDTH)).enumerate() {
-                    let mut x = 0;
-                    for run in line.chunk_by(|a, b| a == b) {
-                        if let Some(color) = run[0] {
-                            let at = area.origin + point(texel * x as f32, texel * y as f32);
-                            let run = size(texel * run.len() as f32, texel);
-                            window.paint_quad(fill(bounds(at, run), rgb(color)));
-                        }
-                        x += run.len();
-                    }
-                }
-            },
-        )
-        .w(texel * WIDTH as f32)
-        .h(texel * HEIGHT as f32)
-        .flex_shrink_0()
+        let texel = px((self.texel * scale).round().max(1.) / scale);
+        let (width, height) = area(self.size);
+        div()
+            .w(texel * width as f32)
+            .h(texel * height as f32)
+            .flex_shrink_0()
+            .children(texels.map(|texels| picture(texels, width, texel)))
     }
 }
 
@@ -312,19 +429,39 @@ mod tests {
     #[test]
     fn the_block_moves_and_rests() {
         let faces = plain();
-        let still = draw(&faces, TURN + 10.);
-        assert_eq!(still.len(), WIDTH * HEIGHT);
-        assert!(still == draw(&faces, TURN + REST - 1.));
-        assert!(still == draw(&faces, TURN + REST));
+        let (width, height) = area(SIDE);
+        let still = draw(&faces, TURN + 10., SIDE);
+        assert_eq!(still.len(), width * height);
+        assert!(still == draw(&faces, TURN + REST - 1., SIDE));
+        assert!(still == draw(&faces, TURN + REST, SIDE));
         // It lands without a jump.
-        let last = draw(&faces, TURN - 0.001);
+        let last = draw(&faces, TURN - 0.001, SIDE);
         let moved = still.iter().zip(&last).filter(|(a, b)| a != b).count();
         assert!(moved < 40, "{moved} texels jump");
-        assert!(still != draw(&faces, TURN / 2.));
+        assert!(still != draw(&faces, TURN / 2., SIDE));
         // The whole block fits, also at the top of the hop.
         for ms in (0..5400).step_by(20) {
-            let filled = draw(&faces, ms as f32).iter().flatten().count();
+            let filled = draw(&faces, ms as f32, SIDE).iter().flatten().count();
             assert!(filled > 600, "{filled} texels after {ms} ms");
+        }
+    }
+
+    #[test]
+    fn each_block_rests_at_every_size() {
+        let faces = plain();
+        for size in [16, 20, 24, 28, 42] {
+            let (width, height) = area(size);
+            let blocks: Vec<_> = (0..faces.len()).map(|b| rest(&faces, b, size)).collect();
+            assert!(blocks.iter().all(|b| b.len() == width * height));
+            let filled = blocks[0].iter().flatten().count();
+            assert!(filled > size * size / 2, "{filled} texels of {size}");
+            assert!(blocks[0] != blocks[1]);
+            for room in [size + 3, size + 4] {
+                let kept = crop(blocks[0].clone(), width, room);
+                assert_eq!((kept.len() / width + room) % 2, 0);
+                assert!(kept[..width].iter().any(Option::is_some));
+                assert_eq!(kept.iter().flatten().count(), filled);
+            }
         }
     }
 }

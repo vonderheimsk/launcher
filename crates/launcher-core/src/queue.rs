@@ -102,6 +102,8 @@ pub(crate) struct Request<T> {
 
 struct Job<T> {
     id: u64,
+    /// Its place among the jobs and the Play workers. The list stays in this order.
+    turn: u64,
     key: Option<Work>,
     priority: Priority,
     passed: usize,
@@ -304,6 +306,7 @@ impl<T: Clone + Send + 'static> Queue<T> {
                 after.dedup();
                 jobs.list.push(Job {
                     id: ids[i],
+                    turn: ids[i],
                     key: request.key,
                     priority: request.priority,
                     passed: 0,
@@ -338,6 +341,42 @@ impl<T: Clone + Send + 'static> Queue<T> {
         jobs.release(id);
         self.dispatch(jobs);
         (subscriber.notify)(subscriber.task, Err(Stop::Canceled));
+        true
+    }
+
+    /// The waiting tasks of `seen` that `move_up` accepts.
+    pub fn movable(&self, seen: &[TaskId]) -> Vec<TaskId> {
+        let jobs = self.0.jobs.lock().unwrap();
+        let movable = seen
+            .iter()
+            .filter(|&&task| jobs.ahead(task, seen).is_some());
+        movable.copied().collect()
+    }
+
+    /// Puts a waiting task, and what it still needs, before the previous one of `seen`. `placed`
+    /// gets every waiting task in its new order, under the lock.
+    pub fn move_up(&self, task: TaskId, seen: &[TaskId], placed: impl FnOnce(Vec<TaskId>)) -> bool {
+        let mut jobs = self.0.jobs.lock().unwrap();
+        let Some((at, passed)) = jobs.ahead(task, seen) else {
+            return false;
+        };
+        let id = jobs.list[at].id;
+        let priority = jobs.list[passed].priority;
+        let needs = jobs.needs(id);
+        let turns: Vec<_> = jobs.list[passed..=at].iter().map(|job| job.turn).collect();
+        let part: Vec<_> = jobs.list.drain(passed..=at).collect();
+        let (first, mut rest): (Vec<_>, Vec<_>) =
+            part.into_iter().partition(|job| needs.contains(&job.id));
+        for job in &mut rest {
+            job.passed += usize::from(job.priority == Priority::Automatic && job.ready());
+        }
+        let moved = first.into_iter().chain(rest).zip(turns);
+        let moved: Vec<_> = moved.map(|(job, turn)| Job { turn, ..job }).collect();
+        jobs.list.splice(passed..passed, moved);
+        jobs.raise(id, priority);
+        let waiting = jobs.list.iter().filter(|job| job.run.is_some());
+        let tasks = waiting.flat_map(|job| job.subscribers.iter().map(|s| s.task.id()));
+        placed(tasks.collect());
         true
     }
 
@@ -442,37 +481,69 @@ impl<T> Jobs<T> {
         }
     }
 
+    /// The job and everything it waits for.
+    fn needs(&self, id: u64) -> Vec<u64> {
+        let mut needs = vec![id];
+        let mut at = 0;
+        while let Some(&id) = needs.get(at) {
+            let job = self.list.iter().find(|job| job.id == id);
+            for needed in job.iter().flat_map(|job| &job.after) {
+                if !needs.contains(needed) {
+                    needs.push(*needed);
+                }
+            }
+            at += 1;
+        }
+        needs
+    }
+
+    /// Where a waiting task is, and the job of `seen` that it would pass.
+    fn ahead(&self, task: TaskId, seen: &[TaskId]) -> Option<(usize, usize)> {
+        let of = |job: &Job<T>| job.subscribers.iter().any(|s| s.task.id() == task);
+        let at = self.list.iter().position(of)?;
+        let job = &self.list[at];
+        job.run.as_ref()?;
+        let needs = self.needs(job.id);
+        let passed = self.list[..at].iter().rposition(|job| {
+            job.run.is_some()
+                && !needs.contains(&job.id)
+                && job.subscribers.iter().any(|s| seen.contains(&s.task.id()))
+        })?;
+        Some((at, passed))
+    }
+
     fn next(&mut self, limits: Limits) -> Option<Turn<T>> {
         let ready = |priority| {
             self.list
                 .iter()
                 .find(|j| j.ready() && j.priority == priority)
-                .map(|j| (j.id, j.passed))
+                .map(|j| (j.turn, j.passed))
         };
-        let clicked = ready(Priority::Explicit).map(|(id, _)| id);
+        let clicked = ready(Priority::Explicit).map(|(turn, _)| turn);
         let room = self.playing < limits.play && self.running + self.reserved < limits.running;
         let play = self.waiting.first().copied().filter(|_| room);
         let explicit = clicked.into_iter().chain(play).min();
         let automatic = ready(Priority::Automatic);
-        let id = match (explicit, automatic) {
-            (Some(_), Some((id, passed))) if passed >= limits.passes => id,
-            (Some(id), _) | (None, Some((id, _))) => id,
+        let turn = match (explicit, automatic) {
+            (Some(_), Some((turn, passed))) if passed >= limits.passes => turn,
+            (Some(turn), _) | (None, Some((turn, _))) => turn,
             (None, None) => return None,
         };
-        if Some(id) == explicit {
+        if Some(turn) == explicit {
             for job in &mut self.list {
-                if job.id < id && job.priority == Priority::Automatic && job.ready() {
+                if job.turn < turn && job.priority == Priority::Automatic && job.ready() {
                     job.passed += 1;
                 }
             }
         }
-        if Some(id) == play {
+        if Some(turn) == play {
             self.waiting.remove(0);
-            self.entered.push(id);
+            self.entered.push(turn);
             self.playing += 1;
             return Some(Turn::Play);
         }
-        let job = self.get(id)?;
+        let job = self.list.iter_mut().find(|job| job.turn == turn)?;
+        let id = job.id;
         job.subscribers.iter().for_each(|s| s.task.running());
         let start = Start {
             id,

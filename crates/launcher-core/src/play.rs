@@ -1,3 +1,4 @@
+use crate::i18n;
 use crate::jvm::JvmSettings;
 use crate::queue::{Cancel, Stop};
 use crate::tasks::State;
@@ -24,6 +25,61 @@ pub trait Games: Send + Sync {
     fn awake(&self) -> Duration {
         static FIRST: OnceLock<Instant> = OnceLock::new();
         FIRST.get_or_init(Instant::now).elapsed()
+    }
+}
+
+/// How much of a whole preparation is done. It follows the count of files, not the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Share {
+    pub thousandths: u16,
+    /// Whether the mods of a pack come last.
+    pub mods: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    Java,
+    Minecraft,
+    Mods,
+}
+
+impl Share {
+    pub fn new(mods: bool) -> Self {
+        Self {
+            thousandths: 0,
+            mods,
+        }
+    }
+
+    pub fn phase(self) -> Phase {
+        match self.thousandths {
+            ..250 => Phase::Java,
+            750.. if self.mods => Phase::Mods,
+            _ => Phase::Minecraft,
+        }
+    }
+
+    /// After `done` of `total` files of `step`. It never goes back, so a step that repeats
+    /// changes nothing.
+    pub fn after(self, step: &str, done: usize, total: usize) -> Self {
+        let end = if self.mods { 750 } else { 1000 };
+        let (from, to) = match step {
+            i18n::JAVA_METADATA => (0, 20),
+            i18n::MINECRAFT_LIBRARIES => (250, 400),
+            i18n::ASSET_INDEX => (400, 410),
+            i18n::ASSETS => (410, end),
+            i18n::PACK_FILES => (750, 800),
+            i18n::NEOFORGE_INSTALLER => (800, 850),
+            _ if i18n::is_java(step) => (20, 250),
+            _ => return self,
+        };
+        let done = ((to - from) * done.min(total))
+            .checked_div(total)
+            .unwrap_or(0);
+        Self {
+            thousandths: self.thousandths.max((from + done) as u16),
+            ..self
+        }
     }
 }
 
@@ -242,5 +298,44 @@ impl Session {
 
     pub(crate) fn code(&self) -> Option<i32> {
         self.code.get().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_preparation_never_goes_back() {
+        let steps = [
+            (i18n::MINECRAFT_METADATA, 1),
+            (i18n::JAVA_METADATA, 1),
+            (i18n::java_label(21), 50),
+            (i18n::MINECRAFT_LIBRARIES, 80),
+            (i18n::ASSET_INDEX, 1),
+            (i18n::ASSETS, 4000),
+            (i18n::PACK_FILES, 2),
+            (i18n::JAVA_METADATA, 1),
+            (i18n::java_label(21), 50),
+            (i18n::NEOFORGE_INSTALLER, 1),
+        ];
+        for (mods, count) in [(false, 6), (true, steps.len())] {
+            let mut share = Share::new(mods);
+            let mut phases = vec![share.phase()];
+            for (step, total) in &steps[..count] {
+                for done in 0..=*total {
+                    let next = share.after(step, done, *total);
+                    assert!(next.thousandths >= share.thousandths, "{step} {done}");
+                    share = next;
+                }
+                phases.push(share.phase());
+            }
+            phases.dedup();
+            let all = [Phase::Java, Phase::Minecraft, Phase::Mods];
+            assert_eq!(phases, all[..2 + usize::from(mods)]);
+            assert_eq!(share.thousandths, if mods { 850 } else { 1000 });
+        }
+        let empty = Share::new(false).after(i18n::ASSETS, 0, 0);
+        assert_eq!(empty.thousandths, 410);
     }
 }

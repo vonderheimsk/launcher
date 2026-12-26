@@ -17,14 +17,6 @@ pub(super) struct Question {
     focused: bool,
 }
 
-fn text(play: &Play) -> String {
-    match play.progress {
-        Progress::Preparing(label, n, total) => i18n::progress(label, n, total),
-        Progress::Running => i18n::GAME_RUNNING.into(),
-        _ => String::new(),
-    }
-}
-
 impl Launcher {
     pub(super) fn active(&self) -> impl DoubleEndedIterator<Item = &Play> {
         self.plays.iter().filter(|play| play.active())
@@ -52,97 +44,43 @@ impl Launcher {
         let plays = self.client.plays();
         let changed = plays.iter().filter(|play| !self.plays.contains(play));
         let changed: Vec<_> = changed.cloned().collect();
-        let known = |play: &Play| self.plays.iter().any(|old| old.attempt == play.attempt);
-        if changed.iter().any(|play| !known(play)) {
-            self.stuck = false;
-        }
         self.plays = plays;
-        let last = self.active().next_back().cloned();
-        self.job = last.as_ref().map(|play| play.task);
-        self.running = last.is_some_and(|play| play.progress == Progress::Running);
-        self.held = self.job.and_then(|job| self.hold(job));
         if changed.is_empty() {
             return;
         }
         self.tell(changed);
         let active: Vec<_> = self.active().map(|play| play.task).collect();
         self.started.retain(|(task, _)| active.contains(task));
+        let known = |task: &TaskId| self.plays.iter().any(|play| play.task == *task);
+        let asked = self.monitor.asked.iter().copied().filter(known).collect();
+        self.monitor.asked = asked;
     }
 
-    /// The bar follows the last one that started. A reason to stop stays over its progress.
     fn tell(&mut self, changed: Vec<Play>) {
-        let (mut failed, mut reasons, mut ended) = (false, vec![], "");
         for play in changed {
-            if let Some(reason) = play.unrecorded.as_ref().filter(|_| !play.active()) {
-                failed = true;
-                reasons.push((play.instance, i18n::unrecorded(reason)));
+            if play.progress == Progress::Running {
+                self.monitor.opened(&play);
             }
-            match play.progress {
-                Progress::Finished => ended = i18n::GAME_CLOSED,
-                Progress::Canceled => ended = i18n::SETUP_CANCELED_RESUME,
-                Progress::Failed(reason) => {
-                    failed = true;
-                    reasons.push((play.instance, reason));
-                }
-                Progress::AskJava(mismatch) => {
-                    // Only whoever started the Play here is asked. For the others it is a message.
-                    let started = self.started.iter().find(|(task, _)| *task == play.task);
-                    match started.map(|(_, by)| by.clone()) {
-                        Some(by) => self.ask(by, play.instance, About::Java(mismatch)),
-                        None => reasons.push((play.instance, mismatch.message())),
-                    }
+            if let Progress::AskJava(mismatch) = play.progress {
+                // Only whoever started the Play here is asked. The others see it in the list.
+                let started = self.started.iter().find(|(task, _)| *task == play.task);
+                if let Some(by) = started.map(|(_, by)| by.clone()) {
+                    self.monitor.asked.push(play.task);
+                    self.ask(by, play.instance, About::Java(mismatch));
                     self.need_window();
                 }
-                Progress::Preparing(..) | Progress::Running => {}
+            }
+            if self.problem(&play).is_some() {
+                self.monitor.missed = !self.monitor.open;
+                self.need_window();
             }
         }
-        if reasons.is_empty() {
-            if !self.stuck {
-                self.clear_message();
-                if self.job.is_none() {
-                    self.message = ended.into();
-                }
-            }
-            return;
-        }
-        let named = self.job.is_some() || reasons.len() > 1;
-        let lines = reasons.into_iter().map(|(id, reason)| match named {
-            true => i18n::about(&self.name(id), &reason),
-            false => reason,
-        });
-        self.message = lines.collect::<Vec<_>>().join("\n");
-        self.error = failed;
-        self.stuck = true;
-        self.need_window();
     }
 
     /// A reason or a question needs a window, unless the user canceled the work.
     fn need_window(&mut self) {
         if self.closing != Some(closing::Closing::Leaving { cancel: true }) {
             self.closing = None;
-        }
-    }
-
-    /// Goes back to the progress of the last active Play, if there is one.
-    pub(super) fn clear_message(&mut self) {
-        self.error = false;
-        self.stuck = false;
-        let progress = self.active().next_back().map(text);
-        self.message = progress.unwrap_or_default();
-    }
-
-    pub(super) fn notice(&self) -> String {
-        let last = self.active().next_back();
-        let Some(play) = last.filter(|_| !self.error && !self.stuck) else {
-            return self.message.clone();
-        };
-        let text = match self.held {
-            Some(held) => i18n::held(held, &self.message),
-            None => self.message.clone(),
-        };
-        match self.active().count() {
-            1 => text,
-            _ => i18n::about(&self.name(play.instance), &text),
         }
     }
 
@@ -156,21 +94,6 @@ impl Launcher {
         match runs.last_played() {
             Some(last) => i18n::played(now() - last, runs.total_seconds()),
             None => i18n::NEVER_PLAYED.into(),
-        }
-    }
-
-    pub(super) fn status(&self) -> String {
-        let (all, games) = (
-            self.active().count(),
-            self.active()
-                .filter(|play| play.progress == Progress::Running)
-                .count(),
-        );
-        match (all, games) {
-            (0, _) => i18n::IDLE.into(),
-            (1, 1) => i18n::IN_GAME.into(),
-            (1, _) => self.held.unwrap_or(i18n::PREPARING).into(),
-            _ => i18n::active(all - games, games),
         }
     }
 
